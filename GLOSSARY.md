@@ -1,0 +1,49 @@
+# Nightloch
+
+Accountability monitoring for a Mac whose user keeps admin rights. It makes evasion of the screen and network monitors visible to accountability partners rather than trying to prevent it.
+
+## People
+
+**Monitored User**:
+The person being held accountable, who uses the Mac and keeps admin rights on it.
+_Avoid_: user (ambiguous), client, subject
+
+**Partner**:
+A person who receives Alerts and Reports about the Monitored User and checks in with them.
+_Avoid_: ally, accountability partner (fine in prose, but the term is Partner), admin
+
+## What is watched
+
+**Monitor**:
+Any software that makes the Monitored User's activity visible to Partners, including EverAccountable, TechLockdown, Covenant Eyes, and this tool.
+_Avoid_: blocker, filter (TechLockdown filters, but here it's a Monitor)
+
+**Capture-Hidden Content**:
+Anything on screen that ordinary macOS screen capture can't see, whether the window opts out of capture or the content is copy-protected video. Streaming services count too, and those false positives are accepted.
+_Avoid_: unscreenshottable window, capture-blocked window, DRM content (too narrow on its own)
+
+## What Partners receive
+
+**Heartbeat**:
+A regular check-in from the Mac to the server. It says the tool is alive and gives the state of the Monitors.
+_Avoid_: ping, keepalive
+
+**Heartbeat Gap**:
+A stretch of time with no Heartbeat while the Mac was awake, with no sleep or shutdown to explain it. It is treated as an Alert in its own right.
+_Avoid_: outage, offline
+
+**Alert**:
+An immediate message to Partners about one high-confidence event, carrying only the facts of the event and never any screen content.
+_Avoid_: notification, warning, alarm
+
+**Watchdog**:
+A dead-man's switch held in a Partner's own account. It emails the Partner when the Mac's pings stop, without depending on the Monitored User's server.
+_Avoid_: uptime monitor, healthcheck (that's the vendor's name)
+
+**Blind Spot**:
+A known way activity can escape this tool, which every Report states so that a clean Report is never read as proof.
+_Avoid_: limitation, gap (gap is reserved for Heartbeat Gap)
+
+**Report**:
+A periodic digest for Partners that covers quiet stretches as well as events.
+_Avoid_: summary, digest (fine in prose)
