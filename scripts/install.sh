@@ -29,9 +29,16 @@ mkdir -p "$BIN_DIR" "$SECRET_DIR"
 install -m 0755 -o root -g wheel "${BUILD_DIR}/nightlochd" "${BIN_DIR}/nightlochd"
 install -m 0755 -o root -g wheel "${BUILD_DIR}/nightloch-agent" "${BIN_DIR}/nightloch-agent"
 
-echo "==> Ad-hoc signing with stable designated identifiers..."
-codesign --force --sign - --identifier com.nightloch.daemon "${BIN_DIR}/nightlochd"
-codesign --force --sign - --identifier com.nightloch.agent "${BIN_DIR}/nightloch-agent"
+echo "==> Ad-hoc signing with stable designated requirements..."
+# An ad-hoc signature's default designated requirement is the binary's cdhash,
+# so every rebuild looks like a new app to TCC and silently drops the Screen
+# Recording grant. An explicit identifier-only requirement survives rebuilds.
+# Only root can replace these root-owned binaries, and root can forge an agent
+# anyway (ADR 0002), so this costs nothing in tamper evidence.
+codesign --force --sign - --identifier com.nightloch.daemon \
+  -r='designated => identifier "com.nightloch.daemon"' "${BIN_DIR}/nightlochd"
+codesign --force --sign - --identifier com.nightloch.agent \
+  -r='designated => identifier "com.nightloch.agent"' "${BIN_DIR}/nightloch-agent"
 
 if [[ ! -f "$SECRET_FILE" ]]; then
   echo "==> Generating per-Mac HMAC key at ${SECRET_FILE}..."
