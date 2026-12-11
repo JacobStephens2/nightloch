@@ -1,3 +1,4 @@
+import { DASHBOARD_URL, Delivery } from "./delivery";
 import { getActivePartnerEmails, sendEmailToRecipients } from "./email";
 import { BLIND_SPOTS, Env, MailSender } from "./types";
 
@@ -138,7 +139,7 @@ export async function maybeSendWeeklyReport(
 
   const { results: episodes } = await db
     .prepare(
-      `SELECT mac_name, signal, subject, started_at, last_seen_at, ended_at
+      `SELECT mac_name, signal, subject, started_at, last_seen_at, ended_at, delivery
        FROM episodes
        WHERE started_at <= ? AND (ended_at IS NULL OR ended_at >= ?)
        ORDER BY started_at ASC`
@@ -151,7 +152,13 @@ export async function maybeSendWeeklyReport(
       started_at: number;
       last_seen_at: number;
       ended_at: number | null;
+      delivery: Delivery;
     }>();
+
+  // Dashboard-only episodes are counted, not itemised, so false alarms from
+  // sensors under tuning don't reach the Partner (ADR 0004).
+  const emailedEpisodes = episodes.filter((ep) => ep.delivery !== "dashboard");
+  const dashboardOnlyCount = episodes.length - emailedEpisodes.length;
 
   const { results: coverageRows } = await db
     .prepare(
@@ -171,9 +178,9 @@ export async function maybeSendWeeklyReport(
     .all<{ mac_name: string; monitor_key: string; is_healthy: number }>();
 
   const episodeLines =
-    episodes.length === 0
+    emailedEpisodes.length === 0
       ? ["  None (quiet week)"]
-      : episodes.map((ep) => {
+      : emailedEpisodes.map((ep) => {
           const effectiveEnd = ep.ended_at ?? ep.last_seen_at;
           const clippedStart = Math.max(ep.started_at, weekStartSec);
           const clippedEnd = Math.min(effectiveEnd, weekEndSec);
@@ -203,6 +210,9 @@ export async function maybeSendWeeklyReport(
     "",
     "Alert Episodes:",
     ...episodeLines,
+    ...(dashboardOnlyCount > 0
+      ? [`  Dashboard-only episodes: ${dashboardOnlyCount} (details at ${DASHBOARD_URL})`]
+      : []),
     "",
     "Coverage:",
     ...coverageLines,

@@ -47,3 +47,15 @@ _Avoid_: limitation, gap (gap is reserved for Heartbeat Gap)
 **Report**:
 A periodic digest for Partners that covers quiet stretches as well as events.
 _Avoid_: summary, digest (fine in prose)
+
+**Dashboard**:
+A web page where Partners and the Monitored User sign in with an emailed link to see Macs, Heartbeat Gaps, and Episodes. Partners pull from it; Alerts push.
+_Avoid_: portal, admin panel
+
+**Episode**:
+One stretch of the same detection (signal and app) on one Mac, from its first sighting until 30 minutes pass without another.
+_Avoid_: incident, event
+
+**Dashboard-Only Delivery**:
+An Episode recorded on the Dashboard and counted in the Report, but not sent as an Alert. Used for detectors still being tuned, so false alarms don't teach Partners to ignore Alerts. See ADR 0004.
+_Avoid_: muted, silenced

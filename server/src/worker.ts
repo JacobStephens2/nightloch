@@ -1,4 +1,5 @@
 import { checkConfigChanges } from "./config";
+import { pruneAuth } from "./auth";
 import { handleDashboardRequest } from "./dashboard";
 import { deliveryFor } from "./delivery";
 import { formatDetectionBody, ResendMailSender, sendAlertEmail } from "./email";
@@ -451,6 +452,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
 
       // 5. Rollup heartbeats, prune retention windows, and send Sunday 8pm ET Report
       await rollupAndPrune(env.DB, nowSec);
+      await pruneAuth(env.DB, nowSec);
       await maybeSendWeeklyReport(env.DB, env, mailSender, nowDate);
     },
   };

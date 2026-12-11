@@ -1,3 +1,4 @@
+import { Delivery } from "./delivery";
 import { EPISODE_CLOSE_THRESHOLD_SECONDS, MonitorSnapshot } from "./types";
 
 export interface MonitorTransition {
@@ -6,7 +7,7 @@ export interface MonitorTransition {
   label: string;
 }
 
-const MONITOR_LABELS: Record<keyof MonitorSnapshot, string> = {
+export const MONITOR_LABELS: Record<keyof MonitorSnapshot, string> = {
   everAccountableRunning: "EverAccountable process",
   everAccountableScreenRecordingGranted: "EverAccountable Screen Recording permission",
   sipEnabled: "System Integrity Protection (SIP)",
@@ -21,7 +22,7 @@ export async function recordSighting(
   signal: string,
   subject: string,
   detail: string | null,
-  delivery: "email" | "dashboard" = "email"
+  delivery: Delivery = "email"
 ): Promise<{ opened: boolean }> {
   const existing = await db
     .prepare(

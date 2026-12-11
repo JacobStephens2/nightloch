@@ -215,4 +215,24 @@ describe("Partner dashboard and dashboard-only delivery", () => {
     expect(html).toContain("&lt;img src=x onerror=alert(1)&gt;");
     expect(html).not.toContain("<img src=x");
   });
+
+  it("summarises dashboard-only episodes in the weekly Report as a count, without their details", async () => {
+    const reportEpoch = Math.floor(new Date("2026-12-14T01:00:00Z").getTime() / 1000); // Sun 8pm EST
+    const mail = new FakeMailSender();
+    const worker = createWorker({
+      clock: new FakeClock(reportEpoch),
+      mailSender: mail,
+      onionooFetcher: async () => JSON.stringify({ relays: [] }),
+    });
+    await signedPost(worker, "/v1/detection", { ...detectionCaptureHidden, subject: "Dock" }, reportEpoch);
+    await signedPost(worker, "/v1/detection", { ...detectionTorRelay, timestamp: detectionCaptureHidden.timestamp }, reportEpoch);
+
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+
+    const report = mail.sent.find((m) => m.subject.startsWith("Weekly Accountability Report"));
+    expect(report).toBeDefined();
+    expect(report!.text).toContain("tor_relay_connection (custom-browser)");
+    expect(report!.text).not.toContain("Dock");
+    expect(report!.text).toContain("Dashboard-only episodes: 1 (details at https://app.nightloch.com/dashboard)");
+  });
 });

@@ -1,3 +1,4 @@
+import { sha256Hex } from "./crypto";
 import { dashboardOnlySignals } from "./delivery";
 import { getActivePartnerEmails, sendEmailToRecipients } from "./email";
 import {
@@ -23,13 +24,6 @@ interface ConfigSnapshot {
     HMAC_SECRET: SecretSummary;
     RESEND_API_KEY: SecretSummary;
   };
-}
-
-async function sha256Hex(input: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
-  return Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
 }
 
 async function summarizeSecret(value: string | undefined): Promise<SecretSummary> {
