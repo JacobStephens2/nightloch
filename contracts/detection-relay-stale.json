@@ -1,0 +1,1 @@
+{"detail":"relay list is older than 24 hours","kind":"detection","macName":"MacBook-Pro","signal":"relay_list_stale","subject":"tor_relay_list","timestamp":"2026-12-10T23:17:00Z"}

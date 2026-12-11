@@ -1,0 +1,18 @@
+name = "nightloch"
+main = "src/index.ts"
+compatibility_date = "2025-04-01"
+routes = [{ pattern = "app.nightloch.com", custom_domain = true }]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "nightloch"
+database_id = "be12ee78-802f-4ffd-886e-eb53c60b7623"
+migrations_dir = "migrations"
+
+[triggers]
+crons = ["* * * * *"]
+
+[vars]
+FROM_EMAIL = "alerts@nightloch.com"
+# MONITORED_USER_EMAIL is a Worker secret (kept out of this public repo):
+#   ./scripts/wrangler secret put MONITORED_USER_EMAIL --config server/wrangler.toml

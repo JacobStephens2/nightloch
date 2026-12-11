@@ -1,0 +1,107 @@
+export interface Env {
+  DB: D1Database;
+  HMAC_SECRET: string;
+  RESEND_API_KEY: string;
+  MONITORED_USER_EMAIL: string;
+  FROM_EMAIL?: string;
+}
+
+export type SignalType =
+  | "capture_hidden_window"
+  | "protected_video"
+  | "tor_relay_connection"
+  | "tor_process"
+  | "relay_list_stale";
+
+export interface MonitorSnapshot {
+  everAccountableRunning: boolean;
+  everAccountableScreenRecordingGranted?: boolean | null;
+  sipEnabled: boolean;
+  userAgentReachable: boolean;
+  nightlochScreenRecordingGranted: boolean;
+}
+
+export interface ActiveDetectionSummary {
+  signal: SignalType;
+  subject: string;
+}
+
+export interface HeartbeatPayload {
+  kind: "heartbeat";
+  macName: string;
+  serial: string;
+  uptimeSeconds: number;
+  timestamp: string;
+  monitors: MonitorSnapshot;
+  relayListVersion: string | null;
+  activeDetections: ActiveDetectionSummary[];
+}
+
+export interface DetectionPayload {
+  kind: "detection";
+  macName: string;
+  signal: SignalType;
+  subject: string;
+  detail: string;
+  timestamp: string;
+}
+
+export interface NoticePayload {
+  kind: "notice";
+  macName: string;
+  noticeType: "sleep" | "shutdown";
+  serial: string;
+  timestamp: string;
+}
+
+export interface PowerEvent {
+  kind: "sleep" | "wake" | "shutdown" | "boot";
+  timestamp: string;
+}
+
+export interface WakePayload {
+  kind: "wake";
+  macName: string;
+  powerEvents: PowerEvent[];
+  serial: string;
+  timestamp: string;
+}
+
+export interface UninstallingPayload {
+  kind: "uninstalling";
+  macName: string;
+  serial: string;
+  timestamp: string;
+}
+
+export interface EmailMessage {
+  from: string;
+  to: string[];
+  cc: string[];
+  subject: string;
+  text: string;
+}
+
+export interface MailSender {
+  send(message: EmailMessage): Promise<void>;
+}
+
+export interface Clock {
+  now(): Date;
+}
+
+export type OnionooFetcher = () => Promise<string>;
+
+export const BLIND_SPOTS: readonly string[] = [
+  "bridged Tor (obfs4, webtunnel, Snowflake)",
+  "other devices (phone, hotspot, another computer)",
+  "VPN, proxy, and DNS-over-HTTPS (DoH)",
+  "TechLockdown tampering",
+  "a deliberately forged agent",
+  "windows hidden without the capture-exclusion flag",
+];
+
+export const HEARTBEAT_GAP_THRESHOLD_SECONDS = 600;
+export const EPISODE_CLOSE_THRESHOLD_SECONDS = 1800;
+export const ONIONOO_REFRESH_INTERVAL_SECONDS = 3600;
+export const HMAC_MAX_SKEW_SECONDS = 300;

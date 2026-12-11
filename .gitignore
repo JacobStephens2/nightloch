@@ -1,1 +1,11 @@
 .obsidian/
+agent/.build/
+server/node_modules/
+server/.wrangler/
+
+
+# Local caches and installed skill copies (restore from skills-lock.json)
+.wrangler/
+.agents/
+.claude/
+.grok/
