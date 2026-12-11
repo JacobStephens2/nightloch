@@ -14,5 +14,8 @@ crons = ["* * * * *"]
 
 [vars]
 FROM_EMAIL = "alerts@nightloch.com"
+# Recorded on the Partner dashboard but not emailed while these sensors are tuned.
+# Changing this list sends Partners a config-change Alert.
+DASHBOARD_ONLY_SIGNALS = "capture_hidden_window,protected_video"
 # MONITORED_USER_EMAIL is a Worker secret (kept out of this public repo):
 #   ./scripts/wrangler secret put MONITORED_USER_EMAIL --config server/wrangler.toml

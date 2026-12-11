@@ -1,4 +1,6 @@
 import { checkConfigChanges } from "./config";
+import { handleDashboardRequest } from "./dashboard";
+import { deliveryFor } from "./delivery";
 import { formatDetectionBody, ResendMailSender, sendAlertEmail } from "./email";
 import { closeStaleEpisodes, processMonitorTransitions, recordSighting } from "./episodes";
 import { verifySignedRequest } from "./hmac";
@@ -95,6 +97,15 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       if (request.method === "GET" && url.pathname === "/health") {
         return jsonResponse({ ok: true });
       }
+
+      const dashboardResponse = await handleDashboardRequest(request, env, {
+        nowSec: Math.floor(getClock().now().getTime() / 1000),
+        mailSender: getMailSender(env),
+      });
+      if (dashboardResponse) {
+        return dashboardResponse;
+      }
+
       if (request.method !== "POST") {
         return jsonResponse({ error: "Method not allowed" }, 405);
       }
@@ -177,15 +188,17 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         }
 
         for (const det of payload.activeDetections ?? []) {
+          const delivery = deliveryFor(env, det.signal);
           const { opened } = await recordSighting(
             env.DB,
             nowSec,
             payload.macName,
             det.signal,
             det.subject,
-            null
+            null,
+            delivery
           );
-          if (opened) {
+          if (opened && delivery === "email") {
             const syntheticDet: DetectionPayload = {
               kind: "detection",
               macName: payload.macName,
@@ -219,15 +232,17 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           return jsonResponse({ error: "Invalid detection payload" }, 400);
         }
 
+        const delivery = deliveryFor(env, payload.signal);
         const { opened } = await recordSighting(
           env.DB,
           nowSec,
           payload.macName,
           payload.signal,
           payload.subject,
-          payload.detail ?? null
+          payload.detail ?? null,
+          delivery
         );
-        if (opened) {
+        if (opened && delivery === "email") {
           await sendAlertEmail(
             env.DB,
             env,

@@ -1,0 +1,218 @@
+import { applyD1Migrations, env } from "cloudflare:test";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import detectionCaptureHidden from "../../contracts/detection-capture-hidden.json";
+import detectionProtectedVideo from "../../contracts/detection-protected-video.json";
+import detectionTorRelay from "../../contracts/detection-tor-relay.json";
+import { signPayload } from "../src/hmac";
+import { Clock, EmailMessage, Env, MailSender } from "../src/types";
+import { createWorker } from "../src/worker";
+
+const DASHBOARD_ONLY = "capture_hidden_window,protected_video";
+const T0 = Math.floor(new Date(detectionCaptureHidden.timestamp).getTime() / 1000);
+
+class FakeClock implements Clock {
+  constructor(private epochSeconds: number) {}
+  now(): Date {
+    return new Date(this.epochSeconds * 1000);
+  }
+  advanceSeconds(delta: number): void {
+    this.epochSeconds += delta;
+  }
+}
+
+class FakeMailSender implements MailSender {
+  public readonly sent: EmailMessage[] = [];
+  async send(message: EmailMessage): Promise<void> {
+    this.sent.push(message);
+  }
+}
+
+function makeWorkerEnv(overrides: Partial<Env> = {}): Env {
+  return {
+    DB: env.DB,
+    HMAC_SECRET: env.HMAC_SECRET,
+    RESEND_API_KEY: env.RESEND_API_KEY,
+    MONITORED_USER_EMAIL: env.MONITORED_USER_EMAIL,
+    FROM_EMAIL: env.FROM_EMAIL,
+    DASHBOARD_ONLY_SIGNALS: DASHBOARD_ONLY,
+    ...overrides,
+  };
+}
+
+async function signedPost(
+  worker: ReturnType<typeof createWorker>,
+  path: string,
+  payload: unknown,
+  timestampSec: number,
+  workerEnv = makeWorkerEnv()
+): Promise<Response> {
+  const rawBody = JSON.stringify(payload);
+  const sig = await signPayload(env.HMAC_SECRET, timestampSec, rawBody);
+  return worker.fetch(
+    new Request(`https://app.nightloch.com${path}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Nightloch-Timestamp": String(timestampSec),
+        "X-Nightloch-Signature": sig,
+      },
+      body: rawBody,
+    }),
+    workerEnv
+  );
+}
+
+function formPost(path: string, fields: Record<string, string>, cookie?: string): Request {
+  return new Request(`https://app.nightloch.com${path}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      ...(cookie ? { Cookie: cookie } : {}),
+    },
+    body: new URLSearchParams(fields).toString(),
+    redirect: "manual",
+  });
+}
+
+function linkTokenFrom(message: EmailMessage): string {
+  const match = message.text.match(/https:\/\/app\.nightloch\.com\/auth\?token=([0-9a-f]{64})/);
+  expect(match).not.toBeNull();
+  return match![1];
+}
+
+describe("Partner dashboard and dashboard-only delivery", () => {
+  beforeAll(async () => {
+    await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
+  });
+
+  beforeEach(async () => {
+    await env.DB.exec(
+      "DELETE FROM partners; DELETE FROM heartbeats; DELETE FROM episodes; DELETE FROM config_baseline; DELETE FROM monitor_states;"
+    );
+    await env.DB
+      .prepare("INSERT INTO partners (name, email, is_primary, active) VALUES (?, ?, 1, 1)")
+      .bind("Primary Partner", "partner@example.com")
+      .run();
+  });
+
+  it("records Capture-Hidden detections without emailing, while Tor detections still email", async () => {
+    const mail = new FakeMailSender();
+    const worker = createWorker({ clock: new FakeClock(T0), mailSender: mail });
+
+    const hidden = await signedPost(worker, "/v1/detection", detectionCaptureHidden, T0);
+    expect(hidden.status).toBe(200);
+    expect(await hidden.json()).toMatchObject({ ok: true, opened: true });
+
+    await signedPost(worker, "/v1/detection", { ...detectionProtectedVideo, timestamp: detectionCaptureHidden.timestamp }, T0);
+    expect(mail.sent).toHaveLength(0);
+
+    await signedPost(worker, "/v1/detection", { ...detectionTorRelay, timestamp: detectionCaptureHidden.timestamp }, T0);
+    expect(mail.sent).toHaveLength(1);
+    expect(mail.sent[0].text).toContain("Tor relay");
+  });
+
+  it("alerts Partners when signals move to dashboard-only delivery", async () => {
+    const mail = new FakeMailSender();
+    const worker = createWorker({
+      clock: new FakeClock(T0),
+      mailSender: mail,
+      onionooFetcher: async () => JSON.stringify({ relays: [] }),
+    });
+
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv({ DASHBOARD_ONLY_SIGNALS: "" }));
+    expect(mail.sent).toHaveLength(0);
+
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    expect(mail.sent).toHaveLength(1);
+    expect(mail.sent[0].to).toEqual(["partner@example.com"]);
+    expect(mail.sent[0].text).toContain(
+      "Signals recorded on the dashboard but no longer emailed changed:\n  old: (none)\n  new: capture_hidden_window, protected_video"
+    );
+  });
+
+  it("emails a sign-in link only to registered addresses, with the same response either way", async () => {
+    const mail = new FakeMailSender();
+    const worker = createWorker({ clock: new FakeClock(T0), mailSender: mail });
+
+    const known = await worker.fetch(formPost("/login", { email: " Partner@Example.com " }), makeWorkerEnv());
+    const unknown = await worker.fetch(formPost("/login", { email: "stranger@example.com" }), makeWorkerEnv());
+
+    expect(known.status).toBe(200);
+    expect(unknown.status).toBe(200);
+    expect(await known.text()).toBe(await unknown.text());
+
+    expect(mail.sent).toHaveLength(1);
+    expect(mail.sent[0].to).toEqual(["partner@example.com"]);
+    expect(mail.sent[0].cc).toEqual([]);
+    linkTokenFrom(mail.sent[0]);
+  });
+
+  it("signs a Partner in from the emailed link and shows every episode with how it was delivered", async () => {
+    const mail = new FakeMailSender();
+    const worker = createWorker({ clock: new FakeClock(T0), mailSender: mail });
+    await signedPost(worker, "/v1/detection", detectionCaptureHidden, T0);
+    await signedPost(worker, "/v1/detection", { ...detectionTorRelay, timestamp: detectionCaptureHidden.timestamp }, T0);
+
+    const signedOut = await worker.fetch(new Request("https://app.nightloch.com/dashboard", { redirect: "manual" }), makeWorkerEnv());
+    expect(signedOut.status).toBe(303);
+    expect(signedOut.headers.get("Location")).toBe("/login");
+
+    await worker.fetch(formPost("/login", { email: "partner@example.com" }), makeWorkerEnv());
+    const token = linkTokenFrom(mail.sent[mail.sent.length - 1]);
+
+    // Opening the link (as a mail scanner would) must not consume it.
+    const landing = await worker.fetch(new Request(`https://app.nightloch.com/auth?token=${token}`), makeWorkerEnv());
+    expect(landing.status).toBe(200);
+    expect(landing.headers.get("Set-Cookie")).toBeNull();
+    expect(await landing.text()).toContain('<form method="post" action="/auth">');
+
+    const signIn = await worker.fetch(formPost("/auth", { token }), makeWorkerEnv());
+    expect(signIn.status).toBe(303);
+    expect(signIn.headers.get("Location")).toBe("/dashboard");
+    const setCookie = signIn.headers.get("Set-Cookie") ?? "";
+    expect(setCookie).toMatch(/^nl_session=[0-9a-f]{64};/);
+    expect(setCookie).toContain("HttpOnly");
+    expect(setCookie).toContain("Secure");
+    expect(setCookie).toContain("SameSite=Lax");
+    const cookie = setCookie.split(";")[0];
+
+    const dashboard = await worker.fetch(
+      new Request("https://app.nightloch.com/dashboard", { headers: { Cookie: cookie } }),
+      makeWorkerEnv()
+    );
+    expect(dashboard.status).toBe(200);
+    const html = await dashboard.text();
+    expect(html).toContain("MysteryBrowser");
+    expect(html).toContain("Dashboard only");
+    expect(html).toContain("custom-browser");
+    expect(html).toContain("Emailed");
+    expect(html).toContain("Dec 10, 6:14 PM EST");
+
+    const reused = await worker.fetch(formPost("/auth", { token }), makeWorkerEnv());
+    expect(reused.status).toBe(400);
+    expect(reused.headers.get("Set-Cookie")).toBeNull();
+  });
+
+  it("refuses an expired link and escapes app names on the dashboard", async () => {
+    const clock = new FakeClock(T0);
+    const mail = new FakeMailSender();
+    const worker = createWorker({ clock, mailSender: mail });
+    await signedPost(worker, "/v1/detection", { ...detectionCaptureHidden, subject: "<img src=x onerror=alert(1)>" }, T0);
+
+    await worker.fetch(formPost("/login", { email: "partner@example.com" }), makeWorkerEnv());
+    const stale = linkTokenFrom(mail.sent[mail.sent.length - 1]);
+    clock.advanceSeconds(16 * 60);
+    expect((await worker.fetch(formPost("/auth", { token: stale }), makeWorkerEnv())).status).toBe(400);
+
+    await worker.fetch(formPost("/login", { email: "partner@example.com" }), makeWorkerEnv());
+    const fresh = linkTokenFrom(mail.sent[mail.sent.length - 1]);
+    const signIn = await worker.fetch(formPost("/auth", { token: fresh }), makeWorkerEnv());
+    const cookie = (signIn.headers.get("Set-Cookie") ?? "").split(";")[0];
+
+    const html = await (
+      await worker.fetch(new Request("https://app.nightloch.com/dashboard", { headers: { Cookie: cookie } }), makeWorkerEnv())
+    ).text();
+    expect(html).toContain("&lt;img src=x onerror=alert(1)&gt;");
+    expect(html).not.toContain("<img src=x");
+  });
+});

@@ -4,6 +4,8 @@ export interface Env {
   RESEND_API_KEY: string;
   MONITORED_USER_EMAIL: string;
   FROM_EMAIL?: string;
+  /** Comma-separated signals recorded for the dashboard but not emailed. */
+  DASHBOARD_ONLY_SIGNALS?: string;
 }
 
 export type SignalType =

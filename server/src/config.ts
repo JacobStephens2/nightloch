@@ -1,3 +1,4 @@
+import { dashboardOnlySignals } from "./delivery";
 import { getActivePartnerEmails, sendEmailToRecipients } from "./email";
 import {
   EPISODE_CLOSE_THRESHOLD_SECONDS,
@@ -16,6 +17,8 @@ interface ConfigSnapshot {
   monitoredUserEmail: string;
   heartbeatGapThresholdSeconds: number;
   episodeCloseThresholdSeconds: number;
+  /** Absent in baselines written before dashboard-only delivery existed. */
+  dashboardOnlySignals?: string[];
   secrets: {
     HMAC_SECRET: SecretSummary;
     RESEND_API_KEY: SecretSummary;
@@ -44,6 +47,7 @@ async function buildConfigSnapshot(db: D1Database, env: Env): Promise<ConfigSnap
     monitoredUserEmail: env.MONITORED_USER_EMAIL || "",
     heartbeatGapThresholdSeconds: HEARTBEAT_GAP_THRESHOLD_SECONDS,
     episodeCloseThresholdSeconds: EPISODE_CLOSE_THRESHOLD_SECONDS,
+    dashboardOnlySignals: dashboardOnlySignals(env),
     secrets: {
       HMAC_SECRET: await summarizeSecret(env.HMAC_SECRET),
       RESEND_API_KEY: await summarizeSecret(env.RESEND_API_KEY),
@@ -72,6 +76,14 @@ function diffConfigs(prev: ConfigSnapshot, next: ConfigSnapshot): string[] {
   if (prev.episodeCloseThresholdSeconds !== next.episodeCloseThresholdSeconds) {
     changes.push(
       `Episode close threshold changed: old=${prev.episodeCloseThresholdSeconds}s -> new=${next.episodeCloseThresholdSeconds}s`
+    );
+  }
+
+  const prevDashboardOnly = prev.dashboardOnlySignals ?? [];
+  const nextDashboardOnly = next.dashboardOnlySignals ?? [];
+  if (JSON.stringify(prevDashboardOnly) !== JSON.stringify(nextDashboardOnly)) {
+    changes.push(
+      `Signals recorded on the dashboard but no longer emailed changed:\n  old: ${prevDashboardOnly.join(", ") || "(none)"}\n  new: ${nextDashboardOnly.join(", ") || "(none)"}`
     );
   }
 

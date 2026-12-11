@@ -20,7 +20,8 @@ export async function recordSighting(
   macName: string,
   signal: string,
   subject: string,
-  detail: string | null
+  detail: string | null,
+  delivery: "email" | "dashboard" = "email"
 ): Promise<{ opened: boolean }> {
   const existing = await db
     .prepare(
@@ -41,10 +42,10 @@ export async function recordSighting(
 
   await db
     .prepare(
-      `INSERT INTO episodes (mac_name, signal, subject, detail, started_at, last_seen_at, ended_at)
-       VALUES (?, ?, ?, ?, ?, ?, NULL)`
+      `INSERT INTO episodes (mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery)
+       VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`
     )
-    .bind(macName, signal, subject, detail, nowSec, nowSec)
+    .bind(macName, signal, subject, detail, nowSec, nowSec, delivery)
     .run();
   return { opened: true };
 }
