@@ -1,0 +1,534 @@
+import { applyD1Migrations, env } from "cloudflare:test";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import detectionCaptureHidden from "../../contracts/detection-capture-hidden.json";
+import detectionProtectedVideo from "../../contracts/detection-protected-video.json";
+import detectionRelayStale from "../../contracts/detection-relay-stale.json";
+import detectionTorProcess from "../../contracts/detection-tor-process.json";
+import detectionTorRelay from "../../contracts/detection-tor-relay.json";
+import heartbeatContract from "../../contracts/heartbeat.json";
+import hmacVector from "../../contracts/hmac-test-vector.json";
+import noticeSleepContract from "../../contracts/notice-sleep.json";
+import uninstallingContract from "../../contracts/uninstalling.json";
+import wakeContract from "../../contracts/wake.json";
+import { signPayload } from "../src/hmac";
+import { BLIND_SPOTS, Clock, EmailMessage, Env, MailSender } from "../src/types";
+import { createWorker } from "../src/worker";
+
+class FakeClock implements Clock {
+  constructor(private epochSeconds: number) {}
+
+  now(): Date {
+    return new Date(this.epochSeconds * 1000);
+  }
+
+  setEpochSeconds(sec: number): void {
+    this.epochSeconds = sec;
+  }
+
+  advanceSeconds(delta: number): void {
+    this.epochSeconds += delta;
+  }
+}
+
+class FakeMailSender implements MailSender {
+  public readonly sent: EmailMessage[] = [];
+
+  async send(message: EmailMessage): Promise<void> {
+    this.sent.push(message);
+  }
+}
+
+function makeWorkerEnv(overrides: Partial<Env> = {}): Env {
+  return {
+    DB: env.DB,
+    HMAC_SECRET: env.HMAC_SECRET,
+    RESEND_API_KEY: env.RESEND_API_KEY,
+    MONITORED_USER_EMAIL: env.MONITORED_USER_EMAIL,
+    FROM_EMAIL: env.FROM_EMAIL,
+    ...overrides,
+  };
+}
+
+async function signedPost(
+  worker: ReturnType<typeof createWorker>,
+  path: string,
+  payload: unknown,
+  timestampSec: number,
+  secret = env.HMAC_SECRET,
+  workerEnv = makeWorkerEnv()
+): Promise<Response> {
+  const rawBody = typeof payload === "string" ? payload : JSON.stringify(payload);
+  const sig = await signPayload(secret, timestampSec, rawBody);
+  const req = new Request(`https://app.nightloch.com${path}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Nightloch-Timestamp": String(timestampSec),
+      "X-Nightloch-Signature": sig,
+    },
+    body: rawBody,
+  });
+  return worker.fetch(req, workerEnv);
+}
+
+describe("Seam A: Nightloch Worker + D1", () => {
+  beforeAll(async () => {
+    await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
+  });
+
+  beforeEach(async () => {
+    await env.DB.exec(
+      [
+        "DELETE FROM partners;",
+        "DELETE FROM heartbeats;",
+        "DELETE FROM episodes;",
+        "DELETE FROM tor_relay_state;",
+        "DELETE FROM gap_state;",
+        "DELETE FROM monitor_states;",
+        "DELETE FROM power_notices;",
+        "DELETE FROM uninstall_state;",
+        "DELETE FROM config_baseline;",
+        "DELETE FROM coverage_rollups;",
+        "DELETE FROM report_state;",
+      ].join(" ")
+    );
+    await env.DB
+      .prepare("INSERT INTO partners (name, email, is_primary, active) VALUES (?, ?, 1, 1)")
+      .bind("Primary Partner", "partner@example.com")
+      .run();
+  });
+
+  it("verifies the shared HMAC test vector and rejects unsigned, invalid, or stale requests", async () => {
+    const baseSec = hmacVector.timestamp;
+    const clock = new FakeClock(baseSec);
+    const mail = new FakeMailSender();
+    const worker = createWorker({ clock, mailSender: mail });
+
+    const computed = await signPayload(hmacVector.key, hmacVector.timestamp, hmacVector.body);
+    expect(computed).toBe(hmacVector.signatureHex);
+
+    const bodyStr = JSON.stringify(heartbeatContract);
+
+    const unsignedRes = await worker.fetch(
+      new Request("https://app.nightloch.com/v1/heartbeat", {
+        method: "POST",
+        body: bodyStr,
+      }),
+      makeWorkerEnv()
+    );
+    expect(unsignedRes.status).toBe(401);
+
+    const badSigRes = await signedPost(worker, "/v1/heartbeat", heartbeatContract, baseSec, "wrong-secret");
+    expect(badSigRes.status).toBe(401);
+
+    const staleRes = await signedPost(worker, "/v1/heartbeat", heartbeatContract, baseSec - 301);
+    expect(staleRes.status).toBe(401);
+
+    const countRow = await env.DB.prepare("SELECT COUNT(*) AS cnt FROM heartbeats").first<{ cnt: number }>();
+    expect(countRow?.cnt).toBe(0);
+    expect(mail.sent).toHaveLength(0);
+  });
+
+  it("stores Heartbeats, returns updated vs unchanged relay list, and alerts once on >10m Heartbeat Gap", async () => {
+    const t0 = Math.floor(new Date(heartbeatContract.timestamp).getTime() / 1000);
+    const clock = new FakeClock(t0);
+    const mail = new FakeMailSender();
+    const onionooJson = JSON.stringify({
+      relays: [
+        { a: ["198.51.100.10", "[2001:db8::10]"] },
+        { a: ["198.51.100.11"] },
+      ],
+    });
+    const worker = createWorker({
+      clock,
+      mailSender: mail,
+      onionooFetcher: async () => onionooJson,
+    });
+
+    // Add second partner before baseline config snapshot
+    await env.DB
+      .prepare("INSERT INTO partners (name, email, is_primary, active) VALUES (?, ?, 0, 1)")
+      .bind("Second Partner", "partner2@example.com")
+      .run();
+
+    // Seed relay list + baseline config via cron
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+
+    // First-boot heartbeat with relayListVersion omitted (undefined in JSON) succeeds
+    const { relayListVersion: _omitted, ...firstBootHeartbeat } = heartbeatContract;
+    const hbBoot = await signedPost(worker, "/v1/heartbeat", firstBootHeartbeat, t0 - 60);
+    expect(hbBoot.status).toBe(200);
+    const hbBootJson = (await hbBoot.json()) as { ok: boolean; relayList: { status: string; version: string } };
+    expect(hbBootJson.ok).toBe(true);
+    expect(hbBootJson.relayList.status).toBe("updated");
+
+    // First heartbeat has older relayListVersion -> receives updated relay list
+    const hb1 = await signedPost(worker, "/v1/heartbeat", heartbeatContract, t0);
+    expect(hb1.status).toBe(200);
+    const hb1Json = (await hb1.json()) as {
+      ok: boolean;
+      relayList: { status: string; version: string; ips?: string[] };
+    };
+    expect(hb1Json.ok).toBe(true);
+    expect(hb1Json.relayList.status).toBe("updated");
+    expect(hb1Json.relayList.ips).toContain("198.51.100.10");
+    expect(hb1Json.relayList.ips).toContain("2001:db8::10");
+
+    // Second heartbeat with matching version -> unchanged
+    clock.advanceSeconds(60);
+    const hb2Payload = { ...heartbeatContract, relayListVersion: hb1Json.relayList.version };
+    const hb2 = await signedPost(worker, "/v1/heartbeat", hb2Payload, t0 + 60);
+    const hb2Json = (await hb2.json()) as { ok: boolean; relayList: { status: string; version: string } };
+    expect(hb2Json.relayList.status).toBe("unchanged");
+    expect(hb2Json.relayList.version).toBe(hb1Json.relayList.version);
+
+    // Advance 600s -> not yet > 10m
+    clock.advanceSeconds(600);
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    expect(mail.sent).toHaveLength(0);
+
+    // Advance 60s more (660s total since last heartbeat) -> exactly one Heartbeat Gap alert
+    clock.advanceSeconds(60);
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    expect(mail.sent).toHaveLength(1);
+    expect(mail.sent[0].to).toEqual(["partner@example.com", "partner2@example.com"]);
+    expect(mail.sent[0].cc).toEqual(["monitored@example.com"]);
+    expect(mail.sent[0].subject).toContain("MacBook-Pro");
+    expect(mail.sent[0].text).toContain("Heartbeat");
+
+    // Another cron tick while still silent sends no duplicate gap alert
+    clock.advanceSeconds(60);
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    expect(mail.sent).toHaveLength(1);
+
+    // Resuming heartbeats sends exactly one resumed alert with duration
+    clock.advanceSeconds(60);
+    await signedPost(worker, "/v1/heartbeat", hb2Payload, clock.now().getTime() / 1000);
+    expect(mail.sent).toHaveLength(2);
+    expect(mail.sent[1].text).toContain("Heartbeats resumed on MacBook-Pro after");
+  });
+
+  it("handles sleep notice + power log clearing and alerts on uncovered wake gaps (#4)", async () => {
+    const tHb = Math.floor(new Date("2026-12-10T22:00:00Z").getTime() / 1000);
+    const clock = new FakeClock(tHb);
+    const mail = new FakeMailSender();
+    const worker = createWorker({
+      clock,
+      mailSender: mail,
+      onionooFetcher: async () => JSON.stringify({ relays: [{ a: ["198.51.100.10"] }] }),
+    });
+
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    await signedPost(worker, "/v1/heartbeat", { ...heartbeatContract, timestamp: "2026-12-10T22:00:00Z" }, tHb);
+    await signedPost(worker, "/v1/notice", noticeSleepContract, tHb);
+
+    // Overnight sleep (no alert during sleep because sleep notice is active)
+    clock.advanceSeconds(3600);
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    expect(mail.sent).toHaveLength(0);
+
+    // Wake with covering power log -> covered, no alert
+    const tWake = Math.floor(new Date(wakeContract.timestamp).getTime() / 1000);
+    clock.setEpochSeconds(tWake);
+    const wakeOk = await signedPost(worker, "/v1/wake", wakeContract, tWake);
+    expect(wakeOk.status).toBe(200);
+    expect((await wakeOk.json()) as { covered: boolean }).toMatchObject({ covered: true });
+    expect(mail.sent).toHaveLength(0);
+
+    // Forged sleep notice followed by wake with NO covering sleep events -> alerts after wake!
+    await signedPost(worker, "/v1/heartbeat", { ...heartbeatContract, timestamp: wakeContract.timestamp }, tWake);
+    await signedPost(worker, "/v1/notice", { ...noticeSleepContract, timestamp: wakeContract.timestamp }, tWake);
+
+    const tBadWake = tWake + 7200;
+    clock.setEpochSeconds(tBadWake);
+    const wakeBad = await signedPost(
+      worker,
+      "/v1/wake",
+      { ...wakeContract, timestamp: new Date(tBadWake * 1000).toISOString(), powerEvents: [] },
+      tBadWake
+    );
+    expect((await wakeBad.json()) as { covered: boolean }).toMatchObject({ covered: false });
+    expect(mail.sent).toHaveLength(1);
+    expect(mail.sent[0].text).toContain("unexplained Heartbeat Gap");
+  });
+
+  it("refreshes Onionoo hourly and preserves previous relay set when fetch fails (#9)", async () => {
+    const t0 = 1_765_400_000;
+    const clock = new FakeClock(t0);
+    const mail = new FakeMailSender();
+    let shouldFail = false;
+    let fetchCalls = 0;
+
+    const worker = createWorker({
+      clock,
+      mailSender: mail,
+      onionooFetcher: async () => {
+        fetchCalls += 1;
+        if (shouldFail) {
+          throw new Error("network down");
+        }
+        return JSON.stringify({ relays: [{ a: ["198.51.100.10"] }] });
+      },
+    });
+
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    expect(fetchCalls).toBe(1);
+    const firstRow = await env.DB
+      .prepare("SELECT version, fetched_at, ips_json FROM tor_relay_state WHERE id = 1")
+      .first<{ version: string; fetched_at: number; ips_json: string }>();
+    expect(firstRow?.fetched_at).toBe(t0);
+    expect(JSON.parse(firstRow!.ips_json)).toEqual(["198.51.100.10"]);
+
+    clock.advanceSeconds(1800);
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    expect(fetchCalls).toBe(1);
+
+    shouldFail = true;
+    clock.advanceSeconds(2000);
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    expect(fetchCalls).toBe(2);
+    const preserved = await env.DB
+      .prepare("SELECT version, fetched_at, ips_json FROM tor_relay_state WHERE id = 1")
+      .first<{ version: string; fetched_at: number; ips_json: string }>();
+    expect(preserved?.version).toBe(firstRow?.version);
+    expect(preserved?.fetched_at).toBe(t0);
+  });
+
+  it("opens, deduplicates, closes after 30m, and re-opens Tor, Capture-Hidden, and Protected-Video episodes (#7, #9, #10, #13)", async () => {
+    const tRelay = Math.floor(new Date(detectionTorRelay.timestamp).getTime() / 1000);
+    const clock = new FakeClock(tRelay);
+    const mail = new FakeMailSender();
+    const worker = createWorker({
+      clock,
+      mailSender: mail,
+      onionooFetcher: async () => JSON.stringify({ relays: [{ a: ["198.51.100.10"] }] }),
+    });
+
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+
+    const res1 = await signedPost(worker, "/v1/detection", detectionTorRelay, tRelay);
+    expect(res1.status).toBe(200);
+    expect(mail.sent).toHaveLength(1);
+    expect(mail.sent[0].text).toContain("custom-browser");
+    expect(mail.sent[0].text).toContain("Tor relay");
+
+    clock.advanceSeconds(300);
+    await signedPost(worker, "/v1/detection", detectionTorRelay, tRelay + 300);
+    expect(mail.sent).toHaveLength(1);
+
+    clock.advanceSeconds(1801);
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+
+    await signedPost(worker, "/v1/detection", detectionTorRelay, tRelay + 2101);
+    expect(mail.sent).toHaveLength(2);
+
+    await signedPost(worker, "/v1/detection", detectionTorProcess, tRelay + 2101);
+    expect(mail.sent).toHaveLength(3);
+    expect(mail.sent[2].text).toContain("tor");
+
+    await signedPost(worker, "/v1/detection", detectionCaptureHidden, tRelay + 2101);
+    expect(mail.sent).toHaveLength(4);
+    expect(mail.sent[3].text).toContain("MysteryBrowser hid its window from screen capture at 6:14 PM EST");
+
+    await signedPost(worker, "/v1/detection", detectionRelayStale, tRelay + 2101);
+    expect(mail.sent).toHaveLength(5);
+    expect(mail.sent[4].text).toContain("24 hours stale");
+
+    await signedPost(worker, "/v1/detection", detectionProtectedVideo, tRelay + 2101);
+    expect(mail.sent).toHaveLength(6);
+    expect(mail.sent[5].text).toContain("Safari played protected video that screen capture couldn't see at 6:20 PM EST");
+  });
+
+  it("alerts once on Monitor degradation (including EverAccountable TCC) and once on recovery (#7, #8)", async () => {
+    const t0 = Math.floor(new Date(heartbeatContract.timestamp).getTime() / 1000);
+    const clock = new FakeClock(t0);
+    const mail = new FakeMailSender();
+    const worker = createWorker({ clock, mailSender: mail });
+
+    await signedPost(worker, "/v1/heartbeat", heartbeatContract, t0);
+    expect(mail.sent).toHaveLength(0);
+
+    clock.advanceSeconds(60);
+    const degraded = {
+      ...heartbeatContract,
+      monitors: {
+        ...heartbeatContract.monitors,
+        everAccountableRunning: false,
+        everAccountableScreenRecordingGranted: false,
+        nightlochScreenRecordingGranted: false,
+      },
+    };
+    await signedPost(worker, "/v1/heartbeat", degraded, t0 + 60);
+    expect(mail.sent).toHaveLength(3);
+
+    clock.advanceSeconds(60);
+    await signedPost(worker, "/v1/heartbeat", degraded, t0 + 120);
+    expect(mail.sent).toHaveLength(3);
+
+    clock.advanceSeconds(60);
+    await signedPost(worker, "/v1/heartbeat", heartbeatContract, t0 + 180);
+    expect(mail.sent).toHaveLength(6);
+    expect(mail.sent[3].text).toContain("recovered");
+  });
+
+  it("alerts old and new recipients on config changes and never exposes secret values (#6)", async () => {
+    const t0 = 1_765_400_000;
+    const clock = new FakeClock(t0);
+    const mail = new FakeMailSender();
+    const worker = createWorker({
+      clock,
+      mailSender: mail,
+      onionooFetcher: async () => JSON.stringify({ relays: [{ a: ["198.51.100.10"] }] }),
+    });
+
+    // Baseline run -> silent
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    expect(mail.sent).toHaveLength(0);
+
+    // Change partner recipient -> alerts BOTH old and new recipients
+    await env.DB
+      .prepare("UPDATE partners SET email = ? WHERE email = ?")
+      .bind("new-partner@example.com", "partner@example.com")
+      .run();
+    clock.advanceSeconds(60);
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    expect(mail.sent).toHaveLength(1);
+    expect(mail.sent[0].to).toEqual(["new-partner@example.com", "partner@example.com"]);
+    expect(mail.sent[0].text).toContain("partner@example.com");
+    expect(mail.sent[0].text).toContain("new-partner@example.com");
+
+    // Rotate secret -> alerts naming secret without leaking secret value
+    const rotatedSecret = "super-secret-rotated-value-12345";
+    clock.advanceSeconds(60);
+    await worker.scheduled(
+      {} as ScheduledController,
+      makeWorkerEnv({ HMAC_SECRET: rotatedSecret })
+    );
+    expect(mail.sent).toHaveLength(2);
+    expect(mail.sent[1].text).toContain("HMAC_SECRET");
+    expect(mail.sent[1].text).not.toContain(rotatedSecret);
+  });
+
+  it("sends uninstalling alert and suppresses Heartbeat Gap alerts until reinstall (#12)", async () => {
+    const t0 = Math.floor(new Date(uninstallingContract.timestamp).getTime() / 1000);
+    const clock = new FakeClock(t0);
+    const mail = new FakeMailSender();
+    const worker = createWorker({
+      clock,
+      mailSender: mail,
+      onionooFetcher: async () => JSON.stringify({ relays: [{ a: ["198.51.100.10"] }] }),
+    });
+
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    await signedPost(worker, "/v1/heartbeat", { ...heartbeatContract, timestamp: uninstallingContract.timestamp }, t0);
+
+    const res = await signedPost(worker, "/v1/uninstalling", uninstallingContract, t0);
+    expect(res.status).toBe(200);
+    expect(mail.sent).toHaveLength(1);
+    expect(mail.sent[0].text).toContain("Nightloch was uninstalled from MacBook-Pro");
+
+    // 20 minutes later -> NO Heartbeat Gap alert after acknowledged uninstall
+    clock.advanceSeconds(1200);
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    expect(mail.sent).toHaveLength(1);
+
+    // Reinstall heartbeat re-arms gap detection
+    const tReinstall = t0 + 1260;
+    await signedPost(
+      worker,
+      "/v1/heartbeat",
+      { ...heartbeatContract, timestamp: new Date(tReinstall * 1000).toISOString() },
+      tReinstall
+    );
+    clock.advanceSeconds(660);
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    expect(mail.sent).toHaveLength(2);
+    expect(mail.sent[1].text).toContain("has not received a Heartbeat");
+  });
+
+  it("sends Weekly Report once at Sunday 8pm ET across DST, clips week-boundary episodes, and retains rollups after 14d (#11)", async () => {
+    // Winter EST: 2026-12-14 01:00:00Z == Sunday 2026-12-13 20:00 EST (-05:00)
+    const winterReportEpoch = Math.floor(new Date("2026-12-14T01:00:00Z").getTime() / 1000);
+    const clock = new FakeClock(winterReportEpoch - 3600);
+    const mail = new FakeMailSender();
+    const worker = createWorker({
+      clock,
+      mailSender: mail,
+      onionooFetcher: async () => JSON.stringify({ relays: [{ a: ["198.51.100.10"] }] }),
+    });
+
+    // Seed old raw heartbeat > 14 days ago (should roll up & prune) + recent heartbeat within 600s of clock
+    const oldTs = winterReportEpoch - 15 * 86_400;
+    const recentTs = winterReportEpoch - 3600;
+    await env.DB
+      .prepare(
+        `INSERT INTO heartbeats (mac_name, serial, uptime_seconds, received_at, monitors_json, relay_list_version, active_detections_json)
+         VALUES ('MacBook-Pro', 'C02', 100, ?, '{}', 'v1', '[]'),
+                ('MacBook-Pro', 'C02', 200, ?, '{}', 'v1', '[]')`
+      )
+      .bind(oldTs, recentTs)
+      .run();
+
+    // Seed an episode that started 1 hour BEFORE the week boundary and ended 30m INTO the week
+    const weekStart = winterReportEpoch - 7 * 86_400;
+    await env.DB
+      .prepare(
+        `INSERT INTO episodes (mac_name, signal, subject, detail, started_at, last_seen_at, ended_at)
+         VALUES ('MacBook-Pro', 'tor_process', 'tor', 'running', ?, ?, ?)`
+      )
+      .bind(weekStart - 3600, weekStart + 1800, weekStart + 1800)
+      .run();
+
+    // At 19:00 EST -> NOT 20:00 yet, no Report (but rollups + 14-day pruning run!)
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    expect(mail.sent).toHaveLength(0);
+
+    const remainingOld = await env.DB
+      .prepare("SELECT COUNT(*) AS cnt FROM heartbeats WHERE received_at < ?")
+      .bind(winterReportEpoch - 14 * 86_400)
+      .first<{ cnt: number }>();
+    expect(remainingOld?.cnt).toBe(0);
+
+    const rollups = await env.DB
+      .prepare("SELECT COUNT(*) AS cnt FROM coverage_rollups")
+      .first<{ cnt: number }>();
+    expect(rollups?.cnt).toBeGreaterThanOrEqual(2);
+
+    // Keep heartbeat fresh before 20:00 EST tick so only the Weekly Report fires
+    await env.DB
+      .prepare("UPDATE heartbeats SET received_at = ?")
+      .bind(winterReportEpoch - 60)
+      .run();
+
+    // At 20:00 EST (Sunday) -> sends Weekly Report with clipped 30m in-week episode, Coverage, Blind Spots
+    clock.setEpochSeconds(winterReportEpoch);
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    expect(mail.sent).toHaveLength(1);
+    expect(mail.sent[0].subject).toContain("2026-12-13");
+    expect(mail.sent[0].text).toContain("30m in-week");
+    expect(mail.sent[0].text).toContain("Coverage:");
+    expect(mail.sent[0].text).toContain("Blind Spots");
+
+    // 1 minute later -> does not duplicate
+    clock.advanceSeconds(60);
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    expect(mail.sent).toHaveLength(1);
+
+    // Summer EDT: 2026-07-13 00:00:00Z == Sunday 2026-07-12 20:00 EDT (-04:00)
+    const summerReportEpoch = Math.floor(new Date("2026-07-13T00:00:00Z").getTime() / 1000);
+    await env.DB
+      .prepare("UPDATE heartbeats SET received_at = ?")
+      .bind(summerReportEpoch - 60)
+      .run();
+    clock.setEpochSeconds(summerReportEpoch);
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    expect(mail.sent).toHaveLength(2);
+    expect(mail.sent[1].subject).toContain("2026-07-12");
+    expect(mail.sent[1].text).toContain("quiet week");
+  });
+
+  it("documents bridged Tor and non-flag hidden windows in BLIND_SPOTS", () => {
+    expect(BLIND_SPOTS.some((s) => s.toLowerCase().includes("bridged tor"))).toBe(true);
+    expect(BLIND_SPOTS.some((s) => s.toLowerCase().includes("capture-exclusion flag"))).toBe(true);
+  });
+});

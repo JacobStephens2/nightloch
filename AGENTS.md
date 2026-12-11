@@ -14,6 +14,14 @@ Work on this repo strengthens accountability. That puts it on the permitted side
 
 Tickets labelled only `ready-for-agent` can be completed headless on a Mac: code plus seam tests, no `sudo`, no System Settings prompts. Tickets also labelled `ready-for-human` have a **Human verification** section (install with `sudo`, permission grants, real-email or real-app checks). Finish the agent-verifiable criteria, then leave the human ones unticked for an interactive session. Don't attempt them headless.
 
+### Cloudflare
+
+Run Wrangler through `scripts/wrangler`, never bare `wrangler`. It unsets the shell's `CLOUDFLARE_API_TOKEN`, which belongs to other tools and can't reach Workers or D1, so the `wrangler login` OAuth session is used. `server/package.json` scripts should call it too.
+
+The Resend sending key lives in vaulted-agent as `RESEND_NIGHTLOCH_WORKER_API_KEY`, never in the repo. Set it as a Worker secret without printing it: `va bash -c './scripts/wrangler secret put RESEND_API_KEY <<< "$RESEND_NIGHTLOCH_WORKER_API_KEY"'`.
+
+Provisioned: Worker `nightloch` on custom domain `app.nightloch.com`, and D1 database `nightloch` (`be12ee78-802f-4ffd-886e-eb53c60b7623`). Worker secrets: `HMAC_SECRET`, `RESEND_API_KEY`, and `MONITORED_USER_EMAIL` (a secret, not a `[vars]` entry, so the real address stays out of the repo).
+
 ## Agent skills
 
 ### Issue tracker

@@ -1,0 +1,234 @@
+import { getActivePartnerEmails, sendEmailToRecipients } from "./email";
+import { BLIND_SPOTS, Env, MailSender } from "./types";
+
+export type CoverageBucket =
+  | "awake_minutes"
+  | "explained_sleep_minutes"
+  | "unexplained_gap_minutes";
+
+export async function addCoverageMinutes(
+  db: D1Database,
+  macName: string,
+  startSec: number,
+  endSec: number,
+  bucket: CoverageBucket
+): Promise<void> {
+  if (endSec <= startSec) {
+    return;
+  }
+  let cursor = startSec;
+  while (cursor < endSec) {
+    const hourStart = Math.floor(cursor / 3600) * 3600;
+    const nextHour = hourStart + 3600;
+    const sliceEnd = Math.min(endSec, nextHour);
+    const minutes = Math.max(1, Math.round((sliceEnd - cursor) / 60));
+
+    await db
+      .prepare(
+        `INSERT INTO coverage_rollups (mac_name, hour_start, ${bucket})
+         VALUES (?, ?, ?)
+         ON CONFLICT(mac_name, hour_start) DO UPDATE SET
+           ${bucket} = MIN(60, coverage_rollups.${bucket} + excluded.${bucket})`
+      )
+      .bind(macName, hourStart, minutes)
+      .run();
+
+    cursor = sliceEnd;
+  }
+}
+
+export async function rollupAndPrune(db: D1Database, nowSec: number): Promise<void> {
+  const { results: hourlyRows } = await db
+    .prepare(
+      `SELECT mac_name,
+              CAST(received_at / 3600 AS INTEGER) * 3600 AS hour_start,
+              MIN(60, COUNT(*)) AS mins
+       FROM heartbeats
+       GROUP BY mac_name, hour_start`
+    )
+    .all<{ mac_name: string; hour_start: number; mins: number }>();
+
+  for (const row of hourlyRows) {
+    await db
+      .prepare(
+        `INSERT INTO coverage_rollups (mac_name, hour_start, awake_minutes)
+         VALUES (?, ?, ?)
+         ON CONFLICT(mac_name, hour_start) DO UPDATE SET
+           awake_minutes = MAX(coverage_rollups.awake_minutes, excluded.awake_minutes)`
+      )
+      .bind(row.mac_name, row.hour_start, row.mins)
+      .run();
+  }
+
+  const fourteenDaysAgo = nowSec - 14 * 86_400;
+  await db.prepare("DELETE FROM heartbeats WHERE received_at < ?").bind(fourteenDaysAgo).run();
+
+  const oneYearAgo = nowSec - 365 * 86_400;
+  await db.prepare("DELETE FROM coverage_rollups WHERE hour_start < ?").bind(oneYearAgo).run();
+  await db
+    .prepare("DELETE FROM episodes WHERE ended_at IS NOT NULL AND ended_at < ?")
+    .bind(oneYearAgo)
+    .run();
+  await db.prepare("DELETE FROM monitor_states WHERE changed_at < ?").bind(oneYearAgo).run();
+}
+
+export function getNewYorkTimeParts(date: Date): {
+  weekday: string;
+  weekKey: string;
+  hour: number;
+} {
+  const formatter = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    weekday: "short",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    hour12: false,
+  });
+
+  const parts = formatter.formatToParts(date);
+  const get = (type: string): string => parts.find((p) => p.type === type)?.value ?? "";
+  const rawHour = Number.parseInt(get("hour"), 10);
+  const hour = rawHour === 24 ? 0 : rawHour;
+
+  return {
+    weekday: get("weekday"),
+    weekKey: `${get("year")}-${get("month")}-${get("day")}`,
+    hour,
+  };
+}
+
+function formatDurationMinutes(seconds: number): string {
+  const mins = Math.max(0, Math.round(seconds / 60));
+  if (mins < 60) {
+    return `${mins}m`;
+  }
+  const hrs = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return rem === 0 ? `${hrs}h` : `${hrs}h ${rem}m`;
+}
+
+export async function maybeSendWeeklyReport(
+  db: D1Database,
+  env: Env,
+  mailSender: MailSender,
+  nowDate: Date
+): Promise<boolean> {
+  const nowSec = Math.floor(nowDate.getTime() / 1000);
+  const ny = getNewYorkTimeParts(nowDate);
+  if (ny.weekday !== "Sun" || ny.hour < 20) {
+    return false;
+  }
+
+  const existing = await db
+    .prepare("SELECT last_sent_week_key FROM report_state WHERE id = 1")
+    .first<{ last_sent_week_key: string }>();
+  if (existing?.last_sent_week_key === ny.weekKey) {
+    return false;
+  }
+
+  const recipients = await getActivePartnerEmails(db);
+  if (recipients.length === 0) {
+    return false;
+  }
+
+  const weekEndSec = nowSec;
+  const weekStartSec = weekEndSec - 7 * 86_400;
+
+  const { results: episodes } = await db
+    .prepare(
+      `SELECT mac_name, signal, subject, started_at, last_seen_at, ended_at
+       FROM episodes
+       WHERE started_at <= ? AND (ended_at IS NULL OR ended_at >= ?)
+       ORDER BY started_at ASC`
+    )
+    .bind(weekEndSec, weekStartSec)
+    .all<{
+      mac_name: string;
+      signal: string;
+      subject: string;
+      started_at: number;
+      last_seen_at: number;
+      ended_at: number | null;
+    }>();
+
+  const { results: coverageRows } = await db
+    .prepare(
+      `SELECT mac_name,
+              COALESCE(SUM(awake_minutes), 0) AS awake_m,
+              COALESCE(SUM(explained_sleep_minutes), 0) AS sleep_m,
+              COALESCE(SUM(unexplained_gap_minutes), 0) AS gap_m
+       FROM coverage_rollups
+       WHERE hour_start >= ? AND hour_start <= ?
+       GROUP BY mac_name`
+    )
+    .bind(Math.floor(weekStartSec / 3600) * 3600, weekEndSec)
+    .all<{ mac_name: string; awake_m: number; sleep_m: number; gap_m: number }>();
+
+  const { results: monitors } = await db
+    .prepare("SELECT mac_name, monitor_key, is_healthy FROM monitor_states ORDER BY mac_name, monitor_key")
+    .all<{ mac_name: string; monitor_key: string; is_healthy: number }>();
+
+  const episodeLines =
+    episodes.length === 0
+      ? ["  None (quiet week)"]
+      : episodes.map((ep) => {
+          const effectiveEnd = ep.ended_at ?? ep.last_seen_at;
+          const clippedStart = Math.max(ep.started_at, weekStartSec);
+          const clippedEnd = Math.min(effectiveEnd, weekEndSec);
+          const durationSec = Math.max(0, clippedEnd - clippedStart);
+          return `  - [${ep.mac_name}] ${ep.signal} (${ep.subject}): ${formatDurationMinutes(durationSec)} in-week`;
+        });
+
+  const coverageLines =
+    coverageRows.length === 0
+      ? ["  Awake & reporting: 0.0h | Explained sleep/shutdown: 0.0h | Unexplained gaps: 0.0h"]
+      : coverageRows.map(
+          (c) =>
+            `  - ${c.mac_name}: Awake & reporting ${(c.awake_m / 60).toFixed(1)}h | Explained sleep/shutdown ${(c.sleep_m / 60).toFixed(1)}h | Unexplained gaps ${(c.gap_m / 60).toFixed(1)}h`
+        );
+
+  const monitorLines =
+    monitors.length === 0
+      ? ["  No monitors recorded yet"]
+      : monitors.map(
+          (m) => `  - [${m.mac_name}] ${m.monitor_key}: ${m.is_healthy === 1 ? "healthy" : "UNHEALTHY"}`
+        );
+
+  const blindSpotLines = BLIND_SPOTS.map((spot) => `  - ${spot}`);
+
+  const body = [
+    `Nightloch Weekly Report (${ny.weekKey})`,
+    "",
+    "Alert Episodes:",
+    ...episodeLines,
+    "",
+    "Coverage:",
+    ...coverageLines,
+    "",
+    "Monitor States:",
+    ...monitorLines,
+    "",
+    "Blind Spots (a clean report is never proof against these):",
+    ...blindSpotLines,
+  ].join("\n");
+
+  await sendEmailToRecipients(
+    env,
+    mailSender,
+    recipients,
+    `Weekly Accountability Report (${ny.weekKey})`,
+    body
+  );
+
+  await db
+    .prepare(
+      `INSERT INTO report_state (id, last_sent_week_key, sent_at) VALUES (1, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET last_sent_week_key = excluded.last_sent_week_key, sent_at = excluded.sent_at`
+    )
+    .bind(ny.weekKey, nowSec)
+    .run();
+
+  return true;
+}

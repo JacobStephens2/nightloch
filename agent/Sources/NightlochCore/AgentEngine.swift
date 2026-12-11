@@ -1,0 +1,143 @@
+import Foundation
+
+public final class AgentEngine: @unchecked Sendable {
+    private let secretKey: String
+    private let startedAt: Date
+    private let blackRegionDetector: BlackRegionDetector
+    public private(set) var relayList: RelayListState
+
+    public init(
+        secretKey: String,
+        relayList: RelayListState = RelayListState(),
+        startedAt: Date = Date(),
+        blackRegionConfig: BlackRegionConfig = BlackRegionConfig()
+    ) {
+        self.secretKey = secretKey
+        self.relayList = relayList
+        self.startedAt = startedAt
+        self.blackRegionDetector = BlackRegionDetector(config: blackRegionConfig)
+    }
+
+    public func allDetections(for snapshot: SystemSnapshot) -> [DetectionPayload] {
+        let windowDetections = WindowFlagDetector.detect(
+            windows: snapshot.windows,
+            timestamp: snapshot.timestamp,
+            macName: snapshot.macName
+        )
+        let torDetections = TorDetector.detect(
+            connections: snapshot.connections,
+            processes: snapshot.processes,
+            relayList: relayList,
+            now: snapshot.timestamp,
+            macName: snapshot.macName,
+            agentStartedAt: startedAt
+        )
+        return windowDetections + torDetections
+    }
+
+    public func evaluatePoll(snapshot: SystemSnapshot) throws -> [SignedRequest] {
+        let ts = Int64(snapshot.timestamp.timeIntervalSince1970)
+        return try allDetections(for: snapshot).map { detection in
+            let body = try CanonicalJSON.encode(detection)
+            return WireSigner.sign(path: "/v1/detection", body: body, timestamp: ts, secretKey: secretKey)
+        }
+    }
+
+    public func evaluateProtectedVideo(
+        frames: [FrameSample],
+        audioStates: [AudioStateSnapshot],
+        now: Date,
+        macName: String
+    ) throws -> [SignedRequest] {
+        let ts = Int64(now.timeIntervalSince1970)
+        let detections = blackRegionDetector.evaluate(
+            frames: frames,
+            audioStates: audioStates,
+            now: now,
+            macName: macName
+        )
+        return try detections.map { detection in
+            let body = try CanonicalJSON.encode(detection)
+            return WireSigner.sign(path: "/v1/detection", body: body, timestamp: ts, secretKey: secretKey)
+        }
+    }
+
+    public func buildHeartbeat(snapshot: SystemSnapshot) throws -> SignedRequest {
+        let summaries = allDetections(for: snapshot).map {
+            ActiveDetectionSummary(signal: $0.signal, subject: $0.subject)
+        }
+        let payload = HeartbeatPayload(
+            activeDetections: summaries,
+            macName: snapshot.macName,
+            monitors: snapshot.monitors,
+            relayListVersion: relayList.version,
+            serial: snapshot.hardwareSerial,
+            timestamp: snapshot.timestamp,
+            uptimeSeconds: snapshot.uptimeSeconds
+        )
+        let body = try CanonicalJSON.encode(payload)
+        let ts = Int64(snapshot.timestamp.timeIntervalSince1970)
+        return WireSigner.sign(path: "/v1/heartbeat", body: body, timestamp: ts, secretKey: secretKey)
+    }
+
+    public func buildNotice(
+        type: NoticeType,
+        macName: String,
+        serial: String,
+        timestamp: Date
+    ) throws -> SignedRequest {
+        let payload = NoticePayload(
+            macName: macName,
+            noticeType: type,
+            serial: serial,
+            timestamp: timestamp
+        )
+        let body = try CanonicalJSON.encode(payload)
+        let ts = Int64(timestamp.timeIntervalSince1970)
+        return WireSigner.sign(path: "/v1/notice", body: body, timestamp: ts, secretKey: secretKey)
+    }
+
+    public func buildWake(
+        macName: String,
+        serial: String,
+        powerEvents: [PowerEvent],
+        timestamp: Date
+    ) throws -> SignedRequest {
+        let payload = WakePayload(
+            macName: macName,
+            powerEvents: powerEvents,
+            serial: serial,
+            timestamp: timestamp
+        )
+        let body = try CanonicalJSON.encode(payload)
+        let ts = Int64(timestamp.timeIntervalSince1970)
+        return WireSigner.sign(path: "/v1/wake", body: body, timestamp: ts, secretKey: secretKey)
+    }
+
+    public func buildUninstalling(
+        macName: String,
+        serial: String,
+        timestamp: Date
+    ) throws -> SignedRequest {
+        let payload = UninstallingPayload(
+            macName: macName,
+            serial: serial,
+            timestamp: timestamp
+        )
+        let body = try CanonicalJSON.encode(payload)
+        let ts = Int64(timestamp.timeIntervalSince1970)
+        return WireSigner.sign(path: "/v1/uninstalling", body: body, timestamp: ts, secretKey: secretKey)
+    }
+
+    public func applyHeartbeatResponse(_ response: HeartbeatResponse) {
+        guard response.relayList.status == "updated" else {
+            return
+        }
+        let ips = response.relayList.ips ?? []
+        relayList = RelayListState(
+            version: response.relayList.version,
+            fetchedAt: response.relayList.fetchedAt,
+            ips: Set(ips)
+        )
+    }
+}

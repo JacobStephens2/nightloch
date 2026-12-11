@@ -1,0 +1,5 @@
+#!/bin/sh
+# Run Wrangler with the OAuth login from `wrangler login`. The shell's
+# CLOUDFLARE_API_TOKEN belongs to other tools and lacks Workers/D1 access,
+# and Wrangler would otherwise prefer it over the login.
+exec env -u CLOUDFLARE_API_TOKEN npx --yes wrangler@4.152.0 "$@"

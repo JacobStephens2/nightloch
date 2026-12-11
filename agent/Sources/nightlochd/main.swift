@@ -1,0 +1,181 @@
+import Darwin
+import Foundation
+import NightlochCore
+
+func startSocketListener(socketPath: String, onReport: @escaping @Sendable (UserAgentReport) -> Void) {
+    DispatchQueue.global(qos: .utility).async {
+        Darwin.unlink(socketPath)
+        let serverFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard serverFD >= 0 else { return }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(socketPath.utf8CString)
+        guard pathBytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else {
+            Darwin.close(serverFD)
+            return
+        }
+        withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+            buf.copyBytes(from: pathBytes.map { UInt8(bitPattern: $0) })
+        }
+
+        let bound = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(serverFD, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard bound == 0 else {
+            Darwin.close(serverFD)
+            return
+        }
+        Darwin.chmod(socketPath, 0o666)
+        guard Darwin.listen(serverFD, 16) == 0 else {
+            Darwin.close(serverFD)
+            return
+        }
+
+        while true {
+            let clientFD = Darwin.accept(serverFD, nil, nil)
+            if clientFD < 0 { continue }
+            var data = Data()
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n = Darwin.recv(clientFD, &buf, buf.count, 0)
+                if n <= 0 { break }
+                data.append(contentsOf: buf[0..<n])
+            }
+            Darwin.close(clientFD)
+
+            if let report = try? CanonicalJSON.decode(UserAgentReport.self, from: data) {
+                onReport(report)
+            }
+        }
+    }
+}
+
+func makeURLRequest(for signed: SignedRequest, baseURL: URL) -> URLRequest? {
+    guard let url = URL(string: signed.path, relativeTo: baseURL) else { return nil }
+    var req = URLRequest(url: url)
+    req.httpMethod = "POST"
+    req.timeoutInterval = 10
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.setValue(String(signed.timestamp), forHTTPHeaderField: "X-Nightloch-Timestamp")
+    req.setValue(signed.signatureHex, forHTTPHeaderField: "X-Nightloch-Signature")
+    req.httpBody = signed.body
+    return req
+}
+
+func sendSignedRequest(_ signed: SignedRequest, baseURL: URL) async -> Data? {
+    guard let req = makeURLRequest(for: signed, baseURL: baseURL) else { return nil }
+    do {
+        let (data, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            fputs("nightlochd: \(signed.path) failed: HTTP \(code)\n", stderr)
+            return nil
+        }
+        return data
+    } catch {
+        fputs("nightlochd: \(signed.path) failed: \(error.localizedDescription)\n", stderr)
+        return nil
+    }
+}
+
+func sendSignedRequestSync(_ signed: SignedRequest, baseURL: URL) -> Bool {
+    guard let req = makeURLRequest(for: signed, baseURL: baseURL) else { return false }
+    let sem = DispatchSemaphore(value: 0)
+    final class Box: @unchecked Sendable {
+        var ok = false
+    }
+    let box = Box()
+    URLSession.shared.dataTask(with: req) { _, response, _ in
+        if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
+            box.ok = true
+        }
+        sem.signal()
+    }.resume()
+    _ = sem.wait(timeout: .now() + 5)
+    return box.ok
+}
+
+let env = ProcessInfo.processInfo.environment
+let baseURLString = env["NIGHTLOCH_SERVER_URL"] ?? "https://app.nightloch.com"
+let secretPath = env["NIGHTLOCH_SECRET_PATH"] ?? "/etc/nightloch/hmac.key"
+let socketPath = env["NIGHTLOCH_SOCKET_PATH"] ?? NightlochIPC.defaultSocketPath
+let watchdogURL: URL? = env["NIGHTLOCH_WATCHDOG_URL"].flatMap { $0.isEmpty ? nil : URL(string: $0) }
+
+guard let baseURL = URL(string: baseURLString) else {
+    fputs("Invalid NIGHTLOCH_SERVER_URL\n", stderr)
+    exit(1)
+}
+
+let secretKey: String
+if let envSecret = env["NIGHTLOCH_HMAC_SECRET"], !envSecret.isEmpty {
+    secretKey = envSecret
+} else if let fileSecret = try? String(contentsOfFile: secretPath, encoding: .utf8) {
+    secretKey = fileSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+} else {
+    fputs("Missing HMAC secret (set NIGHTLOCH_HMAC_SECRET or \(secretPath))\n", stderr)
+    exit(1)
+}
+
+let engine = AgentEngine(secretKey: secretKey)
+let macName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+let hardwareSerial = MacOSProbe.readHardwareSerial()
+
+if CommandLine.arguments.contains("--send-uninstalling") {
+    if let req = try? engine.buildUninstalling(macName: macName, serial: hardwareSerial, timestamp: Date()),
+       sendSignedRequestSync(req, baseURL: baseURL) {
+        exit(0)
+    }
+    exit(1)
+}
+
+let probe = MacOSProbe()
+startSocketListener(socketPath: socketPath) { report in
+    probe.updateUserReport(report)
+}
+
+// Send a shutdown notice on SIGTERM before exiting
+Darwin.signal(SIGTERM, SIG_IGN)
+let sigTermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
+sigTermSource.setEventHandler {
+    if let notice = try? engine.buildNotice(
+        type: .shutdown,
+        macName: macName,
+        serial: hardwareSerial,
+        timestamp: Date()
+    ) {
+        _ = sendSignedRequestSync(notice, baseURL: baseURL)
+    }
+    Darwin.exit(0)
+}
+sigTermSource.resume()
+
+let watchdog = WatchdogPinger()
+let pollIntervalSeconds: UInt64 = 5
+var ticksSinceHeartbeat = 12 // send heartbeat immediately on boot
+
+while true {
+    let snapshot = probe.captureSnapshot()
+
+    if let detectionRequests = try? engine.evaluatePoll(snapshot: snapshot) {
+        for req in detectionRequests {
+            _ = await sendSignedRequest(req, baseURL: baseURL)
+        }
+    }
+
+    if ticksSinceHeartbeat >= 12 {
+        ticksSinceHeartbeat = 0
+        if let hbReq = try? engine.buildHeartbeat(snapshot: snapshot),
+           let respData = await sendSignedRequest(hbReq, baseURL: baseURL),
+           let decoded = try? CanonicalJSON.decode(HeartbeatResponse.self, from: respData) {
+            engine.applyHeartbeatResponse(decoded)
+        }
+        await watchdog.pingBestEffort(url: watchdogURL)
+    } else {
+        ticksSinceHeartbeat += 1
+    }
+
+    try? await Task.sleep(nanoseconds: pollIntervalSeconds * 1_000_000_000)
+}

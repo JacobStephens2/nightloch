@@ -1,0 +1,25 @@
+# Checking EverAccountable's Screen Recording TCC Grant on macOS (Issue #8)
+
+Research date: 2026-12-10. Scope: read-only verification of another app's Screen Recording grant; never revoke EverAccountable's grant to test.
+
+## Finding
+
+- `CGPreflightScreenCaptureAccess()` only checks **the calling process's own** Screen Recording grant; it cannot inspect another application's grant.
+- Another app's Screen Recording grant on macOS lives in the system TCC database:
+  - Path: `/Library/Application Support/com.apple.TCC/TCC.db`
+  - Table: `access`
+  - Service column: `service = 'kTCCServiceScreenCapture'`
+  - Client identifier column: `client` (bundle ID or executable path for EverAccountable)
+  - Grant status column: `auth_value` (`2` = allowed, `0` = denied/revoked)
+- **Full Disk Access (FDA) requirement:** `/Library/Application Support/com.apple.TCC/TCC.db` is protected by macOS SIP/TCC and cannot be read even by `root` without **Full Disk Access** granted to the calling binary (`nightlochd`) in **System Settings -> Privacy & Security -> Full Disk Access**.
+- Because `nightlochd` is run headless via `LaunchDaemon` and `MonitorSnapshot.everAccountableScreenRecordingGranted` is optional (`Bool?`), `MacOSProbe` leaves it `nil` until FDA is granted and verified in an interactive session — and never prompts or forces TCC changes automatically.
+
+## Human verification steps (interactive session)
+
+1. Grant Full Disk Access to `/usr/local/libexec/nightlochd` (if desired for TCC monitoring) in **System Settings -> Privacy & Security -> Full Disk Access**.
+2. Run a read-only `sqlite3` query as root to confirm the exact `client` identifier for `EverAccountable.app` under `kTCCServiceScreenCapture`:
+   ```bash
+   sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" \
+     "SELECT client, auth_value FROM access WHERE service='kTCCServiceScreenCapture' AND lower(client) LIKE '%ever%';"
+   ```
+3. Do **not** reset or revoke EverAccountable's permission to test this.
