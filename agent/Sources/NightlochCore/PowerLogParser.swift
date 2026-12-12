@@ -32,4 +32,25 @@ public enum PowerLogParser {
 
         return events.sorted { $0.timestamp < $1.timestamp }
     }
+
+    /// Events at or after `cutoff`, so a wake report carries only recent history.
+    public static func parse(_ rawOutput: String, since cutoff: Date) -> [PowerEvent] {
+        parse(rawOutput).filter { $0.timestamp >= cutoff }
+    }
+
+    /// True when the last wake in the log is a DarkWake: the lid is still closed
+    /// and the Mac woke only for background maintenance. A wake report then would
+    /// find the night's sleep still open, so the daemon waits for a full Wake.
+    public static func latestWakeIsDark(_ rawOutput: String) -> Bool {
+        var lastWakeIsDark = false
+        for rawLine in rawOutput.split(whereSeparator: \.isNewline) {
+            let line = rawLine.dropFirst(25)
+            if line.contains("DarkWake from") {
+                lastWakeIsDark = true
+            } else if line.contains("Wake from") {
+                lastWakeIsDark = false
+            }
+        }
+        return lastWakeIsDark
+    }
 }
