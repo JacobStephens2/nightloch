@@ -236,3 +236,37 @@ describe("Partner dashboard and dashboard-only delivery", () => {
     expect(report!.text).toContain("Dashboard-only episodes: 1 (details at https://app.nightloch.com/dashboard)");
   });
 });
+
+describe("Dashboard when D1 refuses writes", () => {
+  // D1 rejects every write once the free tier's daily row-write limit is hit.
+  const limitError = new Error(
+    "D1_ERROR: Your account has exceeded D1's free tier daily row write limit."
+  );
+  const refusingDb = {
+    prepare: () => {
+      const stmt = {
+        bind: () => stmt,
+        run: async () => { throw limitError; },
+        first: async () => { throw limitError; },
+        all: async () => { throw limitError; },
+      };
+      return stmt;
+    },
+  } as unknown as D1Database;
+
+  it("shows a try-again page instead of crashing on sign-in", async () => {
+    const worker = createWorker({ clock: new FakeClock(T0), mailSender: new FakeMailSender() });
+    const res = await worker.fetch(
+      new Request("https://app.nightloch.com/auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: `token=${"a".repeat(64)}`,
+      }),
+      makeWorkerEnv({ DB: refusingDb })
+    );
+    expect(res.status).toBe(503);
+    const html = await res.text();
+    expect(html).toContain("try again");
+    expect(html).not.toContain("D1_ERROR");
+  });
+});

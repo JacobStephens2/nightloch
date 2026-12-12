@@ -128,7 +128,21 @@ ${gapRows ? `<h2>Heartbeat Gaps</h2><table><tr><th>Mac</th><th>Since</th><th></t
 }
 
 /** Routes for the Partner dashboard. Returns null for paths it doesn't own. */
+/** Pages Partners see. A database failure shows a plain try-again page, not Cloudflare's crash page. */
 export async function handleDashboardRequest(request: Request, env: Env, deps: AuthDeps): Promise<Response | null> {
+  try {
+    return await routeDashboardRequest(request, env, deps);
+  } catch (err) {
+    console.error("dashboard request failed", err);
+    return htmlPage(
+      "Nightloch is unavailable",
+      "<h1>Nightloch is unavailable</h1><p>The dashboard can't reach its database right now. Please try again later.</p>",
+      503
+    );
+  }
+}
+
+async function routeDashboardRequest(request: Request, env: Env, deps: AuthDeps): Promise<Response | null> {
   const url = new URL(request.url);
   const { method } = request;
 
