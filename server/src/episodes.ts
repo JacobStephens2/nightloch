@@ -1,3 +1,4 @@
+import { Delivery } from "./delivery";
 import { EPISODE_CLOSE_THRESHOLD_SECONDS, MonitorSnapshot } from "./types";
 
 export interface MonitorTransition {
@@ -6,7 +7,7 @@ export interface MonitorTransition {
   label: string;
 }
 
-const MONITOR_LABELS: Record<keyof MonitorSnapshot, string> = {
+export const MONITOR_LABELS: Record<keyof MonitorSnapshot, string> = {
   everAccountableRunning: "EverAccountable process",
   everAccountableScreenRecordingGranted: "EverAccountable Screen Recording permission",
   sipEnabled: "System Integrity Protection (SIP)",
@@ -14,13 +15,16 @@ const MONITOR_LABELS: Record<keyof MonitorSnapshot, string> = {
   nightlochScreenRecordingGranted: "Nightloch Screen Recording permission",
 };
 
+const LAST_SEEN_WRITE_INTERVAL_SECONDS = 60;
+
 export async function recordSighting(
   db: D1Database,
   nowSec: number,
   macName: string,
   signal: string,
   subject: string,
-  detail: string | null
+  detail: string | null,
+  delivery: Delivery = "email"
 ): Promise<{ opened: boolean }> {
   const existing = await db
     .prepare(
@@ -33,18 +37,23 @@ export async function recordSighting(
 
   if (existing) {
     await db
-      .prepare("UPDATE episodes SET last_seen_at = ?, detail = COALESCE(?, detail) WHERE id = ?")
-      .bind(nowSec, detail, existing.id)
+      // At most one write a minute per Episode: the agent reports every 5 s, and
+      // each write counts against D1's daily row-write limit.
+      .prepare(
+        `UPDATE episodes SET last_seen_at = ?, detail = COALESCE(?, detail)
+         WHERE id = ? AND last_seen_at <= ?`
+      )
+      .bind(nowSec, detail, existing.id, nowSec - LAST_SEEN_WRITE_INTERVAL_SECONDS)
       .run();
     return { opened: false };
   }
 
   await db
     .prepare(
-      `INSERT INTO episodes (mac_name, signal, subject, detail, started_at, last_seen_at, ended_at)
-       VALUES (?, ?, ?, ?, ?, ?, NULL)`
+      `INSERT INTO episodes (mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery)
+       VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`
     )
-    .bind(macName, signal, subject, detail, nowSec, nowSec)
+    .bind(macName, signal, subject, detail, nowSec, nowSec, delivery)
     .run();
   return { opened: true };
 }

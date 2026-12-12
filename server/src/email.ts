@@ -1,5 +1,7 @@
 import { DetectionPayload, EmailMessage, Env, MailSender } from "./types";
 
+export const DEFAULT_FROM_EMAIL = "alerts@nightloch.com";
+
 export class ResendMailSender implements MailSender {
   private readonly apiKey: string;
 
@@ -42,7 +44,7 @@ export async function sendEmailToRecipients(
   }
   const cc = env.MONITORED_USER_EMAIL ? [env.MONITORED_USER_EMAIL] : [];
   await mailSender.send({
-    from: env.FROM_EMAIL || "alerts@nightloch.com",
+    from: env.FROM_EMAIL || DEFAULT_FROM_EMAIL,
     to: recipients,
     cc,
     subject,

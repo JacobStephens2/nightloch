@@ -5,6 +5,7 @@ public final class AgentEngine: @unchecked Sendable {
     private let startedAt: Date
     private let blackRegionDetector: BlackRegionDetector
     public private(set) var relayList: RelayListState
+    private var previousPollKeys: Set<String> = []
 
     public init(
         secretKey: String,
@@ -35,9 +36,15 @@ public final class AgentEngine: @unchecked Sendable {
         return windowDetections + torDetections
     }
 
+    /// Posts a detection only when it first appears. Heartbeats carry every
+    /// active detection each minute, which keeps its Episode open server-side.
     public func evaluatePoll(snapshot: SystemSnapshot) throws -> [SignedRequest] {
         let ts = Int64(snapshot.timestamp.timeIntervalSince1970)
-        return try allDetections(for: snapshot).map { detection in
+        let detections = allDetections(for: snapshot)
+        let keys = Set(detections.map { "\($0.signal.rawValue)|\($0.subject)" })
+        let fresh = detections.filter { !previousPollKeys.contains("\($0.signal.rawValue)|\($0.subject)") }
+        previousPollKeys = keys
+        return try fresh.map { detection in
             let body = try CanonicalJSON.encode(detection)
             return WireSigner.sign(path: "/v1/detection", body: body, timestamp: ts, secretKey: secretKey)
         }

@@ -1,0 +1,32 @@
+import { Env, SignalType } from "./types";
+
+export type Delivery = "email" | "dashboard";
+
+export const DASHBOARD_URL = "https://app.nightloch.com/dashboard";
+
+/** Every detection signal, with how the dashboard names it. */
+export const SIGNAL_LABELS: Record<SignalType, string> = {
+  capture_hidden_window: "Window hidden from screen capture",
+  protected_video: "Protected video screen capture couldn't see",
+  tor_relay_connection: "Connection to a Tor relay",
+  tor_process: "Tor process running",
+  relay_list_stale: "Tor relay list stale",
+};
+
+/**
+ * Signals listed in DASHBOARD_ONLY_SIGNALS are recorded and shown on the Partner
+ * dashboard but not emailed. The list is part of the config snapshot, so changing
+ * it sends the Partners a config-change Alert (ADR 0004). Unknown names are kept,
+ * so a typo shows up in that Alert instead of vanishing.
+ */
+export function dashboardOnlySignals(env: Env): string[] {
+  return (env.DASHBOARD_ONLY_SIGNALS ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0)
+    .sort();
+}
+
+export function deliveryFor(env: Env, signal: SignalType): Delivery {
+  return dashboardOnlySignals(env).includes(signal) ? "dashboard" : "email";
+}

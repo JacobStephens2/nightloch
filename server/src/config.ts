@@ -1,3 +1,5 @@
+import { sha256Hex } from "./crypto";
+import { dashboardOnlySignals } from "./delivery";
 import { getActivePartnerEmails, sendEmailToRecipients } from "./email";
 import {
   EPISODE_CLOSE_THRESHOLD_SECONDS,
@@ -16,17 +18,12 @@ interface ConfigSnapshot {
   monitoredUserEmail: string;
   heartbeatGapThresholdSeconds: number;
   episodeCloseThresholdSeconds: number;
+  /** Absent in baselines written before dashboard-only delivery existed. */
+  dashboardOnlySignals?: string[];
   secrets: {
     HMAC_SECRET: SecretSummary;
     RESEND_API_KEY: SecretSummary;
   };
-}
-
-async function sha256Hex(input: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
-  return Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
 }
 
 async function summarizeSecret(value: string | undefined): Promise<SecretSummary> {
@@ -44,6 +41,7 @@ async function buildConfigSnapshot(db: D1Database, env: Env): Promise<ConfigSnap
     monitoredUserEmail: env.MONITORED_USER_EMAIL || "",
     heartbeatGapThresholdSeconds: HEARTBEAT_GAP_THRESHOLD_SECONDS,
     episodeCloseThresholdSeconds: EPISODE_CLOSE_THRESHOLD_SECONDS,
+    dashboardOnlySignals: dashboardOnlySignals(env),
     secrets: {
       HMAC_SECRET: await summarizeSecret(env.HMAC_SECRET),
       RESEND_API_KEY: await summarizeSecret(env.RESEND_API_KEY),
@@ -72,6 +70,14 @@ function diffConfigs(prev: ConfigSnapshot, next: ConfigSnapshot): string[] {
   if (prev.episodeCloseThresholdSeconds !== next.episodeCloseThresholdSeconds) {
     changes.push(
       `Episode close threshold changed: old=${prev.episodeCloseThresholdSeconds}s -> new=${next.episodeCloseThresholdSeconds}s`
+    );
+  }
+
+  const prevDashboardOnly = prev.dashboardOnlySignals ?? [];
+  const nextDashboardOnly = next.dashboardOnlySignals ?? [];
+  if (JSON.stringify(prevDashboardOnly) !== JSON.stringify(nextDashboardOnly)) {
+    changes.push(
+      `Signals recorded on the dashboard but no longer emailed changed:\n  old: ${prevDashboardOnly.join(", ") || "(none)"}\n  new: ${nextDashboardOnly.join(", ") || "(none)"}`
     );
   }
 
@@ -125,6 +131,14 @@ export async function checkConfigChanges(
     new Set([...prev.partnerEmails, ...snapshot.partnerEmails])
   ).sort();
 
+  // Save the new baseline first, so a failed write can't resend this every minute.
+  await db
+    .prepare(
+      "UPDATE config_baseline SET config_hash = ?, snapshot_json = ?, updated_at = ? WHERE id = 1"
+    )
+    .bind(configHash, snapshotJson, nowSec)
+    .run();
+
   if (diffLines.length > 0 && unionRecipients.length > 0) {
     const body = [
       "Nightloch server configuration changed:",
@@ -140,13 +154,6 @@ export async function checkConfigChanges(
       body
     );
   }
-
-  await db
-    .prepare(
-      "UPDATE config_baseline SET config_hash = ?, snapshot_json = ?, updated_at = ? WHERE id = 1"
-    )
-    .bind(configHash, snapshotJson, nowSec)
-    .run();
 
   return true;
 }

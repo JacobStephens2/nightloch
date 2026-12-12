@@ -1,4 +1,7 @@
 import { checkConfigChanges } from "./config";
+import { pruneAuth } from "./auth";
+import { handleDashboardRequest } from "./dashboard";
+import { deliveryFor } from "./delivery";
 import { formatDetectionBody, ResendMailSender, sendAlertEmail } from "./email";
 import { closeStaleEpisodes, processMonitorTransitions, recordSighting } from "./episodes";
 import { verifySignedRequest } from "./hmac";
@@ -95,6 +98,15 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       if (request.method === "GET" && url.pathname === "/health") {
         return jsonResponse({ ok: true });
       }
+
+      const dashboardResponse = await handleDashboardRequest(request, env, {
+        nowSec: Math.floor(getClock().now().getTime() / 1000),
+        mailSender: getMailSender(env),
+      });
+      if (dashboardResponse) {
+        return dashboardResponse;
+      }
+
       if (request.method !== "POST") {
         return jsonResponse({ error: "Method not allowed" }, 405);
       }
@@ -177,15 +189,17 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         }
 
         for (const det of payload.activeDetections ?? []) {
+          const delivery = deliveryFor(env, det.signal);
           const { opened } = await recordSighting(
             env.DB,
             nowSec,
             payload.macName,
             det.signal,
             det.subject,
-            null
+            null,
+            delivery
           );
-          if (opened) {
+          if (opened && delivery === "email") {
             const syntheticDet: DetectionPayload = {
               kind: "detection",
               macName: payload.macName,
@@ -219,15 +233,17 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           return jsonResponse({ error: "Invalid detection payload" }, 400);
         }
 
+        const delivery = deliveryFor(env, payload.signal);
         const { opened } = await recordSighting(
           env.DB,
           nowSec,
           payload.macName,
           payload.signal,
           payload.subject,
-          payload.detail ?? null
+          payload.detail ?? null,
+          delivery
         );
-        if (opened) {
+        if (opened && delivery === "email") {
           await sendAlertEmail(
             env.DB,
             env,
@@ -406,21 +422,8 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           continue;
         }
 
-        const minutesSilent = Math.floor((nowSec - row.last_received_at) / 60);
-        await sendAlertEmail(
-          env.DB,
-          env,
-          mailSender,
-          row.mac_name,
-          `Nightloch has not received a Heartbeat from ${row.mac_name} for ${minutesSilent} minutes.`
-        );
-        await addCoverageMinutes(
-          env.DB,
-          row.mac_name,
-          row.last_received_at,
-          nowSec,
-          "unexplained_gap_minutes"
-        );
+        // Record the alert before sending it: if D1 rejects the write (e.g. the
+        // daily write limit), no email goes out, rather than one every minute.
         await env.DB.prepare(
           `INSERT INTO gap_state (mac_name, alert_sent_at, gap_started_at) VALUES (?, ?, ?)
            ON CONFLICT(mac_name) DO UPDATE SET
@@ -429,6 +432,21 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         )
           .bind(row.mac_name, nowSec, row.last_received_at)
           .run();
+        await addCoverageMinutes(
+          env.DB,
+          row.mac_name,
+          row.last_received_at,
+          nowSec,
+          "unexplained_gap_minutes"
+        );
+        const minutesSilent = Math.floor((nowSec - row.last_received_at) / 60);
+        await sendAlertEmail(
+          env.DB,
+          env,
+          mailSender,
+          row.mac_name,
+          `Nightloch has not received a Heartbeat from ${row.mac_name} for ${minutesSilent} minutes.`
+        );
       }
 
       // 4. Refresh Tor relay list hourly from Onionoo
@@ -436,6 +454,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
 
       // 5. Rollup heartbeats, prune retention windows, and send Sunday 8pm ET Report
       await rollupAndPrune(env.DB, nowSec);
+      await pruneAuth(env.DB, nowSec);
       await maybeSendWeeklyReport(env.DB, env, mailSender, nowDate);
     },
   };

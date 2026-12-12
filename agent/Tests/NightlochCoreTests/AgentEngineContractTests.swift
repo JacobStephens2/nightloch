@@ -200,4 +200,28 @@ final class AgentEngineContractTests: XCTestCase {
         XCTAssertEqual(decoded.signal, .torRelayConnection)
         XCTAssertEqual(decoded.subject, "curl")
     }
+
+    // Heartbeats carry every active detection each minute, so a poll posts a
+    // detection only when it first appears. Resending all of them every 5 s ran
+    // to ~240k requests a day.
+    func testPollPostsDetectionOnlyWhenItFirstAppears() throws {
+        let t0 = Date(timeIntervalSince1970: 1_797_000_000)
+        let engine = AgentEngine(secretKey: "k", startedAt: t0)
+        func poll(_ seconds: TimeInterval, hidden: Bool) throws -> Int {
+            try engine.evaluatePoll(snapshot: SystemSnapshot(
+                timestamp: t0.addingTimeInterval(seconds),
+                macName: "MacBook-Pro",
+                hardwareSerial: "C02NIGHTLOCH1",
+                uptimeSeconds: 100,
+                windows: hidden
+                    ? [WindowSnapshot(windowID: 1, ownerPID: 10, ownerName: "MysteryBrowser", sharingState: .none, isOnScreen: true)]
+                    : [],
+                monitors: MonitorSnapshot(everAccountableRunning: true, sipEnabled: true, userAgentReachable: true, nightlochScreenRecordingGranted: true)
+            )).count
+        }
+        XCTAssertEqual(try poll(0, hidden: true), 1)
+        XCTAssertEqual(try poll(5, hidden: true), 0)
+        XCTAssertEqual(try poll(10, hidden: false), 0)
+        XCTAssertEqual(try poll(15, hidden: true), 1) // back again: a new sighting
+    }
 }
