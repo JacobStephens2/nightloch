@@ -131,6 +131,14 @@ export async function checkConfigChanges(
     new Set([...prev.partnerEmails, ...snapshot.partnerEmails])
   ).sort();
 
+  // Save the new baseline first, so a failed write can't resend this every minute.
+  await db
+    .prepare(
+      "UPDATE config_baseline SET config_hash = ?, snapshot_json = ?, updated_at = ? WHERE id = 1"
+    )
+    .bind(configHash, snapshotJson, nowSec)
+    .run();
+
   if (diffLines.length > 0 && unionRecipients.length > 0) {
     const body = [
       "Nightloch server configuration changed:",
@@ -146,13 +154,6 @@ export async function checkConfigChanges(
       body
     );
   }
-
-  await db
-    .prepare(
-      "UPDATE config_baseline SET config_hash = ?, snapshot_json = ?, updated_at = ? WHERE id = 1"
-    )
-    .bind(configHash, snapshotJson, nowSec)
-    .run();
 
   return true;
 }

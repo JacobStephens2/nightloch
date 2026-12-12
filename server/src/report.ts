@@ -55,7 +55,8 @@ export async function rollupAndPrune(db: D1Database, nowSec: number): Promise<vo
         `INSERT INTO coverage_rollups (mac_name, hour_start, awake_minutes)
          VALUES (?, ?, ?)
          ON CONFLICT(mac_name, hour_start) DO UPDATE SET
-           awake_minutes = MAX(coverage_rollups.awake_minutes, excluded.awake_minutes)`
+           awake_minutes = excluded.awake_minutes
+         WHERE excluded.awake_minutes > coverage_rollups.awake_minutes`
       )
       .bind(row.mac_name, row.hour_start, row.mins)
       .run();

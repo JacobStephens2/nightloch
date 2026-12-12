@@ -422,21 +422,8 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           continue;
         }
 
-        const minutesSilent = Math.floor((nowSec - row.last_received_at) / 60);
-        await sendAlertEmail(
-          env.DB,
-          env,
-          mailSender,
-          row.mac_name,
-          `Nightloch has not received a Heartbeat from ${row.mac_name} for ${minutesSilent} minutes.`
-        );
-        await addCoverageMinutes(
-          env.DB,
-          row.mac_name,
-          row.last_received_at,
-          nowSec,
-          "unexplained_gap_minutes"
-        );
+        // Record the alert before sending it: if D1 rejects the write (e.g. the
+        // daily write limit), no email goes out, rather than one every minute.
         await env.DB.prepare(
           `INSERT INTO gap_state (mac_name, alert_sent_at, gap_started_at) VALUES (?, ?, ?)
            ON CONFLICT(mac_name) DO UPDATE SET
@@ -445,6 +432,21 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         )
           .bind(row.mac_name, nowSec, row.last_received_at)
           .run();
+        await addCoverageMinutes(
+          env.DB,
+          row.mac_name,
+          row.last_received_at,
+          nowSec,
+          "unexplained_gap_minutes"
+        );
+        const minutesSilent = Math.floor((nowSec - row.last_received_at) / 60);
+        await sendAlertEmail(
+          env.DB,
+          env,
+          mailSender,
+          row.mac_name,
+          `Nightloch has not received a Heartbeat from ${row.mac_name} for ${minutesSilent} minutes.`
+        );
       }
 
       // 4. Refresh Tor relay list hourly from Onionoo

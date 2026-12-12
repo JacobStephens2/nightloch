@@ -15,6 +15,8 @@ export const MONITOR_LABELS: Record<keyof MonitorSnapshot, string> = {
   nightlochScreenRecordingGranted: "Nightloch Screen Recording permission",
 };
 
+const LAST_SEEN_WRITE_INTERVAL_SECONDS = 60;
+
 export async function recordSighting(
   db: D1Database,
   nowSec: number,
@@ -35,8 +37,13 @@ export async function recordSighting(
 
   if (existing) {
     await db
-      .prepare("UPDATE episodes SET last_seen_at = ?, detail = COALESCE(?, detail) WHERE id = ?")
-      .bind(nowSec, detail, existing.id)
+      // At most one write a minute per Episode: the agent reports every 5 s, and
+      // each write counts against D1's daily row-write limit.
+      .prepare(
+        `UPDATE episodes SET last_seen_at = ?, detail = COALESCE(?, detail)
+         WHERE id = ? AND last_seen_at <= ?`
+      )
+      .bind(nowSec, detail, existing.id, nowSec - LAST_SEEN_WRITE_INTERVAL_SECONDS)
       .run();
     return { opened: false };
   }
