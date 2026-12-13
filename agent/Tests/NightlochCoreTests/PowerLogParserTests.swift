@@ -40,19 +40,37 @@ final class PowerLogParserTests: XCTestCase {
     2026-12-12 07:50:58 -0500 DarkWake            \tDarkWake from Deep Idle [CDNPB] : due to smc.sysState.Wake(0x70070000) wifibt SMC.OutboxNotEmpty
     """
 
-    func testLatestWakeIsDarkWhileLidStaysClosed() {
-        XCTAssertTrue(PowerLogParser.latestWakeIsDark(overnightLog))
+    // From the same log, 2026-12-13: bookkeeping lines that mention waking but
+    // are not wakes. Reading them as wakes ended every sleep seconds after it began.
+    private let closedLidWithBookkeeping = """
+    2026-12-13 10:08:43 -0500 DarkWake            \tDarkWake from Deep Idle [CDNP] : due to smc.sysState.Wake(0x70070000) wifibt
+    2026-12-13 10:08:43 -0500 Kernel Client Acks  \tDelays to Wake notifications: [AppleCS42L84Audio driver is slow(msg: DidChangeState)]
+    2026-12-13 10:08:53 -0500 Sleep               \tEntering Sleep state due to 'Maintenance Sleep':TCPKeepAlive=active Using Batt (Charge:90%)
+    2026-12-13 10:08:54 -0500 Wake Requests       \t[process=dasd request=SleepService deltaSecs=900]
+    """
+    private let lidOpened = """
+
+    2026-12-13 10:41:39 -0500 Wake                \tWake from Deep Idle [CDNVA] : due to smc.sysState.Wake(0x70070000) lid SMC.OutboxNotEmpty
+    """
+
+    func testBookkeepingLinesAreNotWakes() {
+        XCTAssertEqual(PowerLogParser.parse(closedLidWithBookkeeping).map(\.kind), [.sleep])
+        XCTAssertEqual(PowerLogParser.parse(closedLidWithBookkeeping + lidOpened).map(\.kind), [.sleep, .wake])
     }
 
-    func testLatestWakeIsNotDarkOnceLidOpens() {
-        let opened = overnightLog + """
+    func testFullyAwakeOnlyAfterAFullWake() {
+        XCTAssertFalse(PowerLogParser.isFullyAwake(overnightLog)) // last line: DarkWake
+        XCTAssertFalse(PowerLogParser.isFullyAwake(closedLidWithBookkeeping)) // last transition: Sleep
+        XCTAssertTrue(PowerLogParser.isFullyAwake(closedLidWithBookkeeping + lidOpened))
+    }
 
-        2026-12-12 08:05:43 -0500 Sleep               \tEntering Sleep state due to 'Maintenance Sleep':TCPKeepAlive=active Using Batt (Charge:100%)
-        2026-12-12 08:05:53 -0500 Wake                \tWake from Deep Idle [CDNVA] : due to smc.sysState.Wake(0x70070000) lid SMC.OutboxNotEmpty
+    func testDarkWakePromotedToFullWakeCountsAsAWake() {
+        let promoted = overnightLog + """
+
+        2026-12-12 08:49:06 -0500 Wake                \tDarkWake to FullWake from Deep Idle [CDNVAPB] : due to Notification Using AC (Charge:100%) 4 secs
         """
-        XCTAssertFalse(PowerLogParser.latestWakeIsDark(opened))
-        // The full Wake closes the night's sleep for the server's gap check.
-        XCTAssertEqual(PowerLogParser.parse(opened).map(\.kind), [.sleep, .sleep, .sleep, .wake])
+        XCTAssertTrue(PowerLogParser.isFullyAwake(promoted))
+        XCTAssertEqual(PowerLogParser.parse(promoted).last?.kind, .wake)
     }
 
     func testEventsSinceDropsOlderHistory() {

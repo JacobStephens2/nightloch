@@ -4,6 +4,7 @@ import { handleDashboardRequest } from "./dashboard";
 import { deliveryFor } from "./delivery";
 import { formatDetectionBody, ResendMailSender, sendAlertEmail } from "./email";
 import { closeStaleEpisodes, processMonitorTransitions, recordSighting } from "./episodes";
+import { recordGap, sendGapAlert } from "./gaps";
 import { verifySignedRequest } from "./hmac";
 import { defaultOnionooFetcher, getRelayStateForAgent, refreshTorRelays } from "./onionoo";
 import { addCoverageMinutes, maybeSendWeeklyReport, rollupAndPrune } from "./report";
@@ -163,16 +164,16 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         if (existingGap?.alert_sent_at) {
           const gapStart = existingGap.gap_started_at ?? existingGap.alert_sent_at;
           const durationSec = Math.max(0, nowSec - gapStart);
-          await sendAlertEmail(
-            env.DB,
+          await env.DB.prepare("DELETE FROM gap_state WHERE mac_name = ?")
+            .bind(payload.macName)
+            .run();
+          await recordGap(env, payload.macName, gapStart, nowSec, "Heartbeats stopped without a sleep notice");
+          await sendGapAlert(
             env,
             mailSender,
             payload.macName,
             `Heartbeats resumed on ${payload.macName} after ${formatGapDuration(durationSec)}.`
           );
-          await env.DB.prepare("DELETE FROM gap_state WHERE mac_name = ?")
-            .bind(payload.macName)
-            .run();
         }
 
         const transitions = await processMonitorTransitions(
@@ -316,8 +317,8 @@ export function createWorker(overrides: WorkerOverrides = {}) {
               nowSec,
               "unexplained_gap_minutes"
             );
-            await sendAlertEmail(
-              env.DB,
+            await recordGap(env, payload.macName, gapStart, nowSec, "Not covered by the Mac's power log");
+            await sendGapAlert(
               env,
               mailSender,
               payload.macName,
@@ -440,8 +441,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           "unexplained_gap_minutes"
         );
         const minutesSilent = Math.floor((nowSec - row.last_received_at) / 60);
-        await sendAlertEmail(
-          env.DB,
+        await sendGapAlert(
           env,
           mailSender,
           row.mac_name,

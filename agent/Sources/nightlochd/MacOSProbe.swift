@@ -6,6 +6,9 @@ import NightlochCore
 public final class MacOSProbe: SystemProbe, @unchecked Sendable {
     private let lock = NSLock()
     private var latestUserReport: UserAgentReport?
+    // Awake time (systemUptime stops during sleep), so a report from just before
+    // a sleep isn't read as a dead user agent just after it.
+    private var latestUserReportUptime: TimeInterval = 0
     private let userAgentStaleAfterSeconds: TimeInterval = 30
 
     public init() {}
@@ -13,6 +16,7 @@ public final class MacOSProbe: SystemProbe, @unchecked Sendable {
     public func updateUserReport(_ report: UserAgentReport) {
         lock.lock()
         latestUserReport = report
+        latestUserReportUptime = ProcessInfo.processInfo.systemUptime
         lock.unlock()
     }
 
@@ -33,13 +37,14 @@ public final class MacOSProbe: SystemProbe, @unchecked Sendable {
 
         lock.lock()
         let report = latestUserReport
+        let reportAge = ProcessInfo.processInfo.systemUptime - latestUserReportUptime
         lock.unlock()
 
         let userAgentReachable: Bool
         let windows: [WindowSnapshot]
         let screenRecordingGranted: Bool
 
-        if let report, now.timeIntervalSince(report.timestamp) <= userAgentStaleAfterSeconds {
+        if let report, reportAge <= userAgentStaleAfterSeconds {
             userAgentReachable = true
             windows = report.windows
             screenRecordingGranted = report.screenRecordingGranted

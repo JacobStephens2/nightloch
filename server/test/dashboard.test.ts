@@ -3,6 +3,8 @@ import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import detectionCaptureHidden from "../../contracts/detection-capture-hidden.json";
 import detectionProtectedVideo from "../../contracts/detection-protected-video.json";
 import detectionTorRelay from "../../contracts/detection-tor-relay.json";
+import heartbeatContract from "../../contracts/heartbeat.json";
+import wakeContract from "../../contracts/wake.json";
 import { signPayload } from "../src/hmac";
 import { Clock, EmailMessage, Env, MailSender } from "../src/types";
 import { createWorker } from "../src/worker";
@@ -234,6 +236,74 @@ describe("Partner dashboard and dashboard-only delivery", () => {
     expect(report!.text).toContain("tor_relay_connection (custom-browser)");
     expect(report!.text).not.toContain("Dock");
     expect(report!.text).toContain("Dashboard-only episodes: 1 (details at https://app.nightloch.com/dashboard)");
+  });
+});
+
+describe("Heartbeat Gaps on dashboard-only delivery", () => {
+  const gapEnv = () => makeWorkerEnv({ DASHBOARD_ONLY_SIGNALS: `${DASHBOARD_ONLY},heartbeat_gap` });
+  // Lid closed on 2026-12-13: last Heartbeat 10:10:26 ET, lid opened 10:41:39.
+  const at = (iso: string) => Math.floor(Date.parse(iso) / 1000);
+  const tHeartbeat = at("2026-12-13T15:10:26Z");
+  const tWake = at("2026-12-13T15:41:49Z");
+  const heartbeat = (t: number) => ({ ...heartbeatContract, timestamp: new Date(t * 1000).toISOString() });
+  const setup = () => {
+    const mail = new FakeMailSender();
+    const clock = new FakeClock(tHeartbeat);
+    const worker = createWorker({ clock, mailSender: mail, onionooFetcher: async () => JSON.stringify({ relays: [] }) });
+    return { mail, clock, worker };
+  };
+  const gaps = async () =>
+    (await env.DB.prepare("SELECT delivery, ended_at - started_at AS secs FROM episodes WHERE signal = 'heartbeat_gap'")
+      .all<{ delivery: string; secs: number }>()).results;
+
+  beforeEach(async () => {
+    await env.DB.exec(
+      "DELETE FROM partners; DELETE FROM heartbeats; DELETE FROM episodes; DELETE FROM config_baseline; DELETE FROM monitor_states; DELETE FROM gap_state; DELETE FROM power_notices;"
+    );
+    await env.DB.prepare("INSERT INTO partners (name, email, is_primary, active) VALUES ('P', 'partner@example.com', 1, 1)").run();
+  });
+
+  it("records an unexplained silence and its end without emailing", async () => {
+    const { mail, clock, worker } = setup();
+    await signedPost(worker, "/v1/heartbeat", heartbeat(tHeartbeat), tHeartbeat, gapEnv());
+    mail.sent.length = 0;
+    clock.advanceSeconds(1200);
+    await worker.scheduled({} as ScheduledController, gapEnv());
+    await signedPost(worker, "/v1/heartbeat", heartbeat(tHeartbeat + 1200), tHeartbeat + 1200, gapEnv());
+    expect(mail.sent).toHaveLength(0);
+    expect(await gaps()).toEqual([{ delivery: "dashboard", secs: 1200 }]);
+  });
+
+  it("still emails gaps when the policy doesn't list them", async () => {
+    const { mail, clock, worker } = setup();
+    await signedPost(worker, "/v1/heartbeat", heartbeat(tHeartbeat), tHeartbeat);
+    mail.sent.length = 0;
+    clock.advanceSeconds(1200);
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    expect(mail.sent.map((m) => m.text)).toEqual([expect.stringContaining("has not received a Heartbeat")]);
+  });
+
+  it("explains the closed-lid gap with the events the fixed parser sends, and flags one without them", async () => {
+    const { clock, worker } = setup();
+    const macName = heartbeatContract.macName;
+    const wake = (powerEvents: unknown[], t: number) =>
+      signedPost(worker, "/v1/wake", { ...wakeContract, macName, powerEvents, timestamp: new Date(t * 1000).toISOString() }, t, gapEnv());
+    await signedPost(worker, "/v1/heartbeat", heartbeat(tHeartbeat), tHeartbeat, gapEnv());
+    clock.advanceSeconds(tWake - tHeartbeat);
+    const explained = await wake(
+      [
+        { kind: "sleep", timestamp: "2026-12-13T15:10:26Z" },
+        { kind: "sleep", timestamp: "2026-12-13T15:37:22Z" },
+        { kind: "wake", timestamp: "2026-12-13T15:41:39Z" },
+      ],
+      tWake
+    );
+    expect(await explained.json()).toMatchObject({ covered: true });
+    expect(await gaps()).toEqual([]);
+
+    const unexplained = await wake([], tWake);
+    expect(await unexplained.json()).toMatchObject({ covered: false });
+    expect(await gaps()).toEqual([{ delivery: "dashboard", secs: tWake - tHeartbeat }]);
   });
 });
 
