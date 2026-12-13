@@ -1,6 +1,9 @@
 import Foundation
 
 public enum PowerLogParser {
+    // A pmset -g log line: "YYYY-MM-DD HH:MM:SS -0500 Domain              \tMessage".
+    private static let timestampLength = 25
+
     public static func parse(_ rawOutput: String) -> [PowerEvent] {
         var events: [PowerEvent] = []
         let formatter = DateFormatter()
@@ -8,26 +11,10 @@ public enum PowerLogParser {
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss Z"
 
         for rawLine in rawOutput.split(whereSeparator: \.isNewline) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            guard line.count >= 26 else { continue }
-
-            // pmset -g log timestamps start with "YYYY-MM-DD HH:MM:SS -0500"
-            let prefix = String(line.prefix(25))
-            guard let timestamp = formatter.date(from: prefix) else { continue }
-            let rest = String(line.dropFirst(25))
-
-            if rest.contains("Entering Sleep") {
-                events.append(PowerEvent(kind: .sleep, timestamp: timestamp))
-            } else if rest.contains("DarkWake") {
-                // DarkWake is background maintenance wake, not user Wake
-                continue
-            } else if rest.contains("Wake from") || rest.contains("\tWake ") || rest.contains(" Wake ") {
-                events.append(PowerEvent(kind: .wake, timestamp: timestamp))
-            } else if rest.contains("Shutdown") {
-                events.append(PowerEvent(kind: .shutdown, timestamp: timestamp))
-            } else if rest.contains("Kernel Boot") || rest.contains("Start ") {
-                events.append(PowerEvent(kind: .boot, timestamp: timestamp))
-            }
+            guard let kind = eventKind(rawLine),
+                  let timestamp = formatter.date(from: String(rawLine.prefix(timestampLength)))
+            else { continue }
+            events.append(PowerEvent(kind: kind, timestamp: timestamp))
         }
 
         return events.sorted { $0.timestamp < $1.timestamp }
@@ -38,19 +25,34 @@ public enum PowerLogParser {
         parse(rawOutput).filter { $0.timestamp >= cutoff }
     }
 
-    /// True when the last wake in the log is a DarkWake: the lid is still closed
-    /// and the Mac woke only for background maintenance. A wake report then would
-    /// find the night's sleep still open, so the daemon waits for a full Wake.
-    public static func latestWakeIsDark(_ rawOutput: String) -> Bool {
-        var lastWakeIsDark = false
-        for rawLine in rawOutput.split(whereSeparator: \.isNewline) {
-            let line = rawLine.dropFirst(25)
-            if line.contains("DarkWake from") {
-                lastWakeIsDark = true
-            } else if line.contains("Wake from") {
-                lastWakeIsDark = false
+    /// True when the last sleep/wake transition is a full Wake. False during a
+    /// DarkWake (lid closed, background maintenance), and while the log still
+    /// ends at a Sleep because powerd hasn't written the wake yet.
+    public static func isFullyAwake(_ rawOutput: String) -> Bool {
+        for rawLine in rawOutput.split(whereSeparator: \.isNewline).reversed() {
+            switch domain(rawLine) {
+            case "Wake", "Start": return true
+            case "Sleep", "DarkWake": return false
+            default: continue
             }
         }
-        return lastWakeIsDark
+        return true
+    }
+
+    /// Matches the domain column exactly. Other domains ("Wake Requests",
+    /// "Kernel Client Acks") mention waking in their text without being wakes.
+    private static func eventKind(_ line: Substring) -> PowerEventKind? {
+        switch domain(line) {
+        case "Sleep": return .sleep
+        case "Wake": return .wake
+        case "Shutdown": return .shutdown
+        case "Start": return .boot
+        default: return nil // DarkWake included: the night's sleep stays open
+        }
+    }
+
+    private static func domain(_ line: Substring) -> String? {
+        guard let tab = line.firstIndex(of: "\t") else { return nil }
+        return line[..<tab].dropFirst(timestampLength).trimmingCharacters(in: .whitespaces)
     }
 }

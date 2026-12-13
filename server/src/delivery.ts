@@ -1,16 +1,17 @@
-import { Env, SignalType } from "./types";
+import { Env, EpisodeSignal } from "./types";
 
 export type Delivery = "email" | "dashboard";
 
 export const DASHBOARD_URL = "https://app.nightloch.com/dashboard";
 
-/** Every detection signal, with how the dashboard names it. */
-export const SIGNAL_LABELS: Record<SignalType, string> = {
+/** Every signal, with how the dashboard names it. */
+export const SIGNAL_LABELS: Record<EpisodeSignal, string> = {
   capture_hidden_window: "Window hidden from screen capture",
   protected_video: "Protected video screen capture couldn't see",
   tor_relay_connection: "Connection to a Tor relay",
   tor_process: "Tor process running",
   relay_list_stale: "Tor relay list stale",
+  heartbeat_gap: "Heartbeat Gap",
 };
 
 /**
@@ -27,6 +28,6 @@ export function dashboardOnlySignals(env: Env): string[] {
     .sort();
 }
 
-export function deliveryFor(env: Env, signal: SignalType): Delivery {
+export function deliveryFor(env: Env, signal: EpisodeSignal): Delivery {
   return dashboardOnlySignals(env).includes(signal) ? "dashboard" : "email";
 }

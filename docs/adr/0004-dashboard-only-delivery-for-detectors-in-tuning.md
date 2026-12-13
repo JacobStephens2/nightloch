@@ -8,7 +8,7 @@ This narrows ADR 0001 ("it only observes and tells the Partners") without breaki
 
 - The list is part of the server config snapshot. Adding or removing a signal sends every Partner a config-change Alert naming the old and new lists.
 - The Dashboard says which detectors are dashboard-only and which still email.
-- Tor detections, Heartbeat Gaps, Monitor changes, uninstalls, config changes, and the Report keep emailing. Those are the high-confidence signals that ADR 0001's "silence is a report" depends on.
+- Tor detections, Monitor changes, uninstalls, config changes, and the Report keep emailing. (Heartbeat Gaps did too until the amendment below.) Those are the high-confidence signals that ADR 0001's "silence is a report" depends on.
 
 ## Considered Options
 
@@ -20,3 +20,11 @@ This narrows ADR 0001 ("it only observes and tells the Partners") without breaki
 
 - Moving a detector back to Alerts is a one-line change to `DASHBOARD_ONLY_SIGNALS` and a deploy, and that change also alerts the Partner.
 - The Dashboard needs sign-in. It uses single-use emailed links for active Partners and the Monitored User, and removing a Partner revokes their sessions at once.
+
+## Amendment, 2026-12-13: Heartbeat Gaps join the list while sleep handling is proven
+
+Heartbeat Gaps were kept on email as a high-confidence signal. They weren't one: the daemon didn't report sleep, then its first sleep reporting was wrong in two ways, and each closed-lid night emailed the Partner dozens of false Alerts. `heartbeat_gap` is now on the list.
+
+The cost is real. A gap is how a killed or removed agent shows up, and until this is reversed the Partner sees that only on the Dashboard and as a count in the Report. Each gap is recorded with its start, end, and delivery, and an ongoing gap shows at the top of the Dashboard.
+
+**Reverse this** after three closed-lid nights in a row with no false gap on the Dashboard: remove `heartbeat_gap` from `DASHBOARD_ONLY_SIGNALS` and deploy.

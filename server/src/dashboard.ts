@@ -2,14 +2,14 @@ import { authLanding, AuthDeps, currentSessionEmail, handleAuth, handleLoginRequ
 import { Delivery, dashboardOnlySignals, SIGNAL_LABELS } from "./delivery";
 import { MONITOR_LABELS } from "./episodes";
 import { escapeHtml, htmlPage, redirect } from "./html";
-import { Env, EPISODE_CLOSE_THRESHOLD_SECONDS, MonitorSnapshot, SignalType } from "./types";
+import { Env, EPISODE_CLOSE_THRESHOLD_SECONDS, MonitorSnapshot, EpisodeSignal } from "./types";
 
 const EPISODE_WINDOW_DAYS = 14;
 const EPISODE_CLOSE_MINUTES = EPISODE_CLOSE_THRESHOLD_SECONDS / 60;
 
 interface EpisodeRow {
   mac_name: string;
-  signal: SignalType;
+  signal: EpisodeSignal;
   subject: string;
   detail: string | null;
   started_at: number;
@@ -31,17 +31,17 @@ function formatEasternDateTime(epochSec: number): string {
 }
 
 function signalLabel(signal: string): string {
-  return SIGNAL_LABELS[signal as SignalType] ?? signal;
+  return SIGNAL_LABELS[signal as EpisodeSignal] ?? signal;
 }
 
 function deliveryNote(env: Env): string {
   const dashboardOnly = dashboardOnlySignals(env);
   if (dashboardOnly.length === 0) return "";
-  const stillEmailed = (Object.keys(SIGNAL_LABELS) as SignalType[])
+  const stillEmailed = (Object.keys(SIGNAL_LABELS) as EpisodeSignal[])
     .filter((s) => !dashboardOnly.includes(s))
     .map(signalLabel);
-  const emailed = [...stillEmailed, "Heartbeat Gaps", "monitor changes", "uninstalls", "config changes"];
-  return `<p class="note">While these detectors are being tuned, their episodes are recorded here but not emailed: <strong>${dashboardOnly
+  const emailed = [...stillEmailed, "monitor changes", "uninstalls", "config changes"];
+  return `<p class="note">While these are being tuned, they are recorded here but not emailed: <strong>${dashboardOnly
     .map((s) => escapeHtml(signalLabel(s)))
     .join("; ")}</strong>. Still emailed: ${escapeHtml(emailed.join(", "))}.</p>`;
 }

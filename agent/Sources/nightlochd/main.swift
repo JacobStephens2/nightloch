@@ -152,41 +152,30 @@ sigTermSource.setEventHandler {
 }
 sigTermSource.resume()
 
-// Sleep notice before each sleep; wake report (with the power log) after a full
-// Wake. Without them the server reads every closed-lid night as Heartbeat Gaps.
-let powerState = PowerState()
-let powerWatcher = PowerWatcher(
-    onWillSleep: {
-        powerState.willSleep()
-        if let notice = try? engine.buildNotice(
-            type: .sleep,
-            macName: macName,
-            serial: hardwareSerial,
-            timestamp: Date()
-        ) {
-            _ = sendSignedRequestSync(notice, baseURL: baseURL)
-        }
-    },
-    onPoweredOn: { powerState.poweredOn() }
-)
-if !powerWatcher.start(queue: DispatchQueue(label: "com.nightloch.power")) {
-    fputs("nightlochd: could not register for sleep/wake notifications\n", stderr)
+// Sleep notice before each sleep, repeated through DarkWakes; wake report (with
+// the power log) after a full Wake. Without them the server reads every
+// closed-lid night as Heartbeat Gaps.
+@Sendable func sleepNotice() -> SignedRequest? {
+    try? engine.buildNotice(type: .sleep, macName: macName, serial: hardwareSerial, timestamp: Date())
 }
-let wakeReportMaxAttempts = 60 // one a poll: about 5 minutes for the network to return
+let sleepTracker = SleepTracker()
+let powerWatcher = PowerWatcher(onWillSleep: {
+    sleepTracker.willSleep()
+    if let notice = sleepNotice() {
+        _ = sendSignedRequestSync(notice, baseURL: baseURL)
+    }
+})
+if !powerWatcher.start(queue: DispatchQueue(label: "com.nightloch.power")) {
+    fputs("nightlochd: could not register for sleep notifications\n", stderr)
+}
 let wakeReportHistorySeconds: TimeInterval = 48 * 3600
 
-/// Sends the wake report after a full Wake. Returns true once nothing more is owed.
-func reportWakeIfFull() async -> Bool {
-    guard let log = readPowerLog() else { return false }
-    if PowerLogParser.latestWakeIsDark(log) {
-        return true // lid still closed: Heartbeats resume, the night stays open
-    }
+func reportWake(log: String) async -> Bool {
     let now = Date()
-    let events = PowerLogParser.parse(log, since: now.addingTimeInterval(-wakeReportHistorySeconds))
     guard let req = try? engine.buildWake(
         macName: macName,
         serial: hardwareSerial,
-        powerEvents: events,
+        powerEvents: PowerLogParser.parse(log, since: now.addingTimeInterval(-wakeReportHistorySeconds)),
         timestamp: now
     ) else { return false }
     return await sendSignedRequest(req, baseURL: baseURL) != nil
@@ -205,25 +194,28 @@ while true {
         }
     }
 
-    if powerState.takeWakeAttempt(maxAttempts: wakeReportMaxAttempts) {
-        if await reportWakeIfFull() {
-            powerState.wakeReported()
-            ticksSinceHeartbeat = 12 // Heartbeat right after the wake report
-        }
-    }
-
-    if powerState.isAsleep {
-        ticksSinceHeartbeat = 12
-    } else if ticksSinceHeartbeat >= 12 {
-        ticksSinceHeartbeat = 0
-        if let hbReq = try? engine.buildHeartbeat(snapshot: snapshot),
-           let respData = await sendSignedRequest(hbReq, baseURL: baseURL),
-           let decoded = try? CanonicalJSON.decode(HeartbeatResponse.self, from: respData) {
-            engine.applyHeartbeatResponse(decoded)
-        }
-        await watchdog.pingBestEffort(url: watchdogURL)
-    } else {
+    if ticksSinceHeartbeat < 12 {
         ticksSinceHeartbeat += 1
+    } else {
+        ticksSinceHeartbeat = 0
+        switch sleepTracker.next(readLog: readPowerLog) {
+        case .sendSleepNotice:
+            if let notice = sleepNotice() {
+                _ = await sendSignedRequest(notice, baseURL: baseURL)
+            }
+        case .sendWakeReport(let log):
+            if await reportWake(log: log) {
+                sleepTracker.wakeReported()
+            }
+            ticksSinceHeartbeat = 12 // Heartbeat, or retry, at the next poll
+        case .heartbeat:
+            if let hbReq = try? engine.buildHeartbeat(snapshot: snapshot),
+               let respData = await sendSignedRequest(hbReq, baseURL: baseURL),
+               let decoded = try? CanonicalJSON.decode(HeartbeatResponse.self, from: respData) {
+                engine.applyHeartbeatResponse(decoded)
+            }
+            await watchdog.pingBestEffort(url: watchdogURL)
+        }
     }
 
     try? await Task.sleep(nanoseconds: pollIntervalSeconds * 1_000_000_000)
