@@ -2,6 +2,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "${REPO_ROOT}/scripts/launchd.sh"
 BIN_DIR="/usr/local/libexec"
 SECRET_DIR="/etc/nightloch"
 SECRET_FILE="${SECRET_DIR}/hmac.key"
@@ -117,11 +118,15 @@ chown "${TARGET_USER}:staff" "$AGENT_PLIST"
 chmod 0644 "$AGENT_PLIST"
 
 echo "==> Loading launchd jobs..."
-launchctl bootout system/com.nightloch.daemon 2>/dev/null || true
-launchctl bootstrap system "$DAEMON_PLIST"
-
-launchctl bootout "gui/${TARGET_UID}/com.nightloch.agent" 2>/dev/null || true
-launchctl bootstrap "gui/${TARGET_UID}" "$AGENT_PLIST"
+# Try both jobs even if the first fails: each reports on its own.
+failed=0
+reload_job system com.nightloch.daemon "$DAEMON_PLIST" || failed=1
+reload_job "gui/${TARGET_UID}" com.nightloch.agent "$AGENT_PLIST" || failed=1
+if ((failed)); then
+  echo "" >&2
+  echo "Nightloch is installed but NOT fully running. See the errors above." >&2
+  exit 1
+fi
 
 echo ""
 echo "Nightloch installed and running."
