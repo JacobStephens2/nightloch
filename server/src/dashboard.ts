@@ -1,6 +1,7 @@
 import { authLanding, AuthDeps, currentSessionEmail, handleAuth, handleLoginRequest, handleLogout, loginForm, partnerName } from "./auth";
 import { Delivery, dashboardOnlySignals, SIGNAL_LABELS } from "./delivery";
 import { MONITOR_LABELS } from "./episodes";
+import { LATEST_HEARTBEATS_CTE } from "./heartbeats";
 import { escapeHtml, htmlPage, redirect } from "./html";
 import { coverageBetween, formatDurationMinutes } from "./report";
 import { BLIND_SPOTS, Env, EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, MonitorSnapshot } from "./types";
@@ -173,10 +174,10 @@ ${sections}`;
 
 async function renderDashboard(env: Env, email: string, nowSec: number): Promise<Response> {
   const { results: macs } = await env.DB.prepare(
-    `SELECT h.mac_name, h.received_at, h.monitors_json
-     FROM heartbeats h
-     JOIN (SELECT mac_name, MAX(received_at) AS last FROM heartbeats GROUP BY mac_name) m
-       ON m.mac_name = h.mac_name AND m.last = h.received_at
+    `${LATEST_HEARTBEATS_CTE}
+     SELECT h.mac_name, h.received_at, h.monitors_json
+     FROM latest
+     JOIN heartbeats h ON h.mac_name = latest.mac_name AND h.received_at = latest.received_at
      GROUP BY h.mac_name
      ORDER BY h.mac_name`
   ).all<MacRow>();
