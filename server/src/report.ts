@@ -1,29 +1,33 @@
 import { DASHBOARD_URL, Delivery } from "./delivery";
 import { getActivePartnerEmails, sendEmailToRecipients } from "./email";
+import { Interval } from "./intervals";
 import { BLIND_SPOTS, Env, MailSender } from "./types";
 
 export type CoverageBucket =
   | "awake_minutes"
   | "explained_sleep_minutes"
+  | "offline_minutes"
   | "unexplained_gap_minutes";
 
-export async function addCoverageMinutes(
+/** Rounds to minutes once per hour, so many short intervals don't add up to too much. */
+export async function addCoverage(
   db: D1Database,
   macName: string,
-  startSec: number,
-  endSec: number,
+  intervals: Interval[],
   bucket: CoverageBucket
 ): Promise<void> {
-  if (endSec <= startSec) {
-    return;
+  const secondsByHour = new Map<number, number>();
+  for (const [start, end] of intervals) {
+    let cursor = start;
+    while (cursor < end) {
+      const hourStart = Math.floor(cursor / 3600) * 3600;
+      const sliceEnd = Math.min(end, hourStart + 3600);
+      secondsByHour.set(hourStart, (secondsByHour.get(hourStart) ?? 0) + sliceEnd - cursor);
+      cursor = sliceEnd;
+    }
   }
-  let cursor = startSec;
-  while (cursor < endSec) {
-    const hourStart = Math.floor(cursor / 3600) * 3600;
-    const nextHour = hourStart + 3600;
-    const sliceEnd = Math.min(endSec, nextHour);
-    const minutes = Math.max(1, Math.round((sliceEnd - cursor) / 60));
-
+  for (const [hourStart, seconds] of secondsByHour) {
+    const minutes = Math.max(1, Math.round(seconds / 60));
     await db
       .prepare(
         `INSERT INTO coverage_rollups (mac_name, hour_start, ${bucket})
@@ -33,8 +37,6 @@ export async function addCoverageMinutes(
       )
       .bind(macName, hourStart, minutes)
       .run();
-
-    cursor = sliceEnd;
   }
 }
 
@@ -42,6 +44,7 @@ export interface Coverage {
   mac_name: string;
   awake_m: number;
   sleep_m: number;
+  offline_m: number;
   gap_m: number;
 }
 
@@ -52,6 +55,7 @@ export async function coverageBetween(db: D1Database, startSec: number, endSec: 
       `SELECT mac_name,
               COALESCE(SUM(awake_minutes), 0) AS awake_m,
               COALESCE(SUM(explained_sleep_minutes), 0) AS sleep_m,
+              COALESCE(SUM(offline_minutes), 0) AS offline_m,
               COALESCE(SUM(unexplained_gap_minutes), 0) AS gap_m
        FROM coverage_rollups
        WHERE hour_start >= ? AND hour_start <= ?
@@ -69,7 +73,7 @@ export async function coverageBetween(db: D1Database, startSec: number, endSec: 
     if (row) {
       row.gap_m += minutes;
     } else {
-      rows.push({ mac_name: gap.mac_name, awake_m: 0, sleep_m: 0, gap_m: minutes });
+      rows.push({ mac_name: gap.mac_name, awake_m: 0, sleep_m: 0, offline_m: 0, gap_m: minutes });
     }
   }
   return rows;
@@ -111,6 +115,7 @@ export async function rollupAndPrune(db: D1Database, nowSec: number): Promise<vo
   }
 
   await db.prepare("DELETE FROM heartbeats WHERE received_at < ?").bind(fourteenDaysAgo).run();
+  await db.prepare("DELETE FROM offline_periods WHERE ended_at < ?").bind(fourteenDaysAgo).run();
 
   const oneYearAgo = nowSec - 365 * 86_400;
   await db.prepare("DELETE FROM coverage_rollups WHERE hour_start < ?").bind(oneYearAgo).run();
@@ -230,10 +235,10 @@ export async function maybeSendWeeklyReport(
 
   const coverageLines =
     coverageRows.length === 0
-      ? ["  Awake & reporting: 0.0h | Explained sleep/shutdown: 0.0h | Unexplained gaps: 0.0h"]
+      ? ["  Awake & reporting: 0.0h | Explained sleep/shutdown: 0.0h | Offline: 0.0h | Unexplained gaps: 0.0h"]
       : coverageRows.map(
           (c) =>
-            `  - ${c.mac_name}: Awake & reporting ${(c.awake_m / 60).toFixed(1)}h | Explained sleep/shutdown ${(c.sleep_m / 60).toFixed(1)}h | Unexplained gaps ${(c.gap_m / 60).toFixed(1)}h`
+            `  - ${c.mac_name}: Awake & reporting ${(c.awake_m / 60).toFixed(1)}h | Explained sleep/shutdown ${(c.sleep_m / 60).toFixed(1)}h | Offline ${(c.offline_m / 60).toFixed(1)}h | Unexplained gaps ${(c.gap_m / 60).toFixed(1)}h`
         );
 
   const monitorLines =

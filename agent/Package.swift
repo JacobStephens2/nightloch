@@ -21,6 +21,7 @@ let package = Package(
             dependencies: ["NightlochCore"],
             linkerSettings: [
                 .linkedFramework("IOKit"),
+                .linkedFramework("SystemConfiguration"),
             ]
         ),
         .executableTarget(

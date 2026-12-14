@@ -72,6 +72,16 @@ export interface WakePayload {
   timestamp: string;
 }
 
+export interface OfflinePayload {
+  kind: "offline";
+  macName: string;
+  /** When the daemon that saw these periods started. */
+  agentStartedAt: string;
+  periods: { startedAt: string; endedAt: string }[];
+  serial: string;
+  timestamp: string;
+}
+
 export interface UninstallingPayload {
   kind: "uninstalling";
   macName: string;
@@ -110,3 +120,6 @@ export const HEARTBEAT_GAP_THRESHOLD_SECONDS = 600;
 export const EPISODE_CLOSE_THRESHOLD_SECONDS = 1800;
 export const ONIONOO_REFRESH_INTERVAL_SECONDS = 3600;
 export const HMAC_MAX_SKEW_SECONDS = 300;
+/** A detection older than this on arrival was held back because the Mac couldn't reach the server. */
+export const LATE_DETECTION_SECONDS = 60;
+export const LATE_DETECTION_MAX_AGE_SECONDS = 14 * 86_400;

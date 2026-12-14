@@ -18,6 +18,11 @@ const CONVERSATION_SIGNALS: EpisodeSignal[] = [
   "monitor_down",
   "heartbeat_gap",
 ];
+/** The same rule in SQL. A gap the Mac explained as offline time isn't one. Bind CONVERSATION_SIGNALS. */
+const NEEDS_CONVERSATION_SQL = `(explained = 0 AND signal IN (${CONVERSATION_SIGNALS.map(() => "?").join(", ")}))`;
+function needsConversation(e: EpisodeRow): boolean {
+  return e.explained === 0 && CONVERSATION_SIGNALS.includes(e.signal);
+}
 /** Their current state already shows as a failed check. */
 const CHECK_SIGNALS: EpisodeSignal[] = ["monitor_down", "nightloch_health"];
 
@@ -32,6 +37,7 @@ interface EpisodeRow {
   ended_at: number | null;
   delivery: Delivery;
   false_alarm: string | null;
+  explained: number;
   talked_at: number | null;
   talked_by: string | null;
 }
@@ -117,7 +123,7 @@ async function markTalked(request: Request, env: Env, nowSec: number): Promise<R
   await env.DB.prepare(
     `UPDATE episodes SET talked_at = ?, talked_by = ?
      WHERE id = ? AND ended_at IS NOT NULL AND false_alarm IS NULL AND talked_at IS ${undo ? "NOT NULL" : "NULL"}
-       AND signal IN (${CONVERSATION_SIGNALS.map(() => "?").join(", ")})`
+       AND ${NEEDS_CONVERSATION_SQL}`
   )
     .bind(undo ? null : nowSec, undo ? null : name, Number(form.get("id")), ...CONVERSATION_SIGNALS)
     .run();
@@ -145,7 +151,7 @@ function renderEpisodes(episodes: EpisodeRow[], showMac: boolean, lastCell?: (e:
     .map(
       (e) => `<tr>
 <td>${formatWhen(e)}</td>
-<td>${escapeHtml(signalLabel(e.signal))}<br><span class="muted">${escapeHtml(e.detail ?? "")}</span></td>
+<td>${escapeHtml(e.explained ? "Mac was offline" : signalLabel(e.signal))}<br><span class="muted">${escapeHtml(e.detail ?? "")}</span></td>
 <td>${escapeHtml(e.subject)}</td>${showMac ? `\n<td>${escapeHtml(e.mac_name)}</td>` : ""}
 <td><span class="tag">${e.delivery === "dashboard" ? "Dashboard only" : "Emailed"}</span></td>${lastCell ? `\n<td>${lastCell(e)}</td>` : ""}
 </tr>`
@@ -196,11 +202,11 @@ async function renderDashboard(env: Env, email: string, nowSec: number): Promise
 
   // The order decides what the limit drops: false alarms first, Tor and outages last.
   const { results: episodes } = await env.DB.prepare(
-    `SELECT id, mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery, false_alarm, talked_at, talked_by
+    `SELECT id, mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery, false_alarm, explained, talked_at, talked_by
      FROM episodes
      WHERE started_at >= ? OR ended_at IS NULL OR ended_at >= ?
      ORDER BY false_alarm IS NOT NULL,
-              signal NOT IN (${CONVERSATION_SIGNALS.map(() => "?").join(", ")}),
+              NOT ${NEEDS_CONVERSATION_SQL},
               started_at DESC
      LIMIT ${EPISODE_LIMIT}`
   )
@@ -210,12 +216,12 @@ async function renderDashboard(env: Env, email: string, nowSec: number): Promise
   const coverage = await coverageBetween(env.DB, nowSec - COVERAGE_WINDOW_DAYS * 86_400, nowSec);
 
   const open = episodes.filter((e) => e.false_alarm === null);
-  const serious = open.filter((e) => CONVERSATION_SIGNALS.includes(e.signal));
+  const serious = open.filter(needsConversation);
   const conversation = serious.filter((e) => e.talked_at === null);
   const talked = serious.filter((e) => e.talked_at !== null);
   const viewerIsPartner = (await partnerName(env, email)) !== null;
   const lastCell = (e: EpisodeRow) => talkedCell(e, viewerIsPartner);
-  const other = open.filter((e) => !CONVERSATION_SIGNALS.includes(e.signal));
+  const other = open.filter((e) => !needsConversation(e));
   const falseAlarms = episodes.filter((e) => e.false_alarm !== null);
   const showMac = new Set([...macs, ...episodes].map((r) => r.mac_name)).size > 1;
 
@@ -250,7 +256,7 @@ async function renderDashboard(env: Env, email: string, nowSec: number): Promise
       const c = coverage.find((row) => row.mac_name === m.mac_name);
       const hours = (minutes: number) => `${(minutes / 60).toFixed(1)}h`;
       const time = c
-        ? `Awake about ${hours(c.awake_m)}<br>Asleep or off ${hours(c.sleep_m)}<br><span class="${c.gap_m > 0 ? "bad" : "ok"}">Unexplained ${hours(c.gap_m)}</span>`
+        ? `Awake about ${hours(c.awake_m)}<br>Asleep or off ${hours(c.sleep_m)}<br>${c.offline_m > 0 ? `Offline ${hours(c.offline_m)}<br>` : ""}<span class="${c.gap_m > 0 ? "bad" : "ok"}">Unexplained ${hours(c.gap_m)}</span>`
         : "";
       return `<tr><td>${escapeHtml(m.mac_name)}</td><td>${escapeHtml(formatEasternDateTime(m.received_at))}<br><span class="muted">${escapeHtml(state)}</span></td><td>${time}</td><td>${renderChecks(parseMonitors(m.monitors_json))}</td></tr>`;
     })

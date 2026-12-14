@@ -84,6 +84,14 @@ function formatEasternTime(isoTimestamp: string): string {
   }).format(d);
 }
 
+/** For a detection the Mac held while it couldn't reach the server: the time alone would look like today's. */
+export function lateNote(seenAt: number): string {
+  const day = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "short", day: "numeric" }).format(
+    new Date(seenAt * 1000)
+  );
+  return `\nSeen ${day} while the Mac couldn't reach Nightloch, and reported late.`;
+}
+
 export function formatDetectionBody(payload: DetectionPayload): string {
   const when = formatEasternTime(payload.timestamp);
   switch (payload.signal) {

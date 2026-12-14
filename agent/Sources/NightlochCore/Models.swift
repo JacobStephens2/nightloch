@@ -182,6 +182,8 @@ public struct SystemSnapshot: Sendable, Equatable {
     public let connections: [SocketConnectionSnapshot]
     public let processes: [ProcessSnapshot]
     public let monitors: MonitorSnapshot
+    /// Whether the Mac has any network connection, not whether the server is reachable.
+    public let networkConnected: Bool
 
     public init(
         timestamp: Date,
@@ -191,7 +193,8 @@ public struct SystemSnapshot: Sendable, Equatable {
         windows: [WindowSnapshot] = [],
         connections: [SocketConnectionSnapshot] = [],
         processes: [ProcessSnapshot] = [],
-        monitors: MonitorSnapshot
+        monitors: MonitorSnapshot,
+        networkConnected: Bool = true
     ) {
         self.timestamp = timestamp
         self.macName = macName
@@ -201,6 +204,7 @@ public struct SystemSnapshot: Sendable, Equatable {
         self.connections = connections
         self.processes = processes
         self.monitors = monitors
+        self.networkConnected = networkConnected
     }
 }
 
