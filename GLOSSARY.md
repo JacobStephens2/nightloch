@@ -49,7 +49,7 @@ A periodic digest for Partners that covers quiet stretches as well as events.
 _Avoid_: summary, digest (fine in prose)
 
 **Dashboard**:
-A web page where Partners and the Monitored User sign in with an emailed link to see Macs, Heartbeat Gaps, and Episodes. Partners pull from it; Alerts push.
+A web page where Partners and the Monitored User sign in with an emailed link to see what needs a conversation, Coverage, and every Episode. Partners pull from it; Alerts push.
 _Avoid_: portal, admin panel
 
 **Episode**:
@@ -59,3 +59,11 @@ _Avoid_: incident, event
 **Dashboard-Only Delivery**:
 An Episode recorded on the Dashboard and counted in the Report, but not sent as an Alert. Used for detectors still being tuned, so false alarms don't teach Partners to ignore Alerts. See ADR 0004.
 _Avoid_: muted, silenced
+
+**Known False Alarm**:
+An Episode labelled with the reason it wasn't real. It stays on the Dashboard, set apart from the rest. Only a migration in this repo can add the label. See ADR 0004.
+_Avoid_: dismissed, resolved, ignored
+
+**Coverage**:
+How much of a period the Mac was awake and sending Heartbeats, explained as asleep or shut down, or silent without explanation.
+_Avoid_: uptime

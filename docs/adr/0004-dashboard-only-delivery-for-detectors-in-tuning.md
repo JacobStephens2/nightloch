@@ -38,3 +38,13 @@ Still emailed, because none has raised a known false alarm and each is rare: a T
 The cost: Tor under a renamed process shows only as a relay connection, so until this is reversed it reaches the Partner only on the Dashboard and in the Report's count.
 
 **Reverse this** for `tor_relay_connection` and `relay_list_stale` once relay matching checks address and port and a week passes with no false match, and for `nightloch_health` along with `heartbeat_gap`.
+
+## Amendment, 2026-12-14: false alarms are labelled, not deleted
+
+By this date 214 of the Dashboard's 217 Episodes were false alarms, and the two about an actual `tor` process sat underneath them. The Dashboard now leads with what needs attention and what needs a conversation, and sets Known False Alarms apart in collapsed groups.
+
+- **Labels come only from migrations in this repo.** The agent can't set one and the Dashboard has no button for it, because the Monitored User could use either to dismiss a real Episode. Nothing is deleted.
+- **Without Screen Recording permission, the agent no longer reports hidden windows.** macOS then reports every window as hidden, so the detections carried no information. The failed permission check shows at the top of the Dashboard instead. While `nightloch_health` is on Dashboard-Only Delivery, losing the permission is not emailed.
+- **EverAccountable and SIP outages are now Episodes too** (`monitor_down`). They still always email.
+
+Which signals are emailed did not change.

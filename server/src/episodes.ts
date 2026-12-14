@@ -68,35 +68,36 @@ export async function recordSighting(
   return { opened: true };
 }
 
-/** Opens an Episode when one of Nightloch's own checks fails, and ends it on recovery. */
+/** Opens an Episode when a check fails, and ends it on recovery. */
 export async function recordHealthTransition(
   db: D1Database,
   nowSec: number,
   macName: string,
   transition: MonitorTransition,
+  signal: "nightloch_health" | "monitor_down",
   delivery: Delivery
 ): Promise<void> {
   if (!transition.isHealthy) {
-    await recordSighting(db, nowSec, macName, "nightloch_health", transition.label, "Stopped or became unhealthy", delivery);
+    await recordSighting(db, nowSec, macName, signal, transition.label, "Stopped or became unhealthy", delivery);
     return;
   }
   await db
     .prepare(
       `UPDATE episodes SET last_seen_at = ?, ended_at = ?
-       WHERE mac_name = ? AND signal = 'nightloch_health' AND subject = ? AND ended_at IS NULL`
+       WHERE mac_name = ? AND signal = ? AND subject = ? AND ended_at IS NULL`
     )
-    .bind(nowSec, nowSec, macName, transition.label)
+    .bind(nowSec, nowSec, macName, signal, transition.label)
     .run();
 }
 
-/** Health Episodes are excluded: they're written only on change, and end on recovery. */
+/** Failed-check Episodes are excluded: they're written only on change, and end on recovery. */
 export async function closeStaleEpisodes(db: D1Database, nowSec: number): Promise<number> {
   const cutoff = nowSec - EPISODE_CLOSE_THRESHOLD_SECONDS;
   const result = await db
     .prepare(
       `UPDATE episodes
        SET ended_at = last_seen_at
-       WHERE ended_at IS NULL AND last_seen_at < ? AND signal != 'nightloch_health'`
+       WHERE ended_at IS NULL AND last_seen_at < ? AND signal NOT IN ('nightloch_health', 'monitor_down')`
     )
     .bind(cutoff)
     .run();

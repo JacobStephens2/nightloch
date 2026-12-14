@@ -2,10 +2,23 @@ import { authLanding, AuthDeps, currentSessionEmail, handleAuth, handleLoginRequ
 import { Delivery, dashboardOnlySignals, SIGNAL_LABELS } from "./delivery";
 import { MONITOR_LABELS } from "./episodes";
 import { escapeHtml, htmlPage, redirect } from "./html";
-import { Env, EPISODE_CLOSE_THRESHOLD_SECONDS, MonitorSnapshot, EpisodeSignal } from "./types";
+import { coverageBetween, formatDurationMinutes } from "./report";
+import { BLIND_SPOTS, Env, EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, MonitorSnapshot } from "./types";
 
 const EPISODE_WINDOW_DAYS = 14;
+const COVERAGE_WINDOW_DAYS = 7;
+const EPISODE_LIMIT = 500;
 const EPISODE_CLOSE_MINUTES = EPISODE_CLOSE_THRESHOLD_SECONDS / 60;
+
+/** Signals a Partner should ask about, even once they're over. */
+const CONVERSATION_SIGNALS: EpisodeSignal[] = [
+  "tor_process",
+  "tor_relay_connection",
+  "monitor_down",
+  "heartbeat_gap",
+];
+/** Their current state already shows as a failed check. */
+const CHECK_SIGNALS: EpisodeSignal[] = ["monitor_down", "nightloch_health"];
 
 interface EpisodeRow {
   mac_name: string;
@@ -16,18 +29,37 @@ interface EpisodeRow {
   last_seen_at: number;
   ended_at: number | null;
   delivery: Delivery;
+  false_alarm: string | null;
 }
 
+interface MacRow {
+  mac_name: string;
+  received_at: number;
+  monitors_json: string;
+}
+
+function formatEastern(epochSec: number, options: Intl.DateTimeFormatOptions): string {
+  return new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", ...options }).format(new Date(epochSec * 1000));
+}
+
+const DAY: Intl.DateTimeFormatOptions = { month: "short", day: "numeric" };
+const TIME: Intl.DateTimeFormatOptions = { hour: "numeric", minute: "2-digit", hour12: true };
+
 function formatEasternDateTime(epochSec: number): string {
-  return new Intl.DateTimeFormat("en-US", {
-    timeZone: "America/New_York",
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-    hour12: true,
-    timeZoneName: "short",
-  }).format(new Date(epochSec * 1000));
+  return formatEastern(epochSec, { ...DAY, ...TIME, timeZoneName: "short" });
+}
+
+/** "Dec 11, 11:34 AM – 12:25 PM EST (50m)", or a single time for one sighting. */
+function formatWhen(e: EpisodeRow): string {
+  if (e.ended_at === null) {
+    return `${escapeHtml(formatEasternDateTime(e.started_at))}<br><span class="bad">Ongoing</span>`;
+  }
+  const end = formatEasternDateTime(e.ended_at);
+  if (formatEasternDateTime(e.started_at) === end) return escapeHtml(end);
+  const sameDay = formatEastern(e.started_at, DAY) === formatEastern(e.ended_at, DAY);
+  const start = formatEastern(e.started_at, { ...DAY, ...TIME });
+  const shortEnd = sameDay ? formatEastern(e.ended_at, { ...TIME, timeZoneName: "short" }) : end;
+  return escapeHtml(`${start} – ${shortEnd} (${formatDurationMinutes(e.ended_at - e.started_at)})`);
 }
 
 function signalLabel(signal: string): string {
@@ -40,10 +72,60 @@ function deliveryNote(env: Env): string {
   const stillEmailed = (Object.keys(SIGNAL_LABELS) as EpisodeSignal[])
     .filter((s) => !dashboardOnly.includes(s))
     .map(signalLabel);
-  const emailed = [...stillEmailed, "EverAccountable and SIP changes", "uninstalls", "config changes"];
-  return `<p class="note">While these are being tuned, they are recorded here but not emailed: <strong>${dashboardOnly
-    .map((s) => escapeHtml(signalLabel(s)))
-    .join("; ")}</strong>. Still emailed: ${escapeHtml(emailed.join(", "))}.</p>`;
+  const emailed = [...stillEmailed, "uninstalls", "config changes"];
+  return `<h2>What gets emailed</h2>
+<p>Emailed: ${escapeHtml(emailed.join("; "))}.<br>Shown only here while being tuned: ${escapeHtml(dashboardOnly.map(signalLabel).join("; "))}.</p>`;
+}
+
+function parseMonitors(json: string): Partial<MonitorSnapshot> {
+  try {
+    return JSON.parse(json);
+  } catch {
+    return {};
+  }
+}
+
+const CHECKS = Object.keys(MONITOR_LABELS) as (keyof MonitorSnapshot)[];
+
+function renderChecks(monitors: Partial<MonitorSnapshot>): string {
+  return CHECKS.map((key) => {
+    const label = escapeHtml(MONITOR_LABELS[key]);
+    const healthy = monitors[key];
+    if (healthy === null || healthy === undefined) return `<span class="muted">? ${label}: not checked</span>`;
+    return healthy ? `<span class="ok">✓ ${label}</span>` : `<span class="bad">✗ ${label}</span>`;
+  }).join("<br>");
+}
+
+function renderEpisodes(episodes: EpisodeRow[], showMac: boolean): string {
+  const rows = episodes
+    .map(
+      (e) => `<tr>
+<td>${formatWhen(e)}</td>
+<td>${escapeHtml(signalLabel(e.signal))}<br><span class="muted">${escapeHtml(e.detail ?? "")}</span></td>
+<td>${escapeHtml(e.subject)}</td>${showMac ? `\n<td>${escapeHtml(e.mac_name)}</td>` : ""}
+<td><span class="tag">${e.delivery === "dashboard" ? "Dashboard only" : "Emailed"}</span></td>
+</tr>`
+    )
+    .join("");
+  return `<table><tr><th>When</th><th>What</th><th>App / check</th>${showMac ? "<th>Mac</th>" : ""}<th>Delivery</th></tr>${rows}</table>`;
+}
+
+function renderFalseAlarms(episodes: EpisodeRow[], showMac: boolean): string {
+  if (episodes.length === 0) return "";
+  const groups = new Map<string, EpisodeRow[]>();
+  for (const e of episodes) {
+    const reason = e.false_alarm ?? "";
+    groups.set(reason, [...(groups.get(reason) ?? []), e]);
+  }
+  const sections = [...groups]
+    .map(
+      ([reason, rows]) =>
+        `<details><summary>${escapeHtml(reason)} <span class="tag">${rows.length}</span></summary>${renderEpisodes(rows, showMac)}</details>`
+    )
+    .join("");
+  return `<h2>Known false alarms (${episodes.length})</h2>
+<p class="muted">Kept for the record. They can't be labelled from this page or from the Mac, only by a change in Nightloch's public code.</p>
+${sections}`;
 }
 
 async function renderDashboard(env: Env, email: string, nowSec: number): Promise<Response> {
@@ -54,76 +136,92 @@ async function renderDashboard(env: Env, email: string, nowSec: number): Promise
        ON m.mac_name = h.mac_name AND m.last = h.received_at
      GROUP BY h.mac_name
      ORDER BY h.mac_name`
-  ).all<{ mac_name: string; received_at: number; monitors_json: string }>();
+  ).all<MacRow>();
 
   const { results: gaps } = await env.DB.prepare(
     "SELECT mac_name, gap_started_at, alert_sent_at FROM gap_state WHERE alert_sent_at IS NOT NULL"
   ).all<{ mac_name: string; gap_started_at: number | null; alert_sent_at: number }>();
 
+  const { results: uninstalls } = await env.DB.prepare(
+    "SELECT mac_name, uninstalled_at FROM uninstall_state"
+  ).all<{ mac_name: string; uninstalled_at: number }>();
+
+  const { results: sleeps } = await env.DB.prepare(
+    "SELECT mac_name, kind, received_at FROM power_notices WHERE kind != 'wake'"
+  ).all<{ mac_name: string; kind: string; received_at: number }>();
+
+  // The order decides what the limit drops: false alarms first, Tor and outages last.
   const { results: episodes } = await env.DB.prepare(
-    `SELECT mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery
+    `SELECT mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery, false_alarm
      FROM episodes
-     WHERE started_at >= ? OR ended_at IS NULL
-     ORDER BY started_at DESC
-     LIMIT 500`
+     WHERE started_at >= ? OR ended_at IS NULL OR ended_at >= ?
+     ORDER BY false_alarm IS NOT NULL,
+              signal NOT IN (${CONVERSATION_SIGNALS.map(() => "?").join(", ")}),
+              started_at DESC
+     LIMIT ${EPISODE_LIMIT}`
   )
-    .bind(nowSec - EPISODE_WINDOW_DAYS * 86_400)
+    .bind(nowSec - EPISODE_WINDOW_DAYS * 86_400, nowSec - EPISODE_WINDOW_DAYS * 86_400, ...CONVERSATION_SIGNALS)
     .all<EpisodeRow>();
+
+  const coverage = await coverageBetween(env.DB, nowSec - COVERAGE_WINDOW_DAYS * 86_400, nowSec);
+
+  const open = episodes.filter((e) => e.false_alarm === null);
+  const conversation = open.filter((e) => CONVERSATION_SIGNALS.includes(e.signal));
+  const other = open.filter((e) => !CONVERSATION_SIGNALS.includes(e.signal));
+  const falseAlarms = episodes.filter((e) => e.false_alarm !== null);
+  const showMac = new Set([...macs, ...episodes].map((r) => r.mac_name)).size > 1;
+
+  const problems = [
+    ...uninstalls.map((u) => `Nightloch was uninstalled from ${u.mac_name} on ${formatEasternDateTime(u.uninstalled_at)}`),
+    ...gaps.map((g) => `No Heartbeats from ${g.mac_name} since ${formatEasternDateTime(g.gap_started_at ?? g.alert_sent_at)}`),
+    ...macs.flatMap((m) => {
+      const monitors = parseMonitors(m.monitors_json);
+      return CHECKS.filter((key) => monitors[key] === false).map((key) => `${MONITOR_LABELS[key]} is failing on ${m.mac_name}`);
+    }),
+    ...open
+      .filter((e) => e.ended_at === null && !CHECK_SIGNALS.includes(e.signal))
+      .map((e) => `${signalLabel(e.signal)}: ${e.subject}, since ${formatEasternDateTime(e.started_at)}`),
+  ];
+  const past = conversation.filter((e) => e.ended_at !== null).length;
+  const pastNote =
+    past > 0 ? ` ${past} ${past === 1 ? "entry" : "entries"} from the last ${EPISODE_WINDOW_DAYS} days may need a conversation.` : "";
+  const headline =
+    problems.length > 0
+      ? `<strong class="bad">Needs attention now</strong><ul>${problems.map((p) => `<li>${escapeHtml(p)}</li>`).join("")}</ul>${pastNote}`
+      : macs.length === 0
+        ? "<strong>No Heartbeats yet.</strong>"
+        : `<strong class="ok">No problems detected right now.</strong>${pastNote}`;
 
   const macRows = macs
     .map((m) => {
-      let monitors: Partial<Record<keyof MonitorSnapshot, boolean | null>> = {};
-      try {
-        monitors = JSON.parse(m.monitors_json);
-      } catch {
-        monitors = {};
-      }
-      const checks = (Object.entries(monitors) as [keyof MonitorSnapshot, boolean | null][])
-        .filter(([, healthy]) => healthy !== null && healthy !== undefined)
-        .map(
-          ([key, healthy]) =>
-            `<span class="${healthy ? "ok" : "bad"}">${healthy ? "✓" : "✗"} ${escapeHtml(MONITOR_LABELS[key] ?? key)}</span>`
-        )
-        .join("<br>");
+      const sleep = sleeps.find((s) => s.mac_name === m.mac_name && s.received_at >= m.received_at);
       const ageMin = Math.floor((nowSec - m.received_at) / 60);
-      return `<tr><td>${escapeHtml(m.mac_name)}</td><td>${escapeHtml(formatEasternDateTime(m.received_at))}<br><span class="muted">${ageMin} min ago</span></td><td>${checks}</td></tr>`;
-    })
-    .join("");
-
-  const gapRows = gaps
-    .map(
-      (g) =>
-        `<tr><td>${escapeHtml(g.mac_name)}</td><td>${escapeHtml(formatEasternDateTime(g.gap_started_at ?? g.alert_sent_at))}</td><td class="bad">No Heartbeats since then</td></tr>`
-    )
-    .join("");
-
-  const episodeRows = episodes
-    .map((e) => {
-      const status =
-        e.ended_at === null ? `<span class="bad">Ongoing</span>` : `Ended ${escapeHtml(formatEasternDateTime(e.ended_at))}`;
-      const delivery = e.delivery === "dashboard" ? "Dashboard only" : "Emailed";
-      return `<tr>
-<td>${escapeHtml(formatEasternDateTime(e.started_at))}</td>
-<td>${escapeHtml(signalLabel(e.signal))}<br><span class="muted">${escapeHtml(e.detail ?? "")}</span></td>
-<td>${escapeHtml(e.subject)}</td>
-<td>${escapeHtml(e.mac_name)}</td>
-<td>Last seen ${escapeHtml(formatEasternDateTime(e.last_seen_at))}<br>${status}</td>
-<td><span class="tag">${delivery}</span></td>
-</tr>`;
+      const state = sleep
+        ? `${sleep.kind === "shutdown" ? "Shut down" : "Asleep"} since ${formatEasternDateTime(sleep.received_at)}`
+        : `${ageMin} min ago`;
+      const c = coverage.find((row) => row.mac_name === m.mac_name);
+      const hours = (minutes: number) => `${(minutes / 60).toFixed(1)}h`;
+      const time = c
+        ? `Awake about ${hours(c.awake_m)}<br>Asleep or off ${hours(c.sleep_m)}<br><span class="${c.gap_m > 0 ? "bad" : "ok"}">Unexplained ${hours(c.gap_m)}</span>`
+        : "";
+      return `<tr><td>${escapeHtml(m.mac_name)}</td><td>${escapeHtml(formatEasternDateTime(m.received_at))}<br><span class="muted">${escapeHtml(state)}</span></td><td>${time}</td><td>${renderChecks(parseMonitors(m.monitors_json))}</td></tr>`;
     })
     .join("");
 
   return htmlPage(
     "Dashboard",
     `<h1>Nightloch</h1>
-<p class="muted">Signed in as ${escapeHtml(email)} · <form method="post" action="/logout" style="display:inline"><button type="submit">Sign out</button></form></p>
+<form method="post" action="/logout" class="muted">Signed in as ${escapeHtml(email)} · <button type="submit">Sign out</button></form>
+<div class="note">${headline}</div>
+<h2>Needs a conversation (last ${EPISODE_WINDOW_DAYS} days)</h2>
+${conversation.length > 0 ? renderEpisodes(conversation, showMac) : `<p class="muted">Nothing recorded.</p>`}
+${other.length > 0 ? `<h2>Other detections</h2>\n${renderEpisodes(other, showMac)}` : ""}
+<h2>Coverage</h2>
+<table><tr><th>Mac</th><th>Last Heartbeat</th><th>Last ${COVERAGE_WINDOW_DAYS} days</th><th>Checks</th></tr>${macRows || `<tr><td colspan="4" class="muted">No Heartbeats yet.</td></tr>`}</table>
+<p class="muted">Nightloch can't see: ${escapeHtml(BLIND_SPOTS.join("; "))}.</p>
+${renderFalseAlarms(falseAlarms, showMac)}
 ${deliveryNote(env)}
-<h2>Macs</h2>
-<table><tr><th>Mac</th><th>Last Heartbeat</th><th>Checks</th></tr>${macRows || `<tr><td colspan="3" class="muted">No Heartbeats yet.</td></tr>`}</table>
-${gapRows ? `<h2>Heartbeat Gaps</h2><table><tr><th>Mac</th><th>Since</th><th></th></tr>${gapRows}</table>` : ""}
-<h2>Episodes (last ${EPISODE_WINDOW_DAYS} days)</h2>
-<table><tr><th>Started</th><th>What</th><th>App / process</th><th>Mac</th><th>Status</th><th>Delivery</th></tr>${episodeRows || `<tr><td colspan="6" class="muted">No episodes.</td></tr>`}</table>
-<p class="muted">Times are Eastern. An episode closes after ${EPISODE_CLOSE_MINUTES} minutes without a new sighting.</p>`
+<p class="muted">Times are Eastern. An entry closes after ${EPISODE_CLOSE_MINUTES} minutes without a new sighting.${episodes.length === EPISODE_LIMIT ? ` Only ${EPISODE_LIMIT} entries are shown; older false alarms are left out first.` : ""}</p>`
   );
 }
 

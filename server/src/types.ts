@@ -15,8 +15,8 @@ export type SignalType =
   | "tor_process"
   | "relay_list_stale";
 
-/** What an Episode can record: agent detections, plus gaps and Nightloch faults the server notices. */
-export type EpisodeSignal = SignalType | "heartbeat_gap" | "nightloch_health";
+/** What an Episode can record: agent detections, plus gaps and failed checks the server notices. */
+export type EpisodeSignal = SignalType | "heartbeat_gap" | "nightloch_health" | "monitor_down";
 
 export interface MonitorSnapshot {
   everAccountableRunning: boolean;

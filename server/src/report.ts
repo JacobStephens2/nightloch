@@ -38,6 +38,43 @@ export async function addCoverageMinutes(
   }
 }
 
+export interface Coverage {
+  mac_name: string;
+  awake_m: number;
+  sleep_m: number;
+  gap_m: number;
+}
+
+/** Coverage per Mac. Includes Heartbeat Gaps still open, which aren't in the rollups yet. */
+export async function coverageBetween(db: D1Database, startSec: number, endSec: number): Promise<Coverage[]> {
+  const { results: rows } = await db
+    .prepare(
+      `SELECT mac_name,
+              COALESCE(SUM(awake_minutes), 0) AS awake_m,
+              COALESCE(SUM(explained_sleep_minutes), 0) AS sleep_m,
+              COALESCE(SUM(unexplained_gap_minutes), 0) AS gap_m
+       FROM coverage_rollups
+       WHERE hour_start >= ? AND hour_start <= ?
+       GROUP BY mac_name`
+    )
+    .bind(Math.floor(startSec / 3600) * 3600, endSec)
+    .all<Coverage>();
+  const { results: openGaps } = await db
+    .prepare("SELECT mac_name, gap_started_at FROM gap_state WHERE gap_started_at IS NOT NULL")
+    .all<{ mac_name: string; gap_started_at: number }>();
+
+  for (const gap of openGaps) {
+    const minutes = Math.max(0, Math.round((endSec - Math.max(gap.gap_started_at, startSec)) / 60));
+    const row = rows.find((r) => r.mac_name === gap.mac_name);
+    if (row) {
+      row.gap_m += minutes;
+    } else {
+      rows.push({ mac_name: gap.mac_name, awake_m: 0, sleep_m: 0, gap_m: minutes });
+    }
+  }
+  return rows;
+}
+
 export async function rollupAndPrune(db: D1Database, nowSec: number): Promise<void> {
   const { results: hourlyRows } = await db
     .prepare(
@@ -101,7 +138,7 @@ export function getNewYorkTimeParts(date: Date): {
   };
 }
 
-function formatDurationMinutes(seconds: number): string {
+export function formatDurationMinutes(seconds: number): string {
   const mins = Math.max(0, Math.round(seconds / 60));
   if (mins < 60) {
     return `${mins}m`;
@@ -161,18 +198,7 @@ export async function maybeSendWeeklyReport(
   const emailedEpisodes = episodes.filter((ep) => ep.delivery !== "dashboard");
   const dashboardOnlyCount = episodes.length - emailedEpisodes.length;
 
-  const { results: coverageRows } = await db
-    .prepare(
-      `SELECT mac_name,
-              COALESCE(SUM(awake_minutes), 0) AS awake_m,
-              COALESCE(SUM(explained_sleep_minutes), 0) AS sleep_m,
-              COALESCE(SUM(unexplained_gap_minutes), 0) AS gap_m
-       FROM coverage_rollups
-       WHERE hour_start >= ? AND hour_start <= ?
-       GROUP BY mac_name`
-    )
-    .bind(Math.floor(weekStartSec / 3600) * 3600, weekEndSec)
-    .all<{ mac_name: string; awake_m: number; sleep_m: number; gap_m: number }>();
+  const coverageRows = await coverageBetween(db, weekStartSec, weekEndSec);
 
   const { results: monitors } = await db
     .prepare("SELECT mac_name, monitor_key, is_healthy FROM monitor_states ORDER BY mac_name, monitor_key")

@@ -13,6 +13,7 @@ export const SIGNAL_LABELS: Record<EpisodeSignal, string> = {
   relay_list_stale: "Tor relay list stale",
   heartbeat_gap: "Heartbeat Gap",
   nightloch_health: "Nightloch's own checks failing",
+  monitor_down: "EverAccountable or SIP stopped",
 };
 
 /**

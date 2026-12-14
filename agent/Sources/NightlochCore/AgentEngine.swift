@@ -20,8 +20,10 @@ public final class AgentEngine: @unchecked Sendable {
     }
 
     public func allDetections(for snapshot: SystemSnapshot) -> [DetectionPayload] {
+        // Without Screen Recording permission, macOS reports every window as hidden.
+        // The failed permission check in the Heartbeat reports the blindness instead.
         let windowDetections = WindowFlagDetector.detect(
-            windows: snapshot.windows,
+            windows: snapshot.monitors.nightlochScreenRecordingGranted ? snapshot.windows : [],
             timestamp: snapshot.timestamp,
             macName: snapshot.macName
         )
