@@ -15,6 +15,16 @@ export const MONITOR_LABELS: Record<keyof MonitorSnapshot, string> = {
   nightlochScreenRecordingGranted: "Nightloch Screen Recording permission",
 };
 
+/** Checks on Nightloch itself. The rest watch other Monitors and the Mac, and always email. */
+const NIGHTLOCH_HEALTH_KEYS: (keyof MonitorSnapshot)[] = [
+  "userAgentReachable",
+  "nightlochScreenRecordingGranted",
+];
+
+export function isNightlochHealth(key: keyof MonitorSnapshot): boolean {
+  return NIGHTLOCH_HEALTH_KEYS.includes(key);
+}
+
 const LAST_SEEN_WRITE_INTERVAL_SECONDS = 60;
 
 export async function recordSighting(
@@ -58,13 +68,35 @@ export async function recordSighting(
   return { opened: true };
 }
 
+/** Opens an Episode when one of Nightloch's own checks fails, and ends it on recovery. */
+export async function recordHealthTransition(
+  db: D1Database,
+  nowSec: number,
+  macName: string,
+  transition: MonitorTransition,
+  delivery: Delivery
+): Promise<void> {
+  if (!transition.isHealthy) {
+    await recordSighting(db, nowSec, macName, "nightloch_health", transition.label, "Stopped or became unhealthy", delivery);
+    return;
+  }
+  await db
+    .prepare(
+      `UPDATE episodes SET last_seen_at = ?, ended_at = ?
+       WHERE mac_name = ? AND signal = 'nightloch_health' AND subject = ? AND ended_at IS NULL`
+    )
+    .bind(nowSec, nowSec, macName, transition.label)
+    .run();
+}
+
+/** Health Episodes are excluded: they're written only on change, and end on recovery. */
 export async function closeStaleEpisodes(db: D1Database, nowSec: number): Promise<number> {
   const cutoff = nowSec - EPISODE_CLOSE_THRESHOLD_SECONDS;
   const result = await db
     .prepare(
       `UPDATE episodes
        SET ended_at = last_seen_at
-       WHERE ended_at IS NULL AND last_seen_at < ?`
+       WHERE ended_at IS NULL AND last_seen_at < ? AND signal != 'nightloch_health'`
     )
     .bind(cutoff)
     .run();
