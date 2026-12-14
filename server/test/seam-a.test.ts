@@ -135,8 +135,8 @@ describe("Seam A: Nightloch Worker + D1", () => {
     const mail = new FakeMailSender();
     const onionooJson = JSON.stringify({
       relays: [
-        { a: ["198.51.100.10", "[2001:db8::10]"] },
-        { a: ["198.51.100.11"] },
+        { or_addresses: ["198.51.100.10:443", "[2001:DB8::10]:9001"], dir_address: "198.51.100.10:80" },
+        { or_addresses: ["198.51.100.11:9001", "10.0.0.5:9001", "198.51.100.12", "198.51.100.13:0"] },
       ],
     });
     const worker = createWorker({
@@ -167,12 +167,18 @@ describe("Seam A: Nightloch Worker + D1", () => {
     expect(hb1.status).toBe(200);
     const hb1Json = (await hb1.json()) as {
       ok: boolean;
-      relayList: { status: string; version: string; ips?: string[] };
+      relayList: { status: string; version: string; ips?: string[]; endpoints?: string[] };
     };
     expect(hb1Json.ok).toBe(true);
     expect(hb1Json.relayList.status).toBe("updated");
-    expect(hb1Json.relayList.ips).toContain("198.51.100.10");
-    expect(hb1Json.relayList.ips).toContain("2001:db8::10");
+    expect(hb1Json.relayList.endpoints).toEqual([
+      "198.51.100.10:443",
+      "198.51.100.10:80",
+      "198.51.100.11:9001",
+      "[2001:db8::10]:9001",
+    ]);
+    // Agents installed before endpoints existed still match on address alone.
+    expect(new Set(hb1Json.relayList.ips)).toEqual(new Set(["198.51.100.10", "198.51.100.11", "2001:db8::10"]));
 
     // Second heartbeat with matching version -> unchanged
     clock.advanceSeconds(60);
@@ -215,7 +221,7 @@ describe("Seam A: Nightloch Worker + D1", () => {
     const worker = createWorker({
       clock,
       mailSender: mail,
-      onionooFetcher: async () => JSON.stringify({ relays: [{ a: ["198.51.100.10"] }] }),
+      onionooFetcher: async () => JSON.stringify({ relays: [{ or_addresses: ["198.51.100.10:443"] }] }),
     });
 
     await worker.scheduled({} as ScheduledController, makeWorkerEnv());
@@ -267,7 +273,7 @@ describe("Seam A: Nightloch Worker + D1", () => {
         if (shouldFail) {
           throw new Error("network down");
         }
-        return JSON.stringify({ relays: [{ a: ["198.51.100.10"] }] });
+        return JSON.stringify({ relays: [{ or_addresses: ["198.51.100.10:443"] }] });
       },
     });
 
@@ -294,6 +300,19 @@ describe("Seam A: Nightloch Worker + D1", () => {
     expect(preserved?.fetched_at).toBe(t0);
   });
 
+  it("sends a relay set stored before endpoints existed, without endpoints", async () => {
+    const t0 = Math.floor(new Date(heartbeatContract.timestamp).getTime() / 1000);
+    const worker = createWorker({ clock: new FakeClock(t0), mailSender: new FakeMailSender() });
+    await env.DB
+      .prepare("INSERT INTO tor_relay_state (id, version, fetched_at, ips_json) VALUES (1, 'old', ?, ?)")
+      .bind(t0, JSON.stringify(["198.51.100.10"]))
+      .run();
+    const resp = await signedPost(worker, "/v1/heartbeat", heartbeatContract, t0);
+    const { relayList } = (await resp.json()) as { relayList: Record<string, unknown> };
+    expect(relayList).toMatchObject({ status: "updated", version: "old", ips: ["198.51.100.10"] });
+    expect(relayList).not.toHaveProperty("endpoints");
+  });
+
   it("opens, deduplicates, closes after 30m, and re-opens Tor, Capture-Hidden, and Protected-Video episodes (#7, #9, #10, #13)", async () => {
     const tRelay = Math.floor(new Date(detectionTorRelay.timestamp).getTime() / 1000);
     const clock = new FakeClock(tRelay);
@@ -301,7 +320,7 @@ describe("Seam A: Nightloch Worker + D1", () => {
     const worker = createWorker({
       clock,
       mailSender: mail,
-      onionooFetcher: async () => JSON.stringify({ relays: [{ a: ["198.51.100.10"] }] }),
+      onionooFetcher: async () => JSON.stringify({ relays: [{ or_addresses: ["198.51.100.10:443"] }] }),
     });
 
     await worker.scheduled({} as ScheduledController, makeWorkerEnv());
@@ -378,7 +397,7 @@ describe("Seam A: Nightloch Worker + D1", () => {
     const worker = createWorker({
       clock,
       mailSender: mail,
-      onionooFetcher: async () => JSON.stringify({ relays: [{ a: ["198.51.100.10"] }] }),
+      onionooFetcher: async () => JSON.stringify({ relays: [{ or_addresses: ["198.51.100.10:443"] }] }),
     });
 
     // Baseline run -> silent
@@ -416,7 +435,7 @@ describe("Seam A: Nightloch Worker + D1", () => {
     const worker = createWorker({
       clock,
       mailSender: mail,
-      onionooFetcher: async () => JSON.stringify({ relays: [{ a: ["198.51.100.10"] }] }),
+      onionooFetcher: async () => JSON.stringify({ relays: [{ or_addresses: ["198.51.100.10:443"] }] }),
     });
 
     await worker.scheduled({} as ScheduledController, makeWorkerEnv());
@@ -454,7 +473,7 @@ describe("Seam A: Nightloch Worker + D1", () => {
     const worker = createWorker({
       clock,
       mailSender: mail,
-      onionooFetcher: async () => JSON.stringify({ relays: [{ a: ["198.51.100.10"] }] }),
+      onionooFetcher: async () => JSON.stringify({ relays: [{ or_addresses: ["198.51.100.10:443"] }] }),
     });
 
     // Seed old raw heartbeat > 14 days ago (should roll up & prune) + recent heartbeat within 600s of clock

@@ -24,6 +24,10 @@ public enum TorDetector {
         if let pct = cleaned.firstIndex(of: "%") {
             cleaned = String(cleaned[..<pct])
         }
+        // Dual-stack sockets report an IPv4 peer as ::a.b.c.d or ::ffff:a.b.c.d.
+        if cleaned.contains("."), cleaned.hasPrefix("::"), let colon = cleaned.lastIndex(of: ":") {
+            cleaned = String(cleaned[cleaned.index(after: colon)...])
+        }
         return cleaned.lowercased()
     }
 
@@ -56,16 +60,16 @@ public enum TorDetector {
         var detections: [DetectionPayload] = []
 
         // Relay connections deduplicated by process subject
-        var relayBySubject: [String: (ip: String, port: UInt16)] = [:]
+        var relayBySubject: [String: RelayEndpoint] = [:]
         for conn in connections {
-            let normalizedIP = normalizeIP(conn.remoteAddress)
-            guard !normalizedIP.isEmpty, relayList.ips.contains(normalizedIP) else {
+            let remote = RelayEndpoint(ip: conn.remoteAddress, port: conn.remotePort)
+            guard !remote.ip.isEmpty, relayList.matches(remote) else {
                 continue
             }
             let trimmed = conn.processName.trimmingCharacters(in: .whitespacesAndNewlines)
             let subject = trimmed.isEmpty ? "PID \(conn.pid)" : trimmed
             if relayBySubject[subject] == nil {
-                relayBySubject[subject] = (normalizedIP, conn.remotePort)
+                relayBySubject[subject] = remote
             }
         }
         for subject in relayBySubject.keys.sorted() {

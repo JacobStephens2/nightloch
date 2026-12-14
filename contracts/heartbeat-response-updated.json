@@ -1,1 +1,1 @@
-{"ok":true,"relayList":{"fetchedAt":"2026-12-10T17:00:00Z","ips":["198.51.100.10","2001:db8::10"],"status":"updated","version":"v2-sample"}}
+{"ok":true,"relayList":{"endpoints":["198.51.100.10:443","[2001:db8::10]:9001"],"fetchedAt":"2026-12-10T17:00:00Z","ips":["198.51.100.10","2001:db8::10"],"status":"updated","version":"v2-sample"}}
