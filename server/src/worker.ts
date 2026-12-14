@@ -2,29 +2,33 @@ import { checkConfigChanges } from "./config";
 import { pruneAuth } from "./auth";
 import { handleDashboardRequest } from "./dashboard";
 import { deliveryFor } from "./delivery";
-import { formatDetectionBody, ResendMailSender, sendAlertEmail } from "./email";
+import { formatDetectionBody, lateNote, ResendMailSender, sendAlertEmail } from "./email";
 import {
   closeStaleEpisodes,
   isNightlochHealth,
   processMonitorTransitions,
   recordHealthTransition,
+  recordLateSighting,
   recordSighting,
 } from "./episodes";
-import { recordGap, sendGapAlert } from "./gaps";
+import { explainGap, recordGap, sendGapAlert, storeOfflinePeriods } from "./gaps";
 import { LATEST_HEARTBEATS_CTE } from "./heartbeats";
+import { Interval } from "./intervals";
 import { verifySignedRequest } from "./hmac";
 import { defaultOnionooFetcher, getRelayStateForAgent, refreshTorRelays } from "./onionoo";
-import { addCoverageMinutes, maybeSendWeeklyReport, rollupAndPrune } from "./report";
+import { addCoverage, maybeSendWeeklyReport, rollupAndPrune } from "./report";
 import {
   Clock,
   DetectionPayload,
   Env,
   HEARTBEAT_GAP_THRESHOLD_SECONDS,
   HeartbeatPayload,
+  LATE_DETECTION_MAX_AGE_SECONDS,
+  LATE_DETECTION_SECONDS,
   MailSender,
   NoticePayload,
+  OfflinePayload,
   OnionooFetcher,
-  PowerEvent,
   UninstallingPayload,
   WakePayload,
 } from "./types";
@@ -66,48 +70,6 @@ async function setPowerNotice(
     )
     .bind(macName, kind, nowSec)
     .run();
-}
-
-export function isGapCoveredByPowerLog(
-  gapStartSec: number,
-  gapEndSec: number,
-  events: PowerEvent[]
-): boolean {
-  if (gapEndSec - gapStartSec <= HEARTBEAT_GAP_THRESHOLD_SECONDS) {
-    return true;
-  }
-
-  const parsed = events
-    .map((e) => ({ kind: e.kind, ts: Math.floor(Date.parse(e.timestamp) / 1000) }))
-    .filter((e) => Number.isFinite(e.ts))
-    .sort((a, b) => a.ts - b.ts);
-
-  let coveredSeconds = 0;
-  let sleepStart: number | null = null;
-
-  for (const ev of parsed) {
-    if (ev.kind === "sleep" || ev.kind === "shutdown") {
-      if (sleepStart === null) {
-        sleepStart = ev.ts;
-      }
-    } else if (ev.kind === "wake" || ev.kind === "boot") {
-      if (sleepStart !== null) {
-        const s = Math.max(sleepStart, gapStartSec);
-        const e = Math.min(ev.ts, gapEndSec);
-        if (e > s) {
-          coveredSeconds += e - s;
-        }
-        sleepStart = null;
-      }
-    }
-  }
-
-  if (coveredSeconds === 0) {
-    return false;
-  }
-
-  const uncovered = Math.max(0, gapEndSec - gapStartSec - coveredSeconds);
-  return uncovered <= HEARTBEAT_GAP_THRESHOLD_SECONDS;
 }
 
 export function createWorker(overrides: WorkerOverrides = {}) {
@@ -190,12 +152,20 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           await env.DB.prepare("DELETE FROM gap_state WHERE mac_name = ?")
             .bind(payload.macName)
             .run();
-          await recordGap(env, payload.macName, gapStart, nowSec, "Heartbeats stopped without a sleep notice");
+          const explanation = await explainGap(env.DB, payload.macName, [gapStart, nowSec], []);
+          await recordGap(
+            env,
+            payload.macName,
+            [gapStart, nowSec],
+            "Heartbeats stopped without a sleep notice",
+            explanation
+          );
+          const reason = explanation.kind === "offline" ? ` ${explanation.detail}.` : "";
           await sendGapAlert(
             env,
             mailSender,
             payload.macName,
-            `Heartbeats resumed on ${payload.macName} after ${formatGapDuration(durationSec)}.`
+            `Heartbeats resumed on ${payload.macName} after ${formatGapDuration(durationSec)}.${reason}`
           );
         }
 
@@ -265,22 +235,21 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         }
 
         const delivery = deliveryFor(env, payload.signal);
-        const { opened } = await recordSighting(
-          env.DB,
-          nowSec,
-          payload.macName,
-          payload.signal,
-          payload.subject,
-          payload.detail ?? null,
-          delivery
-        );
+        const seen = Math.floor(Date.parse(payload.timestamp) / 1000);
+        const late = nowSec - seen > LATE_DETECTION_SECONDS; // false if the timestamp is invalid
+        const seenAt = Math.max(seen, nowSec - LATE_DETECTION_MAX_AGE_SECONDS);
+        const detail = payload.detail ?? null;
+        const { macName, signal, subject } = payload;
+        const { opened } = late
+          ? await recordLateSighting(env.DB, nowSec, seenAt, macName, signal, subject, detail, delivery)
+          : await recordSighting(env.DB, nowSec, macName, signal, subject, detail, delivery);
         if (opened && delivery === "email") {
           await sendAlertEmail(
             env.DB,
             env,
             mailSender,
             payload.macName,
-            formatDetectionBody(payload)
+            formatDetectionBody(payload) + (late ? lateNote(seen) : "")
           );
         }
 
@@ -300,6 +269,20 @@ export function createWorker(overrides: WorkerOverrides = {}) {
 
         await setPowerNotice(env.DB, payload.macName, payload.noticeType, nowSec);
 
+        return jsonResponse({ ok: true });
+      }
+
+      // Sent on reconnecting, before the Heartbeat or wake report that settles the gap.
+      if (url.pathname === "/v1/offline") {
+        let payload: OfflinePayload;
+        try {
+          payload = JSON.parse(rawBody) as OfflinePayload;
+        } catch {
+          return jsonResponse({ error: "Invalid JSON" }, 400);
+        }
+        if (payload.kind !== "offline" || !payload.macName || !(await storeOfflinePeriods(env.DB, payload, nowSec))) {
+          return jsonResponse({ error: "Invalid offline payload" }, 400);
+        }
         return jsonResponse({ ok: true });
       }
 
@@ -325,17 +308,15 @@ export function createWorker(overrides: WorkerOverrides = {}) {
 
         let covered = true;
         if (gapDuration > HEARTBEAT_GAP_THRESHOLD_SECONDS) {
-          covered = isGapCoveredByPowerLog(gapStart, nowSec, payload.powerEvents);
-          if (covered) {
-            await addCoverageMinutes(
-              env.DB,
-              payload.macName,
-              gapStart,
-              nowSec,
-              "explained_sleep_minutes"
-            );
+          const gap: Interval = [gapStart, nowSec];
+          const explanation = await explainGap(env.DB, payload.macName, gap, payload.powerEvents);
+          covered = explanation.kind !== "unexplained";
+          if (explanation.kind === "sleep") {
+            await addCoverage(env.DB, payload.macName, [gap], "explained_sleep_minutes");
           } else {
-            await recordGap(env, payload.macName, gapStart, nowSec, "Not covered by the Mac's power log");
+            await recordGap(env, payload.macName, gap, "Not covered by the Mac's power log", explanation);
+          }
+          if (!covered) {
             await sendGapAlert(
               env,
               mailSender,
@@ -382,7 +363,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           .bind(payload.macName)
           .run();
         if (openGap) {
-          await recordGap(env, payload.macName, openGap.gap_started_at, nowSec, "Heartbeats stopped, then Nightloch was uninstalled");
+          await recordGap(env, payload.macName, [openGap.gap_started_at, nowSec], "Heartbeats stopped, then Nightloch was uninstalled");
         }
 
         await sendAlertEmail(

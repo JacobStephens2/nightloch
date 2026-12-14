@@ -32,6 +32,10 @@ _Avoid_: ping, keepalive
 A stretch of time with no Heartbeat while the Mac was awake, with no sleep or shutdown to explain it. It is treated as an Alert in its own right.
 _Avoid_: outage, offline
 
+**Offline Gap**:
+A Heartbeat Gap the Mac explained after reconnecting: it had no network connection, and Nightloch ran throughout. It is still an Episode, but not one that needs a conversation. See ADR 0001.
+_Avoid_: false alarm (the silence was real), outage
+
 **Alert**:
 An immediate message to Partners about one high-confidence event, carrying only the facts of the event and never any screen content.
 _Avoid_: notification, warning, alarm
@@ -69,5 +73,5 @@ A mark a Partner puts on a finished Episode to say the conversation happened. It
 _Avoid_: dismissed, resolved, acknowledged
 
 **Coverage**:
-How much of a period the Mac was awake and sending Heartbeats, explained as asleep or shut down, or silent without explanation.
+How much of a period the Mac was awake and sending Heartbeats, explained as asleep or shut down, explained as offline, or silent without explanation.
 _Avoid_: uptime

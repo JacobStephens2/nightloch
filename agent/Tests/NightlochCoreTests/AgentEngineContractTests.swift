@@ -8,6 +8,12 @@ private struct HmacVector: Decodable {
     let timestamp: Int64
 }
 
+private extension AgentEngine {
+    func signedPoll(snapshot: SystemSnapshot) throws -> [SignedRequest] {
+        try evaluatePoll(snapshot: snapshot).map { try buildDetection($0, sentAt: snapshot.timestamp) }
+    }
+}
+
 final class AgentEngineContractTests: XCTestCase {
     private var contractsDir: URL {
         URL(fileURLWithPath: #filePath)
@@ -78,7 +84,7 @@ final class AgentEngineContractTests: XCTestCase {
             relayList: RelayListState(version: "v1", fetchedAt: captureTs, ips: []),
             startedAt: captureTs
         )
-        let captureReqs = try engine1.evaluatePoll(
+        let captureReqs = try engine1.signedPoll(
             snapshot: SystemSnapshot(
                 timestamp: captureTs,
                 macName: "MacBook-Pro",
@@ -103,7 +109,7 @@ final class AgentEngineContractTests: XCTestCase {
             relayList: RelayListState(version: "v1", fetchedAt: relayTs, ips: ["198.51.100.10"]),
             startedAt: relayTs
         )
-        let relayReqs = try engine2.evaluatePoll(
+        let relayReqs = try engine2.signedPoll(
             snapshot: SystemSnapshot(
                 timestamp: relayTs,
                 macName: "MacBook-Pro",
@@ -128,7 +134,7 @@ final class AgentEngineContractTests: XCTestCase {
             relayList: RelayListState(version: "v1", fetchedAt: procTs, ips: []),
             startedAt: procTs
         )
-        let procReqs = try engine3.evaluatePoll(
+        let procReqs = try engine3.signedPoll(
             snapshot: SystemSnapshot(
                 timestamp: procTs,
                 macName: "MacBook-Pro",
@@ -153,7 +159,7 @@ final class AgentEngineContractTests: XCTestCase {
             relayList: RelayListState(version: "v1", fetchedAt: staleTs.addingTimeInterval(-90_000), ips: ["198.51.100.10"]),
             startedAt: staleTs
         )
-        let staleReqs = try engine4.evaluatePoll(
+        let staleReqs = try engine4.signedPoll(
             snapshot: SystemSnapshot(
                 timestamp: staleTs,
                 macName: "MacBook-Pro",
@@ -183,7 +189,7 @@ final class AgentEngineContractTests: XCTestCase {
         XCTAssertEqual(engine.relayList.ips, Set(["198.51.100.10", "2001:db8::10"]))
 
         let pollTs = try isoDate("2026-12-10T18:00:00Z")
-        let reqs = try engine.evaluatePoll(
+        let reqs = try engine.signedPoll(
             snapshot: SystemSnapshot(
                 timestamp: pollTs,
                 macName: "MacBook-Pro",
@@ -209,7 +215,7 @@ final class AgentEngineContractTests: XCTestCase {
         let t0 = Date(timeIntervalSince1970: 1_797_000_000)
         let engine = AgentEngine(secretKey: "k", startedAt: t0)
         func poll(_ seconds: TimeInterval, hidden: Bool) throws -> Int {
-            try engine.evaluatePoll(snapshot: SystemSnapshot(
+            try engine.signedPoll(snapshot: SystemSnapshot(
                 timestamp: t0.addingTimeInterval(seconds),
                 macName: "MacBook-Pro",
                 hardwareSerial: "C02NIGHTLOCH1",
@@ -244,7 +250,7 @@ final class AgentEngineContractTests: XCTestCase {
                 monitors: MonitorSnapshot(everAccountableRunning: true, sipEnabled: true, userAgentReachable: true, nightlochScreenRecordingGranted: granted)
             )
             let heartbeat = try engine.buildHeartbeat(snapshot: snapshot)
-            return (try engine.evaluatePoll(snapshot: snapshot).count, String(decoding: heartbeat.body, as: UTF8.self))
+            return (try engine.signedPoll(snapshot: snapshot).count, String(decoding: heartbeat.body, as: UTF8.self))
         }
 
         let blind = try signals(granted: false)

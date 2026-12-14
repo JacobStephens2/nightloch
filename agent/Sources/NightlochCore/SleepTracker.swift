@@ -32,14 +32,15 @@ public final class SleepTracker: @unchecked Sendable {
     }
 
     /// An unreadable log counts as awake with no sleep evidence, so the server
-    /// alerts on the gap rather than excusing it.
-    public func next(readLog: () -> String?) -> Step {
+    /// alerts on the gap rather than excusing it. Attempts made with no network
+    /// don't count, so a wake report outlasts an outage.
+    public func next(connected: Bool = true, readLog: () -> String?) -> Step {
         guard isHeld else { return .heartbeat }
         lock.withLock { sleptDuringReport = false }
         let log = readLog() ?? ""
         guard PowerLogParser.isFullyAwake(log) else { return .sendSleepNotice }
         return lock.withLock {
-            attempts += 1
+            if connected { attempts += 1 }
             guard attempts <= maxWakeReportAttempts else {
                 sleepHeld = false
                 return .heartbeat

@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import IOKit
 import NightlochCore
+import SystemConfiguration
 
 public final class MacOSProbe: SystemProbe, @unchecked Sendable {
     private let lock = NSLock()
@@ -69,7 +70,8 @@ public final class MacOSProbe: SystemProbe, @unchecked Sendable {
             windows: windows,
             connections: connections,
             processes: processes,
-            monitors: monitors
+            monitors: monitors,
+            networkConnected: Self.readNetworkConnected()
         )
     }
 
@@ -86,6 +88,15 @@ public final class MacOSProbe: SystemProbe, @unchecked Sendable {
             return "UNKNOWN"
         }
         return prop
+    }
+
+    /// False only when macOS says no interface has a route out. Blocking one host,
+    /// or the server being down, leaves this true. So does failing to ask.
+    public static func readNetworkConnected() -> Bool {
+        guard let store = SCDynamicStoreCreate(nil, "nightlochd" as CFString, nil, nil) else { return true }
+        return ["State:/Network/Global/IPv4", "State:/Network/Global/IPv6"].contains { key in
+            SCDynamicStoreCopyValue(store, key as CFString) != nil || SCError() != kSCStatusNoKey
+        }
     }
 
     public static func readSipEnabled() -> Bool {

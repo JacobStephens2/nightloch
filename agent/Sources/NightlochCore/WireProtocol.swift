@@ -45,6 +45,24 @@ public struct WakePayload: Sendable, Equatable, Codable {
     }
 }
 
+public struct OfflinePayload: Sendable, Equatable, Codable {
+    public let agentStartedAt: Date
+    public let kind: String
+    public let macName: String
+    public let periods: [OfflinePeriod]
+    public let serial: String
+    public let timestamp: Date
+
+    public init(agentStartedAt: Date, macName: String, periods: [OfflinePeriod], serial: String, timestamp: Date) {
+        self.agentStartedAt = agentStartedAt
+        self.kind = "offline"
+        self.macName = macName
+        self.periods = periods
+        self.serial = serial
+        self.timestamp = timestamp
+    }
+}
+
 public struct UninstallingPayload: Sendable, Equatable, Codable {
     public let kind: String
     public let macName: String

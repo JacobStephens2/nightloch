@@ -338,7 +338,8 @@ describe("Seam A: Nightloch Worker + D1", () => {
     clock.advanceSeconds(1801);
     await worker.scheduled({} as ScheduledController, makeWorkerEnv());
 
-    await signedPost(worker, "/v1/detection", detectionTorRelay, tRelay + 2101);
+    const tAgain = new Date((tRelay + 2101) * 1000).toISOString();
+    await signedPost(worker, "/v1/detection", { ...detectionTorRelay, timestamp: tAgain }, tRelay + 2101);
     expect(mail.sent).toHaveLength(2);
 
     await signedPost(worker, "/v1/detection", detectionTorProcess, tRelay + 2101);

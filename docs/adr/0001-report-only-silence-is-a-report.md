@@ -12,3 +12,19 @@ The monitored user keeps sudo/admin on the Mac, so anything the tool blocks or l
 - Network observation must always let traffic through. A content filter, if we use one, is configured to pass every flow.
 - Tampering doesn't need to be detected locally. Uninstalling, revoking permissions, or killing the agent either shows up in the next Heartbeat or causes a Heartbeat Gap.
 - The server has to tell sleep and shutdown apart from tampering, or Partners will learn to ignore Heartbeat Gap Alerts.
+
+## Amendment, 2026-12-14: the Mac can explain a gap as offline time
+
+On 2026-12-14 the Mac lost Wi-Fi for 10 minutes, and the Dashboard showed the same entry a killed agent would leave. A gap that ordinary Wi-Fi trouble produces teaches Partners to ignore gaps.
+
+After reconnecting, the agent now reports when the Mac had no network connection. If that covers the gap, with the same 10-minute allowance as sleep, the gap is an **Offline Gap**. It is still recorded, with its reason, but under "Other detections" instead of "Needs a conversation".
+
+Being cut off from the network on purpose is still worth noticing, so the explanation is narrow:
+
+- **The whole Mac must be offline.** If macOS has a route out and only Nightloch's server can't be reached, the gap stays unexplained. So does an internet outage while the Mac stays connected to the router.
+- **Nightloch must have run throughout.** Offline periods are kept only in the daemon's memory, a pause in its polling ends a period, and each report says when the daemon started. A gap it was stopped, suspended, or restarted during stays unexplained.
+- **Being offline doesn't hide detections.** The agent keeps what it couldn't send and delivers it on reconnecting, with the time it was seen and the same delivery as if it were live. These are in memory too, so stopping the daemon loses them but leaves the gap unexplained.
+
+A forged offline report is possible, as any forged report is (ADR 0002).
+
+If gaps return to email (ADR 0004), an Offline Gap will still email when it passes 10 minutes, because the Mac can't explain it until it reconnects. The "Heartbeats resumed" email then gives the reason.

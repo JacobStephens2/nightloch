@@ -68,6 +68,56 @@ export async function recordSighting(
   return { opened: true };
 }
 
+/**
+ * Records a sighting from the past. It joins an Episode within 30 minutes of it, as it would
+ * have live. It never joins one that's talked about or labelled a false alarm, which would hide it.
+ */
+export async function recordLateSighting(
+  db: D1Database,
+  nowSec: number,
+  seenAt: number,
+  macName: string,
+  signal: string,
+  subject: string,
+  detail: string | null,
+  delivery: Delivery
+): Promise<{ opened: boolean }> {
+  const joined = await db
+    .prepare(
+      `UPDATE episodes
+       SET started_at = MIN(started_at, ?1), last_seen_at = MAX(last_seen_at, ?1),
+           ended_at = MAX(ended_at, ?1), detail = COALESCE(detail, ?2)
+       WHERE id = (
+         SELECT id FROM episodes
+         WHERE mac_name = ?3 AND signal = ?4 AND subject = ?5
+           AND talked_at IS NULL AND false_alarm IS NULL
+           AND started_at <= ?1 + ?6 AND last_seen_at >= ?1 - ?6
+         ORDER BY started_at LIMIT 1
+       )`
+    )
+    .bind(seenAt, detail, macName, signal, subject, EPISODE_CLOSE_THRESHOLD_SECONDS)
+    .run();
+  if ((joined.meta.changes ?? 0) > 0) {
+    return { opened: false };
+  }
+  await db
+    .prepare(
+      `INSERT INTO episodes (mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7)`
+    )
+    .bind(
+      macName,
+      signal,
+      subject,
+      detail,
+      seenAt,
+      nowSec - seenAt > EPISODE_CLOSE_THRESHOLD_SECONDS ? seenAt : null,
+      delivery
+    )
+    .run();
+  return { opened: true };
+}
+
 /** Opens an Episode when a check fails, and ends it on recovery. */
 export async function recordHealthTransition(
   db: D1Database,

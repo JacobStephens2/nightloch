@@ -38,18 +38,21 @@ public final class AgentEngine: @unchecked Sendable {
         return windowDetections + torDetections
     }
 
-    /// Posts a detection only when it first appears. Heartbeats carry every
+    /// Returns a detection only when it first appears. Heartbeats carry every
     /// active detection each minute, which keeps its Episode open server-side.
-    public func evaluatePoll(snapshot: SystemSnapshot) throws -> [SignedRequest] {
-        let ts = Int64(snapshot.timestamp.timeIntervalSince1970)
+    public func evaluatePoll(snapshot: SystemSnapshot) -> [DetectionPayload] {
         let detections = allDetections(for: snapshot)
         let keys = Set(detections.map { "\($0.signal.rawValue)|\($0.subject)" })
         let fresh = detections.filter { !previousPollKeys.contains("\($0.signal.rawValue)|\($0.subject)") }
         previousPollKeys = keys
-        return try fresh.map { detection in
-            let body = try CanonicalJSON.encode(detection)
-            return WireSigner.sign(path: "/v1/detection", body: body, timestamp: ts, secretKey: secretKey)
-        }
+        return fresh
+    }
+
+    /// Signed when sent, not when seen: the server refuses signatures over 5 minutes old.
+    public func buildDetection(_ detection: DetectionPayload, sentAt: Date) throws -> SignedRequest {
+        let body = try CanonicalJSON.encode(detection)
+        let ts = Int64(sentAt.timeIntervalSince1970)
+        return WireSigner.sign(path: "/v1/detection", body: body, timestamp: ts, secretKey: secretKey)
     }
 
     public func evaluateProtectedVideo(
@@ -121,6 +124,25 @@ public final class AgentEngine: @unchecked Sendable {
         let body = try CanonicalJSON.encode(payload)
         let ts = Int64(timestamp.timeIntervalSince1970)
         return WireSigner.sign(path: "/v1/wake", body: body, timestamp: ts, secretKey: secretKey)
+    }
+
+    /// Carries when this daemon started, so the server can tell a gap it ran through from one it didn't.
+    public func buildOffline(
+        periods: [OfflinePeriod],
+        macName: String,
+        serial: String,
+        timestamp: Date
+    ) throws -> SignedRequest {
+        let payload = OfflinePayload(
+            agentStartedAt: startedAt,
+            macName: macName,
+            periods: periods,
+            serial: serial,
+            timestamp: timestamp
+        )
+        let body = try CanonicalJSON.encode(payload)
+        let ts = Int64(timestamp.timeIntervalSince1970)
+        return WireSigner.sign(path: "/v1/offline", body: body, timestamp: ts, secretKey: secretKey)
     }
 
     public func buildUninstalling(

@@ -66,18 +66,22 @@ func makeURLRequest(for signed: SignedRequest, baseURL: URL) -> URLRequest? {
 }
 
 func sendSignedRequest(_ signed: SignedRequest, baseURL: URL) async -> Data? {
-    guard let req = makeURLRequest(for: signed, baseURL: baseURL) else { return nil }
+    await postSignedRequest(signed, baseURL: baseURL).data
+}
+
+func postSignedRequest(_ signed: SignedRequest, baseURL: URL) async -> (outcome: SendOutcome, data: Data?) {
+    guard let req = makeURLRequest(for: signed, baseURL: baseURL) else { return (.failed, nil) }
     do {
         let (data, response) = try await URLSession.shared.data(for: req)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
             fputs("nightlochd: \(signed.path) failed: HTTP \(code)\n", stderr)
-            return nil
+            return (code == 400 ? .refused : .failed, nil)
         }
-        return data
+        return (.delivered, data)
     } catch {
         fputs("nightlochd: \(signed.path) failed: \(error.localizedDescription)\n", stderr)
-        return nil
+        return (.failed, nil)
     }
 }
 
@@ -185,20 +189,52 @@ let watchdog = WatchdogPinger()
 let pollIntervalSeconds: UInt64 = 5
 var ticksSinceHeartbeat = 12 // send heartbeat immediately on boot
 
+var offlineTracker = OfflineTracker()
+var outbox = DetectionOutbox()
+var outboxFailed = false
+
+/// Returns false if the next Heartbeat or wake report should wait for another try.
+@MainActor func reportOfflineTime() async -> Bool {
+    guard !offlineTracker.unreported.isEmpty else { return true }
+    if let req = try? engine.buildOffline(
+        periods: offlineTracker.unreported,
+        macName: macName,
+        serial: hardwareSerial,
+        timestamp: Date()
+    ), await sendSignedRequest(req, baseURL: baseURL) != nil {
+        offlineTracker.reportDelivered()
+        return true
+    }
+    return offlineTracker.reportFailed()
+}
+
 while true {
     let snapshot = probe.captureSnapshot()
+    let hadUnreported = !offlineTracker.unreported.isEmpty
+    offlineTracker.poll(connected: snapshot.networkConnected, at: snapshot.timestamp)
+    if !hadUnreported && !offlineTracker.unreported.isEmpty {
+        ticksSinceHeartbeat = 12 // Back online: check in now, not up to a minute later
+    }
+    let checkInDue = ticksSinceHeartbeat >= 12
 
-    if let detectionRequests = try? engine.evaluatePoll(snapshot: snapshot) {
-        for req in detectionRequests {
-            _ = await sendSignedRequest(req, baseURL: baseURL)
+    // After a failure, waiting detections are retried once a minute, not every poll.
+    outbox.add(engine.evaluatePoll(snapshot: snapshot))
+    if !outbox.isEmpty && (checkInDue || (snapshot.networkConnected && !outboxFailed)) {
+        var flushing = outbox // Swift won't run a mutating async call on a global
+        outboxFailed = await !flushing.flush { detection in
+            guard let req = try? engine.buildDetection(detection, sentAt: Date()) else { return .refused }
+            return await postSignedRequest(req, baseURL: baseURL).outcome
         }
+        outbox = flushing
     }
 
-    if ticksSinceHeartbeat < 12 {
+    if !checkInDue {
         ticksSinceHeartbeat += 1
+    } else if await !reportOfflineTime() {
+        ticksSinceHeartbeat = 12 // Try again at the next poll
     } else {
         ticksSinceHeartbeat = 0
-        switch sleepTracker.next(readLog: readPowerLog) {
+        switch sleepTracker.next(connected: snapshot.networkConnected, readLog: readPowerLog) {
         case .sendSleepNotice:
             if let notice = sleepNotice() {
                 _ = await sendSignedRequest(notice, baseURL: baseURL)
@@ -207,7 +243,9 @@ while true {
             if await reportWake(log: log) {
                 sleepTracker.wakeReported()
             }
-            ticksSinceHeartbeat = 12 // Heartbeat, or retry, at the next poll
+            if snapshot.networkConnected {
+                ticksSinceHeartbeat = 12 // Heartbeat, or retry, at the next poll
+            }
         case .heartbeat:
             if let hbReq = try? engine.buildHeartbeat(snapshot: snapshot),
                let respData = await sendSignedRequest(hbReq, baseURL: baseURL),
