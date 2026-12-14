@@ -508,15 +508,18 @@ describe("Dashboard priorities and Coverage", () => {
         { ...heartbeatContract, activeDetections: [], monitors: { ...heartbeatContract.monitors, ...monitors }, timestamp: iso(t) },
         t
       );
-    const view = async () => {
-      await worker.fetch(formPost("/login", { email: "partner@example.com" }), makeWorkerEnv());
-      const signIn = await worker.fetch(formPost("/auth", { token: linkTokenFrom(mail.sent[mail.sent.length - 1]) }), makeWorkerEnv());
-      const cookie = (signIn.headers.get("Set-Cookie") ?? "").split(";")[0];
+    const signIn = async (email: string) => {
+      await worker.fetch(formPost("/login", { email }), makeWorkerEnv());
+      const res = await worker.fetch(formPost("/auth", { token: linkTokenFrom(mail.sent[mail.sent.length - 1]) }), makeWorkerEnv());
+      return (res.headers.get("Set-Cookie") ?? "").split(";")[0];
+    };
+    const view = async (email = "partner@example.com") => {
+      const cookie = await signIn(email);
       const res = await worker.fetch(new Request("https://app.nightloch.com/dashboard", { headers: { Cookie: cookie } }), makeWorkerEnv());
       expect(res.status).toBe(200);
       return res.text();
     };
-    return { mail, clock, worker, beat, view };
+    return { mail, clock, worker, beat, signIn, view };
   };
   const coverage = () =>
     env.DB
@@ -606,6 +609,79 @@ describe("Dashboard priorities and Coverage", () => {
     await worker.scheduled({} as ScheduledController, makeWorkerEnv());
     await signedPost(worker, "/v1/uninstalling", { kind: "uninstalling", macName: mac, serial: "C02", timestamp: iso(t0 + 3600) }, t0 + 3600);
     expect(await coverage()).toMatchObject({ gap: 60 });
+  });
+
+  describe("marking an Episode as talked about", () => {
+    const insert = async (signal: string, endedAt: number | null, falseAlarm: string | null = null) =>
+      (await env.DB
+        .prepare(
+          `INSERT INTO episodes (mac_name, signal, subject, started_at, last_seen_at, ended_at, delivery, false_alarm)
+           VALUES (?, ?, 'tor', ?, ?, ?, 'email', ?) RETURNING id`
+        )
+        .bind(mac, signal, t0 - 600, t0 - 60, endedAt, falseAlarm)
+        .first<{ id: number }>())!.id;
+    const mark = async (id: number) =>
+      env.DB.prepare("SELECT talked_at, talked_by FROM episodes WHERE id = ?").bind(id).first();
+    const unmarked = { talked_at: null, talked_by: null };
+
+    it("lets a Partner mark it and move it back, without emailing", async () => {
+      const { beat, mail, signIn, view, worker } = setup();
+      await beat(t0);
+      const id = await insert("tor_process", t0 - 60);
+      const before = await view();
+      expect(before).toContain("We talked about this");
+      expect(before).toContain("1 entry from the last 14 days");
+
+      const cookie = await signIn("partner@example.com");
+      mail.sent.length = 0;
+      const res = await worker.fetch(formPost("/dashboard/talked", { id: String(id) }, cookie), makeWorkerEnv());
+      expect(res.status).toBe(303);
+      expect(res.headers.get("Location")).toBe("/dashboard");
+      expect(mail.sent).toHaveLength(0);
+      expect(await mark(id)).toEqual({ talked_at: t0, talked_by: "P" });
+      const after = await view();
+      expect(after).toContain("Talked about <span");
+      expect(after).toContain("Tor process running");
+      expect(after).toContain("P, Dec 16, 10:00 AM EST");
+      expect(after).not.toContain("need a conversation.");
+
+      await worker.fetch(formPost("/dashboard/talked", { id: String(id), undo: "1" }, cookie), makeWorkerEnv());
+      expect(await mark(id)).toEqual(unmarked);
+    });
+
+    it("refuses the Monitored User, even when registered as a Partner, and signed-out requests", async () => {
+      const { signIn, view, worker } = setup();
+      const id = await insert("tor_process", t0 - 60);
+      const me = env.MONITORED_USER_EMAIL;
+      const attempt = async () => {
+        const cookie = await signIn(me);
+        return worker.fetch(formPost("/dashboard/talked", { id: String(id) }, cookie), makeWorkerEnv());
+      };
+      expect((await attempt()).status).toBe(403);
+      await env.DB.prepare("INSERT INTO partners (name, email, is_primary, active) VALUES ('Me', ?, 0, 1)").bind(me).run();
+      expect((await attempt()).status).toBe(403);
+      const page = await view(me);
+      expect(page).toContain("Waiting for a Partner to confirm you talked");
+      expect(page).not.toContain("We talked about this");
+
+      const signedOut = await worker.fetch(formPost("/dashboard/talked", { id: String(id) }), makeWorkerEnv());
+      expect(signedOut.headers.get("Location")).toBe("/login");
+      expect(await mark(id)).toEqual(unmarked);
+    });
+
+    it("ignores ongoing Episodes, false alarms, and other detections", async () => {
+      const { signIn, worker } = setup();
+      const ids = [
+        await insert("tor_process", null),
+        await insert("tor_relay_connection", t0 - 60, "reason"),
+        await insert("capture_hidden_window", t0 - 60),
+      ];
+      const cookie = await signIn("partner@example.com");
+      for (const id of ids) {
+        await worker.fetch(formPost("/dashboard/talked", { id: String(id) }, cookie), makeWorkerEnv());
+        expect(await mark(id)).toEqual(unmarked);
+      }
+    });
   });
 
   it("includes a gap still open in the weekly Report", async () => {

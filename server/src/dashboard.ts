@@ -1,4 +1,4 @@
-import { authLanding, AuthDeps, currentSessionEmail, handleAuth, handleLoginRequest, handleLogout, loginForm } from "./auth";
+import { authLanding, AuthDeps, currentSessionEmail, handleAuth, handleLoginRequest, handleLogout, loginForm, partnerName } from "./auth";
 import { Delivery, dashboardOnlySignals, SIGNAL_LABELS } from "./delivery";
 import { MONITOR_LABELS } from "./episodes";
 import { escapeHtml, htmlPage, redirect } from "./html";
@@ -21,6 +21,7 @@ const CONVERSATION_SIGNALS: EpisodeSignal[] = [
 const CHECK_SIGNALS: EpisodeSignal[] = ["monitor_down", "nightloch_health"];
 
 interface EpisodeRow {
+  id: number;
   mac_name: string;
   signal: EpisodeSignal;
   subject: string;
@@ -30,6 +31,8 @@ interface EpisodeRow {
   ended_at: number | null;
   delivery: Delivery;
   false_alarm: string | null;
+  talked_at: number | null;
+  talked_by: string | null;
 }
 
 interface MacRow {
@@ -96,18 +99,58 @@ function renderChecks(monitors: Partial<MonitorSnapshot>): string {
   }).join("<br>");
 }
 
-function renderEpisodes(episodes: EpisodeRow[], showMac: boolean): string {
+/** Marks an Episode as talked about, or undoes it. Only finished "Needs a conversation" Episodes count. */
+async function markTalked(request: Request, env: Env, nowSec: number): Promise<Response> {
+  const email = await currentSessionEmail(request, env, nowSec);
+  if (!email) return redirect("/login");
+  const name = await partnerName(env, email);
+  if (!name) {
+    return htmlPage(
+      "Not allowed",
+      `<h1>Only a Partner can do that</h1><p>A Partner confirms that a conversation happened. <a href="/dashboard">Back to the dashboard</a>.</p>`,
+      403
+    );
+  }
+  const form = await request.formData();
+  const undo = form.get("undo") === "1";
+  await env.DB.prepare(
+    `UPDATE episodes SET talked_at = ?, talked_by = ?
+     WHERE id = ? AND ended_at IS NOT NULL AND false_alarm IS NULL AND talked_at IS ${undo ? "NOT NULL" : "NULL"}
+       AND signal IN (${CONVERSATION_SIGNALS.map(() => "?").join(", ")})`
+  )
+    .bind(undo ? null : nowSec, undo ? null : name, Number(form.get("id")), ...CONVERSATION_SIGNALS)
+    .run();
+  return redirect("/dashboard");
+}
+
+function talkedForm(e: EpisodeRow, undo: boolean): string {
+  return `<form method="post" action="/dashboard/talked" class="inline"><input type="hidden" name="id" value="${e.id}">${
+    undo ? `<input type="hidden" name="undo" value="1">` : ""
+  }<button type="submit">${undo ? "Move back" : "We talked about this"}</button></form>`;
+}
+
+/** The last column for Episodes that need, or had, a conversation. */
+function talkedCell(e: EpisodeRow, viewerIsPartner: boolean): string {
+  if (e.talked_at !== null) {
+    const by = `${escapeHtml(e.talked_by ?? "A Partner")}, ${escapeHtml(formatEasternDateTime(e.talked_at))}`;
+    return viewerIsPartner ? `${by}<br>${talkedForm(e, true)}` : by;
+  }
+  if (e.ended_at === null) return `<span class="muted">Still going</span>`;
+  return viewerIsPartner ? talkedForm(e, false) : `<span class="muted">Waiting for a Partner to confirm you talked</span>`;
+}
+
+function renderEpisodes(episodes: EpisodeRow[], showMac: boolean, lastCell?: (e: EpisodeRow) => string): string {
   const rows = episodes
     .map(
       (e) => `<tr>
 <td>${formatWhen(e)}</td>
 <td>${escapeHtml(signalLabel(e.signal))}<br><span class="muted">${escapeHtml(e.detail ?? "")}</span></td>
 <td>${escapeHtml(e.subject)}</td>${showMac ? `\n<td>${escapeHtml(e.mac_name)}</td>` : ""}
-<td><span class="tag">${e.delivery === "dashboard" ? "Dashboard only" : "Emailed"}</span></td>
+<td><span class="tag">${e.delivery === "dashboard" ? "Dashboard only" : "Emailed"}</span></td>${lastCell ? `\n<td>${lastCell(e)}</td>` : ""}
 </tr>`
     )
     .join("");
-  return `<table><tr><th>When</th><th>What</th><th>App / check</th>${showMac ? "<th>Mac</th>" : ""}<th>Delivery</th></tr>${rows}</table>`;
+  return `<table><tr><th>When</th><th>What</th><th>App / check</th>${showMac ? "<th>Mac</th>" : ""}<th>Delivery</th>${lastCell ? "<th>Conversation</th>" : ""}</tr>${rows}</table>`;
 }
 
 function renderFalseAlarms(episodes: EpisodeRow[], showMac: boolean): string {
@@ -152,7 +195,7 @@ async function renderDashboard(env: Env, email: string, nowSec: number): Promise
 
   // The order decides what the limit drops: false alarms first, Tor and outages last.
   const { results: episodes } = await env.DB.prepare(
-    `SELECT mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery, false_alarm
+    `SELECT id, mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery, false_alarm, talked_at, talked_by
      FROM episodes
      WHERE started_at >= ? OR ended_at IS NULL OR ended_at >= ?
      ORDER BY false_alarm IS NOT NULL,
@@ -166,7 +209,11 @@ async function renderDashboard(env: Env, email: string, nowSec: number): Promise
   const coverage = await coverageBetween(env.DB, nowSec - COVERAGE_WINDOW_DAYS * 86_400, nowSec);
 
   const open = episodes.filter((e) => e.false_alarm === null);
-  const conversation = open.filter((e) => CONVERSATION_SIGNALS.includes(e.signal));
+  const serious = open.filter((e) => CONVERSATION_SIGNALS.includes(e.signal));
+  const conversation = serious.filter((e) => e.talked_at === null);
+  const talked = serious.filter((e) => e.talked_at !== null);
+  const viewerIsPartner = (await partnerName(env, email)) !== null;
+  const lastCell = (e: EpisodeRow) => talkedCell(e, viewerIsPartner);
   const other = open.filter((e) => !CONVERSATION_SIGNALS.includes(e.signal));
   const falseAlarms = episodes.filter((e) => e.false_alarm !== null);
   const showMac = new Set([...macs, ...episodes].map((r) => r.mac_name)).size > 1;
@@ -214,7 +261,8 @@ async function renderDashboard(env: Env, email: string, nowSec: number): Promise
 <form method="post" action="/logout" class="muted">Signed in as ${escapeHtml(email)} · <button type="submit">Sign out</button></form>
 <div class="note">${headline}</div>
 <h2>Needs a conversation (last ${EPISODE_WINDOW_DAYS} days)</h2>
-${conversation.length > 0 ? renderEpisodes(conversation, showMac) : `<p class="muted">Nothing recorded.</p>`}
+${conversation.length > 0 ? renderEpisodes(conversation, showMac, lastCell) : `<p class="muted">${talked.length > 0 ? "Nothing waiting." : "Nothing recorded."}</p>`}
+${talked.length > 0 ? `<details><summary>Talked about <span class="tag">${talked.length}</span></summary>${renderEpisodes(talked, showMac, lastCell)}</details>` : ""}
 ${other.length > 0 ? `<h2>Other detections</h2>\n${renderEpisodes(other, showMac)}` : ""}
 <h2>Coverage</h2>
 <table><tr><th>Mac</th><th>Last Heartbeat</th><th>Last ${COVERAGE_WINDOW_DAYS} days</th><th>Checks</th></tr>${macRows || `<tr><td colspan="4" class="muted">No Heartbeats yet.</td></tr>`}</table>
@@ -262,6 +310,8 @@ async function routeDashboardRequest(request: Request, env: Env, deps: AuthDeps)
       const email = await currentSessionEmail(request, env, deps.nowSec);
       return email ? renderDashboard(env, email, deps.nowSec) : redirect("/login");
     }
+    case "/dashboard/talked":
+      return method === "POST" ? markTalked(request, env, deps.nowSec) : null;
     default:
       return null;
   }
