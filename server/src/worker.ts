@@ -205,12 +205,12 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           payload.monitors
         );
         for (const t of transitions) {
-          if (isNightlochHealth(t.monitorKey)) {
-            const delivery = deliveryFor(env, "nightloch_health");
-            await recordHealthTransition(env.DB, nowSec, payload.macName, t, delivery);
-            if (delivery === "dashboard") {
-              continue;
-            }
+          const signal = isNightlochHealth(t.monitorKey) ? "nightloch_health" : "monitor_down";
+          // EverAccountable and SIP always email (ADR 0004).
+          const delivery = signal === "monitor_down" ? "email" : deliveryFor(env, signal);
+          await recordHealthTransition(env.DB, nowSec, payload.macName, t, signal, delivery);
+          if (delivery === "dashboard") {
+            continue;
           }
           const text = t.isHealthy
             ? `${t.label} recovered on ${payload.macName} at ${payload.timestamp}.`
@@ -334,13 +334,6 @@ export function createWorker(overrides: WorkerOverrides = {}) {
               "explained_sleep_minutes"
             );
           } else {
-            await addCoverageMinutes(
-              env.DB,
-              payload.macName,
-              gapStart,
-              nowSec,
-              "unexplained_gap_minutes"
-            );
             await recordGap(env, payload.macName, gapStart, nowSec, "Not covered by the Mac's power log");
             await sendGapAlert(
               env,
@@ -379,9 +372,17 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           .bind(payload.macName, nowSec)
           .run();
 
+        const openGap = await env.DB.prepare(
+          "SELECT gap_started_at FROM gap_state WHERE mac_name = ? AND gap_started_at IS NOT NULL"
+        )
+          .bind(payload.macName)
+          .first<{ gap_started_at: number }>();
         await env.DB.prepare("DELETE FROM gap_state WHERE mac_name = ?")
           .bind(payload.macName)
           .run();
+        if (openGap) {
+          await recordGap(env, payload.macName, openGap.gap_started_at, nowSec, "Heartbeats stopped, then Nightloch was uninstalled");
+        }
 
         await sendAlertEmail(
           env.DB,
@@ -464,13 +465,6 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         )
           .bind(row.mac_name, nowSec, silentSince)
           .run();
-        await addCoverageMinutes(
-          env.DB,
-          row.mac_name,
-          silentSince,
-          nowSec,
-          "unexplained_gap_minutes"
-        );
         const minutesSilent = Math.floor((nowSec - silentSince) / 60);
         await sendGapAlert(
           env,

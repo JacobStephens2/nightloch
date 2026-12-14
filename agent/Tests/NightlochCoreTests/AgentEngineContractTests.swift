@@ -225,4 +225,36 @@ final class AgentEngineContractTests: XCTestCase {
         XCTAssertEqual(try poll(10, hidden: false), 0)
         XCTAssertEqual(try poll(15, hidden: true), 1) // back again: a new sighting
     }
+
+    /// Without Screen Recording permission macOS reports every window as hidden,
+    /// so those detections mean nothing. Tor detection doesn't depend on it.
+    func testHiddenWindowsAreReportedOnlyWithScreenRecordingPermission() throws {
+        let ts = try isoDate("2026-12-13T13:24:00Z")
+        func signals(granted: Bool) throws -> (posted: Int, heartbeat: String) {
+            let engine = AgentEngine(secretKey: "k", startedAt: ts)
+            let snapshot = SystemSnapshot(
+                timestamp: ts,
+                macName: "MacBook-Pro",
+                hardwareSerial: "C02NIGHTLOCH1",
+                uptimeSeconds: 100,
+                windows: [
+                    WindowSnapshot(windowID: 1, ownerPID: 10, ownerName: "Finder", sharingState: .none, isOnScreen: true),
+                ],
+                processes: [ProcessSnapshot(pid: 4242, name: "tor")],
+                monitors: MonitorSnapshot(everAccountableRunning: true, sipEnabled: true, userAgentReachable: true, nightlochScreenRecordingGranted: granted)
+            )
+            let heartbeat = try engine.buildHeartbeat(snapshot: snapshot)
+            return (try engine.evaluatePoll(snapshot: snapshot).count, String(decoding: heartbeat.body, as: UTF8.self))
+        }
+
+        let blind = try signals(granted: false)
+        XCTAssertEqual(blind.posted, 1)
+        XCTAssertFalse(blind.heartbeat.contains("capture_hidden_window"))
+        XCTAssertTrue(blind.heartbeat.contains("tor_process"))
+        XCTAssertTrue(blind.heartbeat.contains("\"nightlochScreenRecordingGranted\":false"))
+
+        let sighted = try signals(granted: true)
+        XCTAssertEqual(sighted.posted, 2)
+        XCTAssertTrue(sighted.heartbeat.contains("capture_hidden_window"))
+    }
 }

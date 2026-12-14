@@ -479,3 +479,142 @@ describe("Dashboard when D1 refuses writes", () => {
     expect(html).not.toContain("D1_ERROR");
   });
 });
+
+describe("Dashboard priorities and Coverage", () => {
+  const at = (iso: string) => Math.floor(Date.parse(iso) / 1000);
+  const t0 = at("2026-12-16T15:00:00Z");
+  const mac = heartbeatContract.macName;
+  const iso = (t: number) => new Date(t * 1000).toISOString();
+
+  beforeAll(async () => {
+    await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
+  });
+
+  beforeEach(async () => {
+    await env.DB.exec(
+      "DELETE FROM partners; DELETE FROM heartbeats; DELETE FROM episodes; DELETE FROM config_baseline; DELETE FROM monitor_states; DELETE FROM gap_state; DELETE FROM power_notices; DELETE FROM coverage_rollups; DELETE FROM uninstall_state; DELETE FROM report_state;"
+    );
+    await env.DB.prepare("INSERT INTO partners (name, email, is_primary, active) VALUES ('P', 'partner@example.com', 1, 1)").run();
+  });
+
+  const setup = (startAt = t0) => {
+    const mail = new FakeMailSender();
+    const clock = new FakeClock(startAt);
+    const worker = createWorker({ clock, mailSender: mail, onionooFetcher: async () => JSON.stringify({ relays: [] }) });
+    const beat = (t: number, monitors: Record<string, boolean | null> = {}) =>
+      signedPost(
+        worker,
+        "/v1/heartbeat",
+        { ...heartbeatContract, activeDetections: [], monitors: { ...heartbeatContract.monitors, ...monitors }, timestamp: iso(t) },
+        t
+      );
+    const view = async () => {
+      await worker.fetch(formPost("/login", { email: "partner@example.com" }), makeWorkerEnv());
+      const signIn = await worker.fetch(formPost("/auth", { token: linkTokenFrom(mail.sent[mail.sent.length - 1]) }), makeWorkerEnv());
+      const cookie = (signIn.headers.get("Set-Cookie") ?? "").split(";")[0];
+      const res = await worker.fetch(new Request("https://app.nightloch.com/dashboard", { headers: { Cookie: cookie } }), makeWorkerEnv());
+      expect(res.status).toBe(200);
+      return res.text();
+    };
+    return { mail, clock, worker, beat, view };
+  };
+  const coverage = () =>
+    env.DB
+      .prepare("SELECT SUM(explained_sleep_minutes) AS sleep, SUM(unexplained_gap_minutes) AS gap FROM coverage_rollups")
+      .first<{ sleep: number; gap: number }>();
+
+  it("keeps an old Tor episode on top of hundreds of newer false alarms", async () => {
+    const { beat, view } = setup();
+    await beat(t0);
+    const insert = env.DB.prepare(
+      `INSERT INTO episodes (mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery, false_alarm)
+       VALUES (?, ?, ?, NULL, ?, ?, ?, 'email', ?)`
+    );
+    const start = at("2026-12-11T16:34:56Z");
+    const end = at("2026-12-11T17:25:10Z");
+    await env.DB.batch([
+      insert.bind(mac, "tor_process", "tor", start, end, end, null),
+      ...Array.from({ length: 510 }, (_, i) =>
+        insert.bind(mac, "capture_hidden_window", "Finder", t0 - i, t0 - i, t0 - i, "No <permission>")
+      ),
+    ]);
+
+    const html = await view();
+    expect(html).toContain("No problems detected right now.</strong> 1 entry from the last 14 days may need a conversation.");
+    expect(html).toContain("Dec 11, 11:34 AM – 12:25 PM EST (50m)");
+    expect(html.indexOf("Tor process running")).toBeLessThan(html.indexOf("Known false alarms"));
+    expect(html.indexOf("<td>Finder</td>")).toBeGreaterThan(html.indexOf("Known false alarms"));
+    expect(html).toContain("<summary>No &lt;permission&gt;");
+    expect(html).toContain("Only 500 entries are shown");
+  });
+
+  it("keeps an unlabelled hidden window out of the false alarms", async () => {
+    const { beat, view, worker } = setup();
+    await beat(t0);
+    await signedPost(worker, "/v1/detection", { ...detectionCaptureHidden, timestamp: iso(t0) }, t0);
+    const html = await view();
+    expect(html).toContain("Needs attention now");
+    expect(html).toContain("Window hidden from screen capture: MysteryBrowser, since");
+    expect(html).not.toContain("Known false alarms");
+  });
+
+  it("records an EverAccountable outage, still emails it, and shows checks that aren't made", async () => {
+    const { beat, clock, mail, view, worker } = setup();
+    await beat(t0, { everAccountableScreenRecordingGranted: null });
+    clock.advanceSeconds(60);
+    await beat(t0 + 60, { everAccountableRunning: false, everAccountableScreenRecordingGranted: null });
+    expect(mail.sent.map((m) => m.text)).toEqual([expect.stringContaining("EverAccountable process stopped")]);
+    const down = await view();
+    expect(down).toContain("EverAccountable process is failing on");
+    expect(down).toContain("EverAccountable Screen Recording permission: not checked");
+
+    mail.sent.length = 0;
+    clock.advanceSeconds(3600);
+    await beat(t0 + 3660, { everAccountableRunning: false, everAccountableScreenRecordingGranted: null });
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    await beat(t0 + 3660, { everAccountableScreenRecordingGranted: null });
+    expect(mail.sent.map((m) => m.text)).toEqual([expect.stringContaining("EverAccountable process recovered")]);
+    const { results } = await env.DB.prepare("SELECT signal, subject, ended_at - started_at AS secs, delivery FROM episodes").all();
+    expect(results).toEqual([{ signal: "monitor_down", subject: "EverAccountable process", secs: 3600, delivery: "email" }]);
+  });
+
+  it("counts a silence as sleep only, when a wake report explains a gap already opened", async () => {
+    const { beat, clock, worker } = setup();
+    await beat(t0);
+    clock.advanceSeconds(1200);
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    clock.advanceSeconds(600);
+    const powerEvents = [
+      { kind: "sleep", timestamp: iso(t0 + 1) },
+      { kind: "wake", timestamp: iso(t0 + 1790) },
+    ];
+    const wake = await signedPost(worker, "/v1/wake", { ...wakeContract, macName: mac, powerEvents, timestamp: iso(t0 + 1800) }, t0 + 1800);
+    expect(await wake.json()).toMatchObject({ covered: true });
+    expect(await coverage()).toEqual({ sleep: 30, gap: 0 });
+  });
+
+  it("counts a gap's full length once, whether a Heartbeat or an uninstall ends it", async () => {
+    const { beat, clock, worker } = setup();
+    await beat(t0);
+    clock.advanceSeconds(1200);
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    clock.advanceSeconds(1200);
+    await beat(t0 + 2400);
+    expect(await coverage()).toMatchObject({ gap: 40 });
+
+    clock.advanceSeconds(1200);
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    await signedPost(worker, "/v1/uninstalling", { kind: "uninstalling", macName: mac, serial: "C02", timestamp: iso(t0 + 3600) }, t0 + 3600);
+    expect(await coverage()).toMatchObject({ gap: 60 });
+  });
+
+  it("includes a gap still open in the weekly Report", async () => {
+    const report = at("2026-12-21T01:00:00Z"); // Sun 8pm EST
+    const { beat, clock, mail, worker } = setup(report - 7200);
+    await beat(report - 7200);
+    clock.advanceSeconds(7200);
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    const sent = mail.sent.find((m) => m.subject.startsWith("Weekly Accountability Report"));
+    expect(sent!.text).toContain("Unexplained gaps 2.0h");
+  });
+});

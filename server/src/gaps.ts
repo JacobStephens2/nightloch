@@ -1,8 +1,12 @@
 import { deliveryFor } from "./delivery";
 import { sendAlertEmail } from "./email";
+import { addCoverageMinutes } from "./report";
 import { Env, MailSender } from "./types";
 
-/** Records a finished Heartbeat Gap as an Episode, so the dashboard keeps its history. */
+/**
+ * Records a finished Heartbeat Gap as an Episode and in Coverage. Coverage waits for
+ * the end because until then a wake report may still explain the silence as sleep.
+ */
 export async function recordGap(
   env: Env,
   macName: string,
@@ -16,6 +20,7 @@ export async function recordGap(
   )
     .bind(macName, detail, startedAt, endedAt, endedAt, deliveryFor(env, "heartbeat_gap"))
     .run();
+  await addCoverageMinutes(env.DB, macName, startedAt, endedAt, "unexplained_gap_minutes");
 }
 
 /** Emails a Heartbeat Gap Alert unless gaps are on Dashboard-Only Delivery. */
