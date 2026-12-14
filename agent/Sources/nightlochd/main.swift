@@ -140,10 +140,12 @@ startSocketListener(socketPath: socketPath) { report in
     probe.updateUserReport(report)
 }
 
-// Send a shutdown notice on SIGTERM before exiting
+// Send a shutdown notice on SIGTERM before exiting. Stopping the daemon by hand
+// sends it too, so the server trusts it only once the wake report at the next start
+// confirms it. @Sendable because this runs off the main actor, and Swift traps otherwise.
 Darwin.signal(SIGTERM, SIG_IGN)
 let sigTermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
-sigTermSource.setEventHandler {
+sigTermSource.setEventHandler { @Sendable in
     if let notice = try? engine.buildNotice(
         type: .shutdown,
         macName: macName,
@@ -162,7 +164,7 @@ sigTermSource.resume()
 @Sendable func sleepNotice() -> SignedRequest? {
     try? engine.buildNotice(type: .sleep, macName: macName, serial: hardwareSerial, timestamp: Date())
 }
-let sleepTracker = SleepTracker()
+let sleepTracker = SleepTracker(reportOwedAtStart: true)
 let powerWatcher = PowerWatcher(onWillSleep: {
     sleepTracker.willSleep()
     if let notice = sleepNotice() {
@@ -173,13 +175,17 @@ if !powerWatcher.start(queue: DispatchQueue(label: "com.nightloch.power")) {
     fputs("nightlochd: could not register for sleep notifications\n", stderr)
 }
 let wakeReportHistorySeconds: TimeInterval = 48 * 3600
+/// Longer, because the Mac can stay off for days. The server keeps Heartbeats for 14.
+let shutdownHistorySeconds: TimeInterval = 15 * 86_400
+let bootedAt = readBootTime()
 
 func reportWake(log: String) async -> Bool {
     let now = Date()
     guard let req = try? engine.buildWake(
         macName: macName,
         serial: hardwareSerial,
-        powerEvents: PowerLogParser.parse(log, since: now.addingTimeInterval(-wakeReportHistorySeconds)),
+        powerEvents: PowerLogParser.parse(log, since: now.addingTimeInterval(-wakeReportHistorySeconds))
+            + readShutdownEvents(since: now.addingTimeInterval(-shutdownHistorySeconds)),
         timestamp: now
     ) else { return false }
     return await sendSignedRequest(req, baseURL: baseURL) != nil
@@ -234,7 +240,7 @@ while true {
         ticksSinceHeartbeat = 12 // Try again at the next poll
     } else {
         ticksSinceHeartbeat = 0
-        switch sleepTracker.next(connected: snapshot.networkConnected, readLog: readPowerLog) {
+        switch sleepTracker.next(connected: snapshot.networkConnected, bootedAt: bootedAt, readLog: readPowerLog) {
         case .sendSleepNotice:
             if let notice = sleepNotice() {
                 _ = await sendSignedRequest(notice, baseURL: baseURL)

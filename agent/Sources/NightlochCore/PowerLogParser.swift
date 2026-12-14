@@ -6,9 +6,7 @@ public enum PowerLogParser {
 
     public static func parse(_ rawOutput: String) -> [PowerEvent] {
         var events: [PowerEvent] = []
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss Z"
+        let formatter = timestampFormatter()
 
         for rawLine in rawOutput.split(whereSeparator: \.isNewline) {
             guard let kind = eventKind(rawLine),
@@ -27,16 +25,28 @@ public enum PowerLogParser {
 
     /// True when the last sleep/wake transition is a full Wake. False during a
     /// DarkWake (lid closed, background maintenance), and while the log still
-    /// ends at a Sleep because powerd hasn't written the wake yet.
-    public static func isFullyAwake(_ rawOutput: String) -> Bool {
+    /// ends at a Sleep because powerd hasn't written the wake yet. A sleep from
+    /// before the Mac last started up doesn't count: starting up ended it.
+    public static func isFullyAwake(_ rawOutput: String, bootedAt: Date? = nil) -> Bool {
         for rawLine in rawOutput.split(whereSeparator: \.isNewline).reversed() {
             switch domain(rawLine) {
             case "Wake", "Start": return true
-            case "Sleep", "DarkWake": return false
+            case "Sleep", "DarkWake":
+                guard let bootedAt,
+                      let timestamp = timestampFormatter().date(from: String(rawLine.prefix(timestampLength)))
+                else { return false }
+                return timestamp < bootedAt
             default: continue
             }
         }
         return true
+    }
+
+    private static func timestampFormatter() -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss Z"
+        return formatter
     }
 
     /// Matches the domain column exactly. Other domains ("Wake Requests",
