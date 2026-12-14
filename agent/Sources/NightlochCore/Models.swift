@@ -132,15 +132,44 @@ public struct AudioStateSnapshot: Sendable, Equatable {
     }
 }
 
+/// One address and port a Tor relay listens on.
+public struct RelayEndpoint: Sendable, Hashable {
+    public let ip: String
+    public let port: UInt16
+
+    public init(ip: String, port: UInt16) {
+        self.ip = TorDetector.normalizeIP(ip)
+        self.port = port
+    }
+
+    /// Parses "1.2.3.4:443" or "[2001:db8::1]:443".
+    public init?(_ raw: String) {
+        guard let colon = raw.lastIndex(of: ":"),
+              let port = UInt16(raw[raw.index(after: colon)...]), port != 0
+        else { return nil }
+        self.init(ip: String(raw[..<colon]), port: port)
+        if ip.isEmpty { return nil }
+    }
+}
+
 public struct RelayListState: Sendable, Equatable {
     public let version: String?
     public let fetchedAt: Date?
     public let ips: Set<String>
+    public let endpoints: Set<RelayEndpoint>
 
-    public init(version: String? = nil, fetchedAt: Date? = nil, ips: Set<String> = []) {
+    public init(version: String? = nil, fetchedAt: Date? = nil, ips: Set<String> = [], endpoints: [String] = []) {
         self.version = version
         self.fetchedAt = fetchedAt
         self.ips = Set(ips.map(TorDetector.normalizeIP).filter { !$0.isEmpty })
+        self.endpoints = Set(endpoints.compactMap { RelayEndpoint($0) })
+    }
+
+    /// Matches address and port, because other services (Syncthing relays) share
+    /// servers with Tor relays. With no endpoints known, any port on a relay's
+    /// address matches: better a false alarm than a missed connection.
+    public func matches(_ endpoint: RelayEndpoint) -> Bool {
+        endpoints.isEmpty ? ips.contains(endpoint.ip) : endpoints.contains(endpoint)
     }
 }
 

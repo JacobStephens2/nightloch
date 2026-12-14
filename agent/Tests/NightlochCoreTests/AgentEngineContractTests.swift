@@ -190,7 +190,8 @@ final class AgentEngineContractTests: XCTestCase {
                 hardwareSerial: "C02NIGHTLOCH1",
                 uptimeSeconds: 100,
                 connections: [
-                    SocketConnectionSnapshot(pid: 99, processName: "curl", remoteAddress: "2001:DB8::10", remotePort: 443),
+                    SocketConnectionSnapshot(pid: 98, processName: "syncthing", remoteAddress: "198.51.100.10", remotePort: 22067),
+                    SocketConnectionSnapshot(pid: 99, processName: "curl", remoteAddress: "2001:DB8::10", remotePort: 9001),
                 ],
                 monitors: MonitorSnapshot(everAccountableRunning: true, sipEnabled: true, userAgentReachable: true, nightlochScreenRecordingGranted: true)
             )

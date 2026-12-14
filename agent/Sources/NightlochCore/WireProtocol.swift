@@ -124,12 +124,20 @@ public struct DetectionPayload: Sendable, Equatable, Codable {
 }
 
 public struct RelayListWireUpdate: Sendable, Equatable, Codable {
+    public let endpoints: [String]?
     public let fetchedAt: Date?
     public let ips: [String]?
     public let status: String
     public let version: String?
 
-    public init(fetchedAt: Date? = nil, ips: [String]? = nil, status: String, version: String? = nil) {
+    public init(
+        endpoints: [String]? = nil,
+        fetchedAt: Date? = nil,
+        ips: [String]? = nil,
+        status: String,
+        version: String? = nil
+    ) {
+        self.endpoints = endpoints
         self.fetchedAt = fetchedAt
         self.ips = ips
         self.status = status

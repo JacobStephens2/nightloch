@@ -31,6 +31,50 @@ final class TorDetectorTests: XCTestCase {
         XCTAssertEqual(detections[1].detail, "connected to Tor relay 198.51.100.10:443")
     }
 
+    private func relaySubjects(_ connections: [SocketConnectionSnapshot], endpoints: [String]) -> [String] {
+        TorDetector.detect(
+            connections: connections,
+            processes: [],
+            relayList: RelayListState(
+                version: "v1",
+                fetchedAt: baseTime,
+                ips: ["198.51.100.10", "2001:db8::10"],
+                endpoints: endpoints
+            ),
+            now: baseTime,
+            macName: "MacBook-Pro"
+        ).map(\.subject)
+    }
+
+    // Syncthing relays (port 22067) often share a server with a Tor relay.
+    func testOtherServiceOnARelaysServerIsNotATorConnection() {
+        let endpoints = ["198.51.100.10:443", "[2001:db8::10]:9001"]
+        XCTAssertEqual(relaySubjects([
+            SocketConnectionSnapshot(pid: 1, processName: "syncthing", remoteAddress: "198.51.100.10", remotePort: 22067),
+            SocketConnectionSnapshot(pid: 2, processName: "syncthing6", remoteAddress: "2001:db8::10", remotePort: 22067),
+        ], endpoints: endpoints), [])
+        // The name earns nothing: the same app on the relay's Tor port is reported.
+        XCTAssertEqual(relaySubjects([
+            SocketConnectionSnapshot(pid: 1, processName: "syncthing", remoteAddress: "198.51.100.10", remotePort: 22067),
+            SocketConnectionSnapshot(pid: 1, processName: "syncthing", remoteAddress: "198.51.100.10", remotePort: 443),
+            SocketConnectionSnapshot(pid: 2, processName: "curl", remoteAddress: "2001:DB8::10", remotePort: 9001),
+        ], endpoints: endpoints), ["curl", "syncthing"])
+    }
+
+    func testWithoutUsableEndpointsAnyPortOnARelayAddressIsReported() {
+        let conn = [SocketConnectionSnapshot(pid: 1, processName: "curl", remoteAddress: "198.51.100.10", remotePort: 22067)]
+        XCTAssertEqual(relaySubjects(conn, endpoints: []), ["curl"])
+        XCTAssertEqual(relaySubjects(conn, endpoints: ["garbage", "198.51.100.10:", "198.51.100.10:99999"]), ["curl"])
+    }
+
+    // A dual-stack socket reports an IPv4 peer as ::a.b.c.d or ::ffff:a.b.c.d.
+    func testIPv4RelayReachedThroughDualStackSocketIsReported() {
+        for address in ["::198.51.100.10", "::ffff:198.51.100.10", "::FFFF:198.51.100.10"] {
+            let conn = [SocketConnectionSnapshot(pid: 1, processName: "curl", remoteAddress: address, remotePort: 443)]
+            XCTAssertEqual(relaySubjects(conn, endpoints: ["198.51.100.10:443"]), ["curl"], address)
+        }
+    }
+
     func testNonRelayConnectionProducesNoDetections() {
         let relayList = RelayListState(
             version: "v1",

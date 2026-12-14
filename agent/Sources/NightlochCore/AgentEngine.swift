@@ -144,7 +144,8 @@ public final class AgentEngine: @unchecked Sendable {
         relayList = RelayListState(
             version: response.relayList.version,
             fetchedAt: response.relayList.fetchedAt,
-            ips: Set(ips)
+            ips: Set(ips),
+            endpoints: response.relayList.endpoints ?? []
         )
     }
 }
