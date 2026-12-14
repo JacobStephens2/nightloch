@@ -3,7 +3,13 @@ import { pruneAuth } from "./auth";
 import { handleDashboardRequest } from "./dashboard";
 import { deliveryFor } from "./delivery";
 import { formatDetectionBody, ResendMailSender, sendAlertEmail } from "./email";
-import { closeStaleEpisodes, processMonitorTransitions, recordSighting } from "./episodes";
+import {
+  closeStaleEpisodes,
+  isNightlochHealth,
+  processMonitorTransitions,
+  recordHealthTransition,
+  recordSighting,
+} from "./episodes";
 import { recordGap, sendGapAlert } from "./gaps";
 import { verifySignedRequest } from "./hmac";
 import { defaultOnionooFetcher, getRelayStateForAgent, refreshTorRelays } from "./onionoo";
@@ -183,6 +189,13 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           payload.monitors
         );
         for (const t of transitions) {
+          if (isNightlochHealth(t.monitorKey)) {
+            const delivery = deliveryFor(env, "nightloch_health");
+            await recordHealthTransition(env.DB, nowSec, payload.macName, t, delivery);
+            if (delivery === "dashboard") {
+              continue;
+            }
+          }
           const text = t.isHealthy
             ? `${t.label} recovered on ${payload.macName} at ${payload.timestamp}.`
             : `${t.label} stopped or became unhealthy on ${payload.macName} at ${payload.timestamp}.`;

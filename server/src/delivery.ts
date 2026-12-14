@@ -12,6 +12,7 @@ export const SIGNAL_LABELS: Record<EpisodeSignal, string> = {
   tor_process: "Tor process running",
   relay_list_stale: "Tor relay list stale",
   heartbeat_gap: "Heartbeat Gap",
+  nightloch_health: "Nightloch's own checks failing",
 };
 
 /**

@@ -40,7 +40,7 @@ function deliveryNote(env: Env): string {
   const stillEmailed = (Object.keys(SIGNAL_LABELS) as EpisodeSignal[])
     .filter((s) => !dashboardOnly.includes(s))
     .map(signalLabel);
-  const emailed = [...stillEmailed, "monitor changes", "uninstalls", "config changes"];
+  const emailed = [...stillEmailed, "EverAccountable and SIP changes", "uninstalls", "config changes"];
   return `<p class="note">While these are being tuned, they are recorded here but not emailed: <strong>${dashboardOnly
     .map((s) => escapeHtml(signalLabel(s)))
     .join("; ")}</strong>. Still emailed: ${escapeHtml(emailed.join(", "))}.</p>`;

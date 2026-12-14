@@ -307,6 +307,96 @@ describe("Heartbeat Gaps on dashboard-only delivery", () => {
   });
 });
 
+describe("Nightloch's own health checks on dashboard-only delivery", () => {
+  beforeAll(async () => {
+    await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
+  });
+
+  beforeEach(async () => {
+    await env.DB.exec(
+      "DELETE FROM partners; DELETE FROM heartbeats; DELETE FROM episodes; DELETE FROM monitor_states; DELETE FROM gap_state; DELETE FROM power_notices;"
+    );
+    await env.DB
+      .prepare("INSERT INTO partners (name, email, is_primary, active) VALUES (?, ?, 1, 1)")
+      .bind("Primary Partner", "partner@example.com")
+      .run();
+  });
+
+  async function beat(
+    worker: ReturnType<typeof createWorker>,
+    atSec: number,
+    monitors: Record<string, boolean>,
+    workerEnv: Env
+  ) {
+    const payload = {
+      ...heartbeatContract,
+      activeDetections: [],
+      monitors: {
+        everAccountableRunning: true,
+        everAccountableScreenRecordingGranted: true,
+        sipEnabled: true,
+        userAgentReachable: true,
+        nightlochScreenRecordingGranted: true,
+        ...monitors,
+      },
+    };
+    expect((await signedPost(worker, "/v1/heartbeat", payload, atSec, workerEnv)).status).toBe(200);
+  }
+
+  const quiet = makeWorkerEnv({ DASHBOARD_ONLY_SIGNALS: "nightloch_health" });
+
+  it("records an outage from start to recovery without emailing, however long it lasts", async () => {
+    const mail = new FakeMailSender();
+    const clock = new FakeClock(T0);
+    const worker = createWorker({
+      clock,
+      mailSender: mail,
+      onionooFetcher: async () => JSON.stringify({ relays: [] }),
+    });
+    const row = () =>
+      env.DB.prepare("SELECT signal, subject, started_at, ended_at, delivery FROM episodes").all();
+
+    await beat(worker, T0, {}, quiet);
+    await beat(worker, T0, { userAgentReachable: false }, quiet);
+    clock.advanceSeconds(3600);
+    await beat(worker, T0 + 3600, { userAgentReachable: false }, quiet);
+    await worker.scheduled({} as ScheduledController, quiet);
+    const open = {
+      signal: "nightloch_health",
+      subject: "Nightloch user agent",
+      started_at: T0,
+      ended_at: null,
+      delivery: "dashboard",
+    };
+    expect((await row()).results).toEqual([open]);
+
+    await beat(worker, T0 + 3600, {}, quiet);
+    expect((await row()).results).toEqual([{ ...open, ended_at: T0 + 3600 }]);
+    expect(mail.sent).toHaveLength(0);
+  });
+
+  it("still emails when EverAccountable or SIP stops, or when the policy doesn't list health checks", async () => {
+    const mail = new FakeMailSender();
+    const worker = createWorker({ clock: new FakeClock(T0), mailSender: mail });
+
+    await beat(worker, T0, {}, quiet);
+    await beat(worker, T0, { everAccountableRunning: false, sipEnabled: false }, quiet);
+    expect(mail.sent.map((m) => m.text)).toEqual([
+      expect.stringContaining("EverAccountable process stopped"),
+      expect.stringContaining("System Integrity Protection (SIP) stopped"),
+    ]);
+
+    await beat(
+      worker,
+      T0,
+      { everAccountableRunning: false, sipEnabled: false, userAgentReachable: false },
+      makeWorkerEnv({ DASHBOARD_ONLY_SIGNALS: "" })
+    );
+    expect(mail.sent).toHaveLength(3);
+    expect(mail.sent[2].text).toContain("Nightloch user agent stopped");
+  });
+});
+
 describe("Dashboard when D1 refuses writes", () => {
   // D1 rejects every write once the free tier's daily row-write limit is hit.
   const limitError = new Error(

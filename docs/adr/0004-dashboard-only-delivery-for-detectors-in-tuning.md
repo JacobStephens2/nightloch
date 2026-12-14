@@ -28,3 +28,13 @@ Heartbeat Gaps were kept on email as a high-confidence signal. They weren't one:
 The cost is real. A gap is how a killed or removed agent shows up, and until this is reversed the Partner sees that only on the Dashboard and as a count in the Report. Each gap is recorded with its start, end, and delivery, and an ongoing gap shows at the top of the Dashboard.
 
 **Reverse this** after three closed-lid nights in a row with no false gap on the Dashboard: remove `heartbeat_gap` from `DASHBOARD_ONLY_SIGNALS` and deploy.
+
+## Amendment, 2026-12-13: everything that has raised a false alarm is dashboard-only
+
+Two more sources emailed the Partner false alarms. Syncthing's relays share servers with Tor relays, and `tor_relay_connection` matches on address without port, so file syncing raised four. Nightloch's check on its own user agent misfired during closed-lid sleep. `tor_relay_connection`, `relay_list_stale`, and a new `nightloch_health` signal (user agent reachable, Nightloch's Screen Recording permission) are now on the list.
+
+Still emailed, because none has raised a known false alarm and each is rare: a Tor/Arti process running, EverAccountable or SIP stopping or recovering, an uninstall, a server config change, and the weekly Report. Pausing those too is still rejected, for the reason given above.
+
+The cost: Tor under a renamed process shows only as a relay connection, so until this is reversed it reaches the Partner only on the Dashboard and in the Report's count.
+
+**Reverse this** for `tor_relay_connection` and `relay_list_stale` once relay matching checks address and port and a week passes with no false match, and for `nightloch_health` along with `heartbeat_gap`.
