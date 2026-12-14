@@ -75,15 +75,26 @@ export async function coverageBetween(db: D1Database, startSec: number, endSec: 
   return rows;
 }
 
+/** Far enough back to catch up if the hourly run was missed for a day. */
+const ROLLUP_WINDOW_SECONDS = 48 * 3600;
+
+/**
+ * Rolls recent Heartbeats into hourly Coverage, and deletes what's past retention.
+ * Runs hourly, and reads only recent and expiring rows: D1 bills every row read.
+ */
 export async function rollupAndPrune(db: D1Database, nowSec: number): Promise<void> {
+  const fourteenDaysAgo = nowSec - 14 * 86_400;
+  const windowStart = Math.floor((nowSec - ROLLUP_WINDOW_SECONDS) / 3600) * 3600;
   const { results: hourlyRows } = await db
     .prepare(
       `SELECT mac_name,
               CAST(received_at / 3600 AS INTEGER) * 3600 AS hour_start,
               MIN(60, COUNT(*)) AS mins
        FROM heartbeats
-       GROUP BY mac_name, hour_start`
+       WHERE received_at >= ? OR received_at < ?
+       GROUP BY +mac_name, hour_start` // The + keeps SQLite from walking the whole mac_name index.
     )
+    .bind(windowStart, fourteenDaysAgo)
     .all<{ mac_name: string; hour_start: number; mins: number }>();
 
   for (const row of hourlyRows) {
@@ -99,7 +110,6 @@ export async function rollupAndPrune(db: D1Database, nowSec: number): Promise<vo
       .run();
   }
 
-  const fourteenDaysAgo = nowSec - 14 * 86_400;
   await db.prepare("DELETE FROM heartbeats WHERE received_at < ?").bind(fourteenDaysAgo).run();
 
   const oneYearAgo = nowSec - 365 * 86_400;
@@ -171,6 +181,9 @@ export async function maybeSendWeeklyReport(
   if (recipients.length === 0) {
     return false;
   }
+
+  // The hourly rollup may not have run since the last Heartbeats.
+  await rollupAndPrune(db, nowSec);
 
   const weekEndSec = nowSec;
   const weekStartSec = weekEndSec - 7 * 86_400;

@@ -11,6 +11,7 @@ import {
   recordSighting,
 } from "./episodes";
 import { recordGap, sendGapAlert } from "./gaps";
+import { LATEST_HEARTBEATS_CTE } from "./heartbeats";
 import { verifySignedRequest } from "./hmac";
 import { defaultOnionooFetcher, getRelayStateForAgent, refreshTorRelays } from "./onionoo";
 import { addCoverageMinutes, maybeSendWeeklyReport, rollupAndPrune } from "./report";
@@ -411,9 +412,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
 
       // 3. Check Heartbeat Gaps (> 10 minutes since last heartbeat per Mac)
       const { results: latestRows } = await env.DB.prepare(
-        `SELECT mac_name, MAX(received_at) AS last_received_at
-         FROM heartbeats
-         GROUP BY mac_name`
+        `${LATEST_HEARTBEATS_CTE} SELECT mac_name, received_at AS last_received_at FROM latest`
       ).all<{ mac_name: string; last_received_at: number }>();
 
       for (const row of latestRows) {
@@ -477,9 +476,13 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       // 4. Refresh Tor relay list hourly from Onionoo
       await refreshTorRelays(env.DB, nowSec, getFetcher());
 
-      // 5. Rollup heartbeats, prune retention windows, and send Sunday 8pm ET Report
-      await rollupAndPrune(env.DB, nowSec);
-      await pruneAuth(env.DB, nowSec);
+      // 5. Hourly: roll up Heartbeats and prune. Every minute would read too many D1 rows.
+      if (nowDate.getUTCMinutes() === 0) {
+        await rollupAndPrune(env.DB, nowSec);
+        await pruneAuth(env.DB, nowSec);
+      }
+
+      // 6. Send the Sunday 8pm ET Report
       await maybeSendWeeklyReport(env.DB, env, mailSender, nowDate);
     },
   };

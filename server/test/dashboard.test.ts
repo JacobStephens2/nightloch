@@ -694,3 +694,72 @@ describe("Dashboard priorities and Coverage", () => {
     expect(sent!.text).toContain("Unexplained gaps 2.0h");
   });
 });
+
+describe("D1 rows read by the cron", () => {
+  beforeAll(async () => {
+    await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
+  });
+
+  /** Counts rows read. `first()` hides them, so it goes through `all()`. */
+  function countingDb(): { db: D1Database; rows: () => number } {
+    let rows = 0;
+    const wrap = (stmt: D1PreparedStatement): D1PreparedStatement =>
+      ({
+        bind: (...values: unknown[]) => wrap(stmt.bind(...values)),
+        run: async () => {
+          const result = await stmt.run();
+          rows += result.meta.rows_read;
+          return result;
+        },
+        all: async () => {
+          const result = await stmt.all();
+          rows += result.meta.rows_read;
+          return result;
+        },
+        first: async () => {
+          const result = await stmt.all();
+          rows += result.meta.rows_read;
+          return result.results[0] ?? null;
+        },
+      }) as unknown as D1PreparedStatement;
+    return { db: { prepare: (sql: string) => wrap(env.DB.prepare(sql)) } as unknown as D1Database, rows: () => rows };
+  }
+
+  it("stays far below the free tier's 5 million a day with 14 days of Heartbeats", async () => {
+    await env.DB.exec(
+      "DELETE FROM partners; DELETE FROM heartbeats; DELETE FROM episodes; DELETE FROM config_baseline; DELETE FROM monitor_states; DELETE FROM gap_state; DELETE FROM power_notices; DELETE FROM coverage_rollups; DELETE FROM tor_relay_state;"
+    );
+    const now = Math.floor(Date.parse("2026-12-16T15:30:00Z") / 1000);
+    await env.DB
+      .prepare(
+        `WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 17999)
+         INSERT INTO heartbeats (mac_name, serial, uptime_seconds, received_at, monitors_json, relay_list_version, active_detections_json)
+         SELECT 'MacBook-Pro', 'C02', 1, ? - i * 67, '{}', 'v1', '[]' FROM n`
+      )
+      .bind(now - 30)
+      .run();
+    await env.DB
+      .prepare(
+        `WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 999)
+         INSERT INTO episodes (mac_name, signal, subject, started_at, last_seen_at, ended_at, delivery)
+         SELECT 'MacBook-Pro', 'capture_hidden_window', 'App', ? - i * 60, ? - i * 60, ? - i * 60, 'dashboard' FROM n`
+      )
+      .bind(now - 7200, now - 7200, now - 7200)
+      .run();
+
+    const clock = new FakeClock(now);
+    const worker = createWorker({ clock, mailSender: new FakeMailSender(), onionooFetcher: async () => JSON.stringify({ relays: [] }) });
+    const tick = async () => {
+      const counter = countingDb();
+      await worker.scheduled({} as ScheduledController, makeWorkerEnv({ DB: counter.db }));
+      return counter.rows();
+    };
+    await tick();
+    const minute = await tick();
+    clock.advanceSeconds(1800); // 16:00, when the hourly work runs
+    await env.DB.prepare("UPDATE heartbeats SET received_at = ? WHERE id = (SELECT MIN(id) FROM heartbeats)").bind(now + 1790).run();
+    const hour = await tick();
+
+    expect(minute * 1380 + hour * 24).toBeLessThan(500_000);
+  });
+});
