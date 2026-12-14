@@ -51,6 +51,22 @@ function formatGapDuration(seconds: number): string {
   return rem === 0 ? `${hrs}h` : `${hrs}h ${rem}m`;
 }
 
+/** The Mac's latest power state since its last Heartbeat. The next Heartbeat clears it. */
+async function setPowerNotice(
+  db: D1Database,
+  macName: string,
+  kind: NoticePayload["noticeType"] | "wake",
+  nowSec: number
+): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO power_notices (mac_name, kind, received_at) VALUES (?, ?, ?)
+       ON CONFLICT(mac_name) DO UPDATE SET kind = excluded.kind, received_at = excluded.received_at`
+    )
+    .bind(macName, kind, nowSec)
+    .run();
+}
+
 export function isGapCoveredByPowerLog(
   gapStartSec: number,
   gapEndSec: number,
@@ -281,12 +297,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           return jsonResponse({ error: "Invalid notice payload" }, 400);
         }
 
-        await env.DB.prepare(
-          `INSERT INTO power_notices (mac_name, kind, received_at) VALUES (?, ?, ?)
-           ON CONFLICT(mac_name) DO UPDATE SET kind = excluded.kind, received_at = excluded.received_at`
-        )
-          .bind(payload.macName, payload.noticeType, nowSec)
-          .run();
+        await setPowerNotice(env.DB, payload.macName, payload.noticeType, nowSec);
 
         return jsonResponse({ ok: true });
       }
@@ -340,9 +351,9 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           }
         }
 
-        await env.DB.prepare("DELETE FROM power_notices WHERE mac_name = ?")
-          .bind(payload.macName)
-          .run();
+        // The silence up to now is settled, so any new gap counts from this wake.
+        // Without this, a cron run before the next Heartbeat sees the whole sleep as a gap.
+        await setPowerNotice(env.DB, payload.macName, "wake", nowSec);
         await env.DB.prepare("DELETE FROM gap_state WHERE mac_name = ?")
           .bind(payload.macName)
           .run();
@@ -419,12 +430,19 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         }
 
         const notice = await env.DB.prepare(
-          "SELECT received_at FROM power_notices WHERE mac_name = ?"
+          "SELECT kind, received_at FROM power_notices WHERE mac_name = ?"
         )
           .bind(row.mac_name)
-          .first<{ received_at: number }>();
+          .first<{ kind: string; received_at: number }>();
+        let silentSince = row.last_received_at;
         if (notice && notice.received_at >= row.last_received_at) {
-          continue;
+          if (notice.kind !== "wake") {
+            continue;
+          }
+          silentSince = notice.received_at;
+          if (nowSec - silentSince <= HEARTBEAT_GAP_THRESHOLD_SECONDS) {
+            continue;
+          }
         }
 
         const existingGap = await env.DB.prepare(
@@ -444,16 +462,16 @@ export function createWorker(overrides: WorkerOverrides = {}) {
              alert_sent_at = excluded.alert_sent_at,
              gap_started_at = excluded.gap_started_at`
         )
-          .bind(row.mac_name, nowSec, row.last_received_at)
+          .bind(row.mac_name, nowSec, silentSince)
           .run();
         await addCoverageMinutes(
           env.DB,
           row.mac_name,
-          row.last_received_at,
+          silentSince,
           nowSec,
           "unexplained_gap_minutes"
         );
-        const minutesSilent = Math.floor((nowSec - row.last_received_at) / 60);
+        const minutesSilent = Math.floor((nowSec - silentSince) / 60);
         await sendGapAlert(
           env,
           mailSender,
