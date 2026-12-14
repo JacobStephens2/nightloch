@@ -229,6 +229,89 @@ describe("Losing the network", () => {
     expect(weekly!.text).toContain("Offline 0.7h | Unexplained gaps 0.0h");
   });
 
+  describe("shutting down or stopping", () => {
+    const notice = (t: number) => ({ kind: "notice", noticeType: "shutdown", macName: mac, serial: "C02NIGHTLOCH1", timestamp: iso(t) });
+    const started = (t: number, powerEvents: object[]) => ({ ...wakeContract, powerEvents, timestamp: iso(t) });
+    const off = (from: number, to: number) => [
+      { kind: "shutdown", timestamp: iso(from) },
+      { kind: "boot", timestamp: iso(to) },
+    ];
+    const end = t0 + 120 * MIN;
+
+    it.each([true, false])("explains a recorded shutdown (notice delivered: %s)", async (delivered) => {
+      const { sent, post, cron, beat } = setup();
+      await beat(t0);
+      if (delivered) await post("/v1/notice", notice(t0 + 30), t0 + 30);
+      await cron(t0 + 11 * MIN);
+      await post("/v1/wake", started(end, off(t0 + 30, end - 30)), end);
+      await beat(end + 5);
+      expect(await episodes()).toEqual([]);
+      expect(await coverage()).toEqual({ sleep: 120, gap: 0, offline: 0 });
+      expect(sent).toHaveLength(0);
+    });
+
+    it("flags Nightloch being stopped, even though it sent a shutdown notice", async () => {
+      const { post, cron, beat } = setup();
+      await beat(t0);
+      await post("/v1/notice", notice(t0 + 30), t0 + 30);
+      await cron(t0 + 11 * MIN);
+      await post("/v1/wake", started(end, []), end);
+      await beat(end + 5);
+      expect(await episodes()).toMatchObject([{ signal: "heartbeat_gap", explained: 0, secs: 7200 }]);
+    });
+
+    it("flags a shutdown that happened long after Nightloch stopped", async () => {
+      const { post, beat } = setup();
+      await beat(t0);
+      await post("/v1/notice", notice(t0 + 30), t0 + 30);
+      await post("/v1/wake", started(end, off(end - 10 * MIN, end - 30)), end);
+      expect(await episodes()).toMatchObject([{ explained: 0, secs: 7200 }]);
+    });
+
+    it("flags a notice that no power log ever backs up, once", async () => {
+      const { post, cron, beat } = setup();
+      await beat(t0);
+      await post("/v1/notice", notice(t0 + 30), t0 + 30);
+      await cron(t0 + 11 * MIN);
+      await beat(end);
+      await beat(end + 60);
+      expect(await episodes()).toMatchObject([
+        { detail: "The Mac said it was going to sleep or shutting down, but its power log never confirmed it", explained: 0, secs: 7200 },
+      ]);
+      expect(await coverage()).toEqual({ sleep: 0, gap: 120, offline: 0 });
+    });
+
+    it("ignores a quick restart, such as an update", async () => {
+      const { post, beat } = setup();
+      await beat(t0);
+      await post("/v1/notice", notice(t0 + 30), t0 + 30);
+      await post("/v1/wake", started(t0 + 40, []), t0 + 40);
+      await beat(t0 + 45);
+      expect(await episodes()).toEqual([]);
+    });
+
+    it("explains starting up with no network, but not a later restart", async () => {
+      for (const [agentStart, explained] of [[t0 + 60 * MIN + 20, 1], [t0 + 80 * MIN, 0]]) {
+        await env.DB.exec("DELETE FROM episodes; DELETE FROM heartbeats; DELETE FROM offline_periods; DELETE FROM power_notices;");
+        const { post, beat, offline } = setup();
+        await beat(t0);
+        await offline([[agentStart, end]], end, agentStart);
+        await post("/v1/wake", started(end, off(t0 + 30, t0 + 60 * MIN)), end);
+        expect(await episodes()).toMatchObject([{ explained, secs: 7200 }]);
+      }
+    });
+
+    it("records no gap for the time after a reported uninstall", async () => {
+      const { post, beat } = setup();
+      await beat(t0);
+      await post("/v1/uninstalling", { kind: "uninstalling", macName: mac, serial: "C02", timestamp: iso(t0 + 60) }, t0 + 60);
+      await post("/v1/notice", notice(t0 + 62), t0 + 62);
+      await post("/v1/wake", started(end, []), end);
+      await beat(end + 5);
+      expect(await episodes()).toEqual([]);
+    });
+  });
+
   describe("detections delivered late", () => {
     const detection = (t: number, subject = "tor") => ({ ...detectionTorProcess, subject, timestamp: iso(t) });
 

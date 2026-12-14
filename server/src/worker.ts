@@ -72,6 +72,37 @@ async function setPowerNotice(
     .run();
 }
 
+async function uninstalledSince(db: D1Database, macName: string, sinceSec: number): Promise<boolean> {
+  const row = await db
+    .prepare("SELECT 1 FROM uninstall_state WHERE mac_name = ? AND uninstalled_at >= ?")
+    .bind(macName, sinceSec)
+    .first();
+  return row !== null;
+}
+
+/**
+ * A sleep or shutdown notice holds off the gap check, but stopping Nightloch sends one too.
+ * The wake report settles it. If a Heartbeat comes first, nothing ever confirmed the notice.
+ * Returns when the silence began, or null if there's nothing to record.
+ */
+async function unconfirmedSilence(db: D1Database, macName: string, nowSec: number): Promise<number | null> {
+  const notice = await db
+    .prepare("SELECT kind FROM power_notices WHERE mac_name = ? AND kind != 'wake'")
+    .bind(macName)
+    .first();
+  if (!notice) {
+    return null;
+  }
+  const last = await db
+    .prepare("SELECT MAX(received_at) AS at FROM heartbeats WHERE mac_name = ?")
+    .bind(macName)
+    .first<{ at: number | null }>();
+  if (!last?.at || nowSec - last.at <= HEARTBEAT_GAP_THRESHOLD_SECONDS) {
+    return null;
+  }
+  return (await uninstalledSince(db, macName, last.at)) ? null : last.at;
+}
+
 export function createWorker(overrides: WorkerOverrides = {}) {
   const getClock = (): Clock => overrides.clock ?? { now: () => new Date() };
   const getMailSender = (env: Env): MailSender =>
@@ -122,6 +153,9 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         )
           .bind(payload.macName)
           .first<{ alert_sent_at: number | null; gap_started_at: number | null }>();
+        const unconfirmedSince = existingGap?.alert_sent_at
+          ? null
+          : await unconfirmedSilence(env.DB, payload.macName, nowSec);
 
         await env.DB.prepare(
           `INSERT INTO heartbeats
@@ -166,6 +200,17 @@ export function createWorker(overrides: WorkerOverrides = {}) {
             mailSender,
             payload.macName,
             `Heartbeats resumed on ${payload.macName} after ${formatGapDuration(durationSec)}.${reason}`
+          );
+        }
+
+        if (unconfirmedSince !== null) {
+          const detail = "The Mac said it was going to sleep or shutting down, but its power log never confirmed it";
+          await recordGap(env, payload.macName, [unconfirmedSince, nowSec], detail);
+          await sendGapAlert(
+            env,
+            mailSender,
+            payload.macName,
+            `Nightloch detected an unexplained Heartbeat Gap on ${payload.macName} (${formatGapDuration(nowSec - unconfirmedSince)}). ${detail}.`
           );
         }
 
@@ -307,7 +352,10 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         const gapDuration = Math.max(0, nowSec - gapStart);
 
         let covered = true;
-        if (gapDuration > HEARTBEAT_GAP_THRESHOLD_SECONDS) {
+        if (
+          gapDuration > HEARTBEAT_GAP_THRESHOLD_SECONDS &&
+          !(await uninstalledSince(env.DB, payload.macName, gapStart))
+        ) {
           const gap: Interval = [gapStart, nowSec];
           const explanation = await explainGap(env.DB, payload.macName, gap, payload.powerEvents);
           covered = explanation.kind !== "unexplained";
@@ -401,12 +449,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           continue;
         }
 
-        const uninstalled = await env.DB.prepare(
-          "SELECT uninstalled_at FROM uninstall_state WHERE mac_name = ?"
-        )
-          .bind(row.mac_name)
-          .first<{ uninstalled_at: number }>();
-        if (uninstalled && uninstalled.uninstalled_at >= row.last_received_at) {
+        if (await uninstalledSince(env.DB, row.mac_name, row.last_received_at)) {
           continue;
         }
 

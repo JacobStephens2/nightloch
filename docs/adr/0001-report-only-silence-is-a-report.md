@@ -28,3 +28,13 @@ Being cut off from the network on purpose is still worth noticing, so the explan
 A forged offline report is possible, as any forged report is (ADR 0002).
 
 If gaps return to email (ADR 0004), an Offline Gap will still email when it passes 10 minutes, because the Mac can't explain it until it reconnects. The "Heartbeats resumed" email then gives the reason.
+
+## Amendment, 2026-12-14: a shutdown notice has to be confirmed
+
+The daemon crashed on SIGTERM instead of sending its shutdown notice, so turning the Mac off looked like an unexplained gap. Fixing only the crash would have opened a hole: stopping the daemon by hand sends the same notice, and the server excused any silence after it.
+
+- **The daemon reports the power log each time it starts**, before its first Heartbeat, with shutdown and startup times from macOS's login records (what `last` reads). The server excuses the silence only if those cover it, whether or not the notice arrived.
+- **An unconfirmed notice counts as a gap.** If a Heartbeat comes after more than 10 minutes of silence and no report settled the notice, the gap is unexplained.
+- **Offline time after a startup counts**, even though the daemon is new, because the Mac starting up is why it's new.
+
+Losing power or a system crash leaves no shutdown record, so it stays an unexplained gap. If Nightloch is stopped and never started again, the Dashboard shows the Mac as "Shut down" for as long as that lasts. It can't tell that from a Mac that is really off.

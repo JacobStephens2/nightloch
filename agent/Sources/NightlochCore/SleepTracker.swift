@@ -13,12 +13,15 @@ public final class SleepTracker: @unchecked Sendable {
 
     private let lock = NSLock()
     private let maxWakeReportAttempts: Int
-    private var sleepHeld = false
+    private var sleepHeld: Bool
     private var sleptDuringReport = false
     private var attempts = 0
 
-    public init(maxWakeReportAttempts: Int = 60) {
+    /// With `reportOwedAtStart`, the first step is a wake report. The server needs
+    /// it to tell a shutdown from Nightloch being stopped.
+    public init(maxWakeReportAttempts: Int = 60, reportOwedAtStart: Bool = false) {
         self.maxWakeReportAttempts = maxWakeReportAttempts
+        self.sleepHeld = reportOwedAtStart
     }
 
     public var isHeld: Bool { lock.withLock { sleepHeld } }
@@ -34,11 +37,11 @@ public final class SleepTracker: @unchecked Sendable {
     /// An unreadable log counts as awake with no sleep evidence, so the server
     /// alerts on the gap rather than excusing it. Attempts made with no network
     /// don't count, so a wake report outlasts an outage.
-    public func next(connected: Bool = true, readLog: () -> String?) -> Step {
+    public func next(connected: Bool = true, bootedAt: Date? = nil, readLog: () -> String?) -> Step {
         guard isHeld else { return .heartbeat }
         lock.withLock { sleptDuringReport = false }
         let log = readLog() ?? ""
-        guard PowerLogParser.isFullyAwake(log) else { return .sendSleepNotice }
+        guard PowerLogParser.isFullyAwake(log, bootedAt: bootedAt) else { return .sendSleepNotice }
         return lock.withLock {
             if connected { attempts += 1 }
             guard attempts <= maxWakeReportAttempts else {

@@ -28,14 +28,31 @@ function sleepIntervals(events: PowerEvent[]): Interval[] {
   return intervals;
 }
 
-/** Offline time in a gap, counting only reports from a daemon that was already running when it began. */
-async function offlineIntervals(db: D1Database, macName: string, gap: Interval): Promise<Interval[]> {
+/** When the Mac last started up during the gap, if it did. */
+function lastBoot(events: PowerEvent[], gap: Interval): number | null {
+  const boots = events
+    .filter((e) => e.kind === "boot")
+    .map((e) => Math.floor(Date.parse(e.timestamp) / 1000))
+    .filter((ts) => ts >= gap[0] && ts <= gap[1]);
+  return boots.length > 0 ? Math.max(...boots) : null;
+}
+
+/**
+ * Offline time in a gap, counting only reports from a daemon that was already running when
+ * the gap began, or that started because the Mac did. Any other start means it was stopped.
+ */
+async function offlineIntervals(
+  db: D1Database,
+  macName: string,
+  gap: Interval,
+  bootedAt: number | null
+): Promise<Interval[]> {
   const { results } = await db
     .prepare(
       `SELECT started_at, ended_at FROM offline_periods
-       WHERE mac_name = ? AND started_at < ? AND ended_at > ? AND agent_started_at <= ?`
+       WHERE mac_name = ? AND started_at < ? AND ended_at > ? AND (agent_started_at <= ? OR agent_started_at >= ?)`
     )
-    .bind(macName, gap[1], gap[0], gap[0])
+    .bind(macName, gap[1], gap[0], gap[0], bootedAt ?? gap[1])
     .all<{ started_at: number; ended_at: number }>();
   return results.map((r) => [r.started_at, r.ended_at]);
 }
@@ -54,7 +71,7 @@ export async function explainGap(
   if (gap[1] - gap[0] <= HEARTBEAT_GAP_THRESHOLD_SECONDS || covers(asleep)) {
     return { kind: "sleep" };
   }
-  const offline = clip(await offlineIntervals(db, macName, gap), gap);
+  const offline = clip(await offlineIntervals(db, macName, gap, lastBoot(powerEvents, gap)), gap);
   if (!covers(clip([...asleep, ...offline], gap))) {
     return { kind: "unexplained" };
   }

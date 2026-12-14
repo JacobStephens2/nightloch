@@ -32,6 +32,21 @@ final class SleepTrackerTests: XCTestCase {
         XCTAssertEqual(tracker.next(readLog: { self.dark }), .sendSleepNotice)
     }
 
+    func testAFreshStartOwesAReportBeforeItsFirstHeartbeat() {
+        let tracker = SleepTracker(reportOwedAtStart: true)
+        XCTAssertEqual(tracker.next(readLog: { self.full }), .sendWakeReport(log: full))
+        tracker.wakeReported()
+        XCTAssertEqual(tracker.next(readLog: { self.full }), .heartbeat)
+    }
+
+    // If the battery dies during sleep, the log can still end at that sleep after startup.
+    func testSleepFromBeforeTheLastStartupDoesNotHoldHeartbeats() {
+        let tracker = SleepTracker(reportOwedAtStart: true)
+        let logged = ISO8601DateFormatter().date(from: "2026-12-13T15:08:43Z")!
+        XCTAssertEqual(tracker.next(bootedAt: logged.addingTimeInterval(-60), readLog: { self.dark }), .sendSleepNotice)
+        XCTAssertEqual(tracker.next(bootedAt: logged.addingTimeInterval(60), readLog: { self.dark }), .sendWakeReport(log: dark))
+    }
+
     // Anything unknown must end in Heartbeats or an Alert, never in lasting silence.
     func testUnreadableLogAndUndeliverableReportBothResumeHeartbeats() {
         let unreadable = SleepTracker()
