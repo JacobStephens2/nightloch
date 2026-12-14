@@ -305,6 +305,55 @@ describe("Heartbeat Gaps on dashboard-only delivery", () => {
     expect(await unexplained.json()).toMatchObject({ covered: false });
     expect(await gaps()).toEqual([{ delivery: "dashboard", secs: tWake - tHeartbeat }]);
   });
+
+  describe("between a wake report and the next Heartbeat", () => {
+    // On 2026-12-14 the cron ran in the 5 s between them and recorded a false gap.
+    const sleepThenWake = async (powerEvents: unknown[]) => {
+      const { mail, clock, worker } = setup();
+      const macName = heartbeatContract.macName;
+      const iso = (t: number) => new Date(t * 1000).toISOString();
+      await signedPost(worker, "/v1/heartbeat", heartbeat(tHeartbeat), tHeartbeat, gapEnv());
+      const notice = { kind: "notice", noticeType: "sleep", macName, serial: "C02NIGHTLOCH1", timestamp: iso(tHeartbeat) };
+      await signedPost(worker, "/v1/notice", notice, tHeartbeat, gapEnv());
+      clock.advanceSeconds(tWake - tHeartbeat);
+      await signedPost(worker, "/v1/wake", { ...wakeContract, macName, powerEvents, timestamp: iso(tWake) }, tWake, gapEnv());
+      const tick = (seconds: number) => {
+        clock.advanceSeconds(seconds);
+        return worker.scheduled({} as ScheduledController, gapEnv());
+      };
+      return { mail, clock, worker, tick };
+    };
+    const slept = [
+      { kind: "sleep", timestamp: "2026-12-13T15:10:27Z" },
+      { kind: "wake", timestamp: "2026-12-13T15:41:39Z" },
+    ];
+
+    it("records no gap for an explained sleep", async () => {
+      const { worker, tick } = await sleepThenWake(slept);
+      await tick(1);
+      await signedPost(worker, "/v1/heartbeat", heartbeat(tWake + 5), tWake + 5, gapEnv());
+      expect(await gaps()).toEqual([]);
+    });
+
+    it("records an unexplained silence once", async () => {
+      const { worker, tick } = await sleepThenWake([]);
+      await tick(1);
+      await signedPost(worker, "/v1/heartbeat", heartbeat(tWake + 5), tWake + 5, gapEnv());
+      expect(await gaps()).toEqual([{ delivery: "dashboard", secs: tWake - tHeartbeat }]);
+    });
+
+    it("still records a gap, counted from the wake, if no Heartbeat follows", async () => {
+      const { clock, worker, tick } = await sleepThenWake(slept);
+      await tick(600);
+      const open = () => env.DB.prepare("SELECT gap_started_at FROM gap_state").all();
+      expect((await open()).results).toEqual([]);
+      await tick(60);
+      expect((await open()).results).toEqual([{ gap_started_at: tWake }]);
+      clock.advanceSeconds(60);
+      await signedPost(worker, "/v1/heartbeat", heartbeat(tWake + 720), tWake + 720, gapEnv());
+      expect(await gaps()).toEqual([{ delivery: "dashboard", secs: 720 }]);
+    });
+  });
 });
 
 describe("Nightloch's own health checks on dashboard-only delivery", () => {
@@ -314,7 +363,7 @@ describe("Nightloch's own health checks on dashboard-only delivery", () => {
 
   beforeEach(async () => {
     await env.DB.exec(
-      "DELETE FROM partners; DELETE FROM heartbeats; DELETE FROM episodes; DELETE FROM monitor_states; DELETE FROM gap_state; DELETE FROM power_notices;"
+      "DELETE FROM partners; DELETE FROM heartbeats; DELETE FROM episodes; DELETE FROM config_baseline; DELETE FROM monitor_states; DELETE FROM gap_state; DELETE FROM power_notices;"
     );
     await env.DB
       .prepare("INSERT INTO partners (name, email, is_primary, active) VALUES (?, ?, 1, 1)")
