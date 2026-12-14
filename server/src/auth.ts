@@ -47,6 +47,19 @@ export async function currentSessionEmail(request: Request, env: Env, nowSec: nu
   return (await allowedEmails(env)).includes(row.email) ? row.email : null;
 }
 
+/**
+ * The signed-in Partner's name, or null for anyone else. The Monitored User is never
+ * a Partner here, even if their address is also registered as one (ADR 0004).
+ */
+export async function partnerName(env: Env, email: string): Promise<string | null> {
+  const monitored = (env.MONITORED_USER_EMAIL || "").trim().toLowerCase();
+  if (!monitored || email === monitored) return null;
+  const row = await env.DB.prepare("SELECT name FROM partners WHERE active = 1 AND LOWER(TRIM(email)) = ?")
+    .bind(email)
+    .first<{ name: string }>();
+  return row?.name ?? null;
+}
+
 export function loginForm(message = ""): Response {
   return htmlPage(
     "Sign in",

@@ -64,6 +64,10 @@ _Avoid_: muted, silenced
 An Episode labelled with the reason it wasn't real. It stays on the Dashboard, set apart from the rest. Only a migration in this repo can add the label. See ADR 0004.
 _Avoid_: dismissed, resolved, ignored
 
+**Talked About**:
+A mark a Partner puts on a finished Episode to say the conversation happened. It records who and when, and the Partner can undo it. The Monitored User can't set it. See ADR 0004.
+_Avoid_: dismissed, resolved, acknowledged
+
 **Coverage**:
 How much of a period the Mac was awake and sending Heartbeats, explained as asleep or shut down, or silent without explanation.
 _Avoid_: uptime

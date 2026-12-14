@@ -48,3 +48,11 @@ By this date 214 of the Dashboard's 217 Episodes were false alarms, and the two 
 - **EverAccountable and SIP outages are now Episodes too** (`monitor_down`). They still always email.
 
 Which signals are emailed did not change.
+
+## Amendment, 2026-12-14: a Partner can mark an Episode as talked about
+
+An entry stayed under "Needs a conversation" for 14 days even after the conversation. A signed-in Partner can now mark a finished one as Talked About. It moves to its own section with the Partner's name and the time, and the Partner can move it back.
+
+**The Monitored User can't set the mark.** They see that the entry is waiting for a Partner, and the server refuses the request from their session, even if their address is also registered as a Partner. A button they could press would clear a real Episode with no conversation behind it.
+
+This stops dismissal through the Dashboard only. The Monitored User runs the server and could still edit the database directly.
