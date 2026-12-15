@@ -7,7 +7,7 @@ import { createWorker } from "../src/worker";
 
 const T0 = Math.floor(new Date(detectionTorRelay.timestamp).getTime() / 1000);
 const ME = "monitored@example.com";
-const LOGAN = "partner@example.com";
+const PARTNER = "partner@example.com";
 
 class FakeClock implements Clock {
   constructor(private epochSeconds: number) {}
@@ -89,20 +89,20 @@ describe("Email history on the dashboard", () => {
     await env.DB.exec(
       "DELETE FROM partners; DELETE FROM sessions; DELETE FROM login_tokens; DELETE FROM episodes; DELETE FROM sent_emails;"
     );
-    await env.DB.prepare("INSERT INTO partners (name, email, is_primary, active) VALUES ('Logan', ?, 1, 1)").bind(LOGAN).run();
+    await env.DB.prepare("INSERT INTO partners (name, email, is_primary, active) VALUES ('Pat', ?, 1, 1)").bind(PARTNER).run();
   });
 
   it("lists every email that went out, newest first, with its recipients and text", async () => {
     const { detect, history, mail, signIn } = setup();
     await detect();
     const alert = mail.sent[0];
-    const { cookie } = await signIn(LOGAN);
+    const { cookie } = await signIn(PARTNER);
 
     const res = await history(cookie);
     expect(res.status).toBe(200);
     const html = await res.text();
     expect(html).toContain(alert.subject.replace(/&/g, "&amp;"));
-    expect(html).toContain(LOGAN);
+    expect(html).toContain(PARTNER);
     expect(html).toContain(ME);
     expect(html).toContain("Your Nightloch sign-in link");
     expect(html.indexOf("Your Nightloch sign-in link")).toBeLessThan(html.indexOf("Tor"));
@@ -120,7 +120,7 @@ describe("Email history on the dashboard", () => {
   it("records an email that failed to send", async () => {
     const { history, mail, signIn, worker } = setup();
     mail.failNext = true;
-    await worker.fetch(formPost("/login", { email: LOGAN }), workerEnv());
+    await worker.fetch(formPost("/login", { email: PARTNER }), workerEnv());
     const { cookie } = await signIn(ME);
     const html = await (await history(cookie)).text();
     expect(html).toContain("Failed");
@@ -130,7 +130,7 @@ describe("Email history on the dashboard", () => {
   it("is linked from the dashboard and needs sign-in", async () => {
     const { history, signIn, worker } = setup();
     expect((await history("")).headers.get("Location")).toBe("/login");
-    const { cookie } = await signIn(LOGAN);
+    const { cookie } = await signIn(PARTNER);
     const dashboard = await (
       await worker.fetch(new Request("https://app.nightloch.com/dashboard", { headers: { Cookie: cookie } }), workerEnv())
     ).text();
@@ -140,7 +140,7 @@ describe("Email history on the dashboard", () => {
   it("never shows a usable invitation link", async () => {
     const { history, mail, signIn, worker } = setup();
     const { cookie } = await signIn(ME);
-    await worker.fetch(formPost("/dashboard/invite", { name: "Milan", email: "new.partner@example.com" }, cookie), workerEnv());
+    await worker.fetch(formPost("/dashboard/invite", { name: "Robin", email: "new.partner@example.com" }, cookie), workerEnv());
     const token = mail.sent[mail.sent.length - 1].text.match(/invite\?token=([0-9a-f]{64})/)![1];
     const html = await (await history(cookie)).text();
     expect(html).not.toContain(token);
