@@ -1,11 +1,11 @@
 # Nightloch
 
-Accountability monitoring for a Mac whose user keeps admin rights. It makes evasion of the screen and network monitors visible to accountability partners rather than trying to prevent it.
+Accountability for someone who wants to stop looking at pornography and has chosen to add friction and accountability on their own Mac, while keeping admin rights on it. It makes evasion of the screen and network monitors visible to accountability partners rather than trying to prevent it.
 
 ## People
 
 **Monitored User**:
-The person being held accountable, who uses the Mac and keeps admin rights on it.
+The person being held accountable, by their own choice, who uses the Mac and keeps admin rights on it.
 _Avoid_: user (ambiguous), client, subject
 
 **Partner**:
