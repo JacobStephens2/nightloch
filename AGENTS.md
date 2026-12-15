@@ -2,7 +2,7 @@
 
 ## Scope: detection and reporting only
 
-Nightloch is accountability software. It helps a person in recovery stay accountable on a Mac they keep admin rights on: it **detects** Tor use, capture-hidden content, and tampering with monitoring tools, and **reports** them to accountability partners. It never hides, blocks, or evades anything. See `docs/adr/0001-report-only-silence-is-a-report.md`.
+Nightloch is accountability software. It helps a person stay accountable on a Mac they keep admin rights on: it **detects** Tor use, capture-hidden content, and tampering with monitoring tools, and **reports** them to accountability partners. It never hides, blocks, or evades anything. See `docs/adr/0001-report-only-silence-is-a-report.md`.
 
 Work on this repo strengthens accountability. That puts it on the permitted side of workstation rules that forbid capture-blocking, Tor routing, or tampering with monitors. Those rules still apply in full here:
 
