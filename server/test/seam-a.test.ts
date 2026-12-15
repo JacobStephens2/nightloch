@@ -92,6 +92,8 @@ describe("Seam A: Nightloch Worker + D1", () => {
         "DELETE FROM config_baseline;",
         "DELETE FROM coverage_rollups;",
         "DELETE FROM report_state;",
+        "DELETE FROM macs WHERE id <> 'legacy';",
+        "DELETE FROM accounts WHERE id <> 1;",
       ].join(" ")
     );
     await env.DB
@@ -233,6 +235,55 @@ describe("Seam A: Nightloch Worker + D1", () => {
     await Promise.allSettled([worker.scheduled({} as ScheduledController, makeWorkerEnv())]);
     expect(sent.map((message) => message.to)).toContainEqual(["other-partner@example.com"]);
   });
+
+  it.each(["weekly Report", "config-change Alert", "scheduled Heartbeat Gap Alert"])(
+    "keeps other Accounts going after a failed %s",
+    async (kind) => {
+      const start = Date.parse("2026-12-13T23:05:00Z") / 1000;
+      const clock = new FakeClock(start);
+      const attempted: EmailMessage[] = [];
+      const sent: EmailMessage[] = [];
+      const worker = createWorker({
+        clock,
+        onionooFetcher: async () => '{"relays":[]}',
+        mailSender: {
+          async send(message) {
+            attempted.push(message);
+            if (message.to.includes("partner@example.com")) throw new Error("Account #1 delivery failed");
+            sent.push(message);
+          },
+        },
+      });
+      await env.DB.batch([
+        env.DB.prepare("INSERT INTO accounts (id, monitored_user_email, created_at) VALUES (2, 'other-user@example.com', 0)"),
+        env.DB.prepare("INSERT INTO partners (account_id, name, email) VALUES (2, 'Other Partner', 'other-partner@example.com')"),
+      ]);
+      const run = (e = makeWorkerEnv()) => worker.scheduled({} as ScheduledController, e);
+      await run();
+
+      if (kind === "weekly Report") {
+        clock.setEpochSeconds(Date.parse("2026-12-14T01:05:00Z") / 1000);
+        for (let minute = 0; minute < 3; minute++) {
+          await run();
+          clock.advanceSeconds(60);
+        }
+      } else if (kind === "config-change Alert") {
+        await run(makeWorkerEnv({ DASHBOARD_ONLY_SIGNALS: "tor_process" }));
+      } else {
+        await env.DB.prepare("INSERT INTO macs (id, account_id, signing_key) VALUES ('other-mac', 2, 'other-mac-key')").run();
+        const beat = { ...heartbeatContract, timestamp: new Date(start * 1000).toISOString() };
+        expect((await signedPost(worker, "/v1/heartbeat", beat, start)).status).toBe(200);
+        expect((await signedPost(worker, "/v1/heartbeat", beat, start, "other-mac-key", makeWorkerEnv(), "other-mac")).status).toBe(200);
+        clock.advanceSeconds(11 * 60);
+        await run();
+      }
+
+      expect(attempted[0].to).toEqual(["partner@example.com"]);
+      expect(sent.map((message) => [message.to, message.cc])).toEqual([
+        [["other-partner@example.com"], ["other-user@example.com"]],
+      ]);
+    }
+  );
 
   it("labels a renamed Mac's Coverage and Monitor states with its current name", async () => {
     const t = Date.parse("2026-12-14T02:05:00Z") / 1000;
