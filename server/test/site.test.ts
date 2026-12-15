@@ -77,6 +77,18 @@ describe("nightloch.com", () => {
     expect(html).toContain("https://github.com/JacobStephens2/nightloch");
   });
 
+  it("serves the privacy page linked from the footer and Access Request form", async () => {
+    const { get } = setup();
+    const privacy = await get("https://nightloch.com/privacy");
+    expect(privacy.status).toBe(200);
+    expect(privacy.headers.get("Content-Type")).toContain("text/html");
+    expect(await privacy.text()).toContain("<h1>Privacy</h1>");
+
+    const home = await (await get("https://nightloch.com/")).text();
+    expect(home.match(/<footer\b[\s\S]*?<\/footer>/)?.[0]).toContain('<a href="/privacy">Privacy</a>');
+    expect(home.match(/<form\b[^>]*action="\/request-access"[\s\S]*?<\/form>/)?.[0]).toContain('<a href="/privacy">Privacy</a>');
+  });
+
   it("shows what a Partner receives and pictures the idea, with text alternatives", async () => {
     const { get } = setup();
     const html = await (await get("https://nightloch.com/")).text();
