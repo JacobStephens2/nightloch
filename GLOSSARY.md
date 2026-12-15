@@ -12,6 +12,22 @@ _Avoid_: user (ambiguous), client, subject
 A person who receives Alerts and Reports about the Monitored User and checks in with them.
 _Avoid_: ally, accountability partner (fine in prose, but the term is Partner), admin
 
+**Operator**:
+The person who runs the hosted Nightloch service and approves who gets an **Account**. Apart from their own **Account**, they see only support details (each Mac's last Heartbeat and Nightloch version), never anyone's Episodes or Email History. See ADR 0006.
+_Avoid_: admin, owner, maintainer
+
+**Account**:
+One **Monitored User**'s space on the hosted service: their Macs, **Partners**, Episodes, Reports and Email History. Each belongs to the Monitored User, and none can see another.
+_Avoid_: tenant, workspace, organization
+
+**Enrollment Code**:
+A one-time code shown on the Monitored User's Dashboard that ties a newly installed Mac to their **Account**. Partners are told when a Mac is added. See ADR 0008.
+_Avoid_: license key, activation code, pairing code
+
+**Departure**:
+The 7-day wait between the Monitored User asking to delete their **Account** or remove a Mac and it taking effect. Partners are told at the start, the Mac keeps reporting, and the Monitored User can cancel. See ADR 0008.
+_Avoid_: cancellation, unsubscribe, deletion (fine in prose)
+
 **Invitation**:
 An emailed link the Monitored User sends from the Dashboard to make someone a Partner. Nobody is added until the invitee accepts, and every Partner is told at both steps. See ADR 0005.
 _Avoid_: request, signup
@@ -81,7 +97,7 @@ Every email Nightloch sent or tried to send in the last 90 days (the latest 200)
 _Avoid_: outbox, mail log
 
 **Access Request**:
-A message someone sends from the public site at nightloch.com asking to use Nightloch or to be someone's Partner. It's emailed to the Monitored User who runs this Nightloch, and it grants nothing by itself. The Email History records only that one arrived, not who sent it.
+A message someone sends from the public site at nightloch.com asking to use Nightloch or to be someone's Partner. It's emailed to the **Operator**, and it grants nothing by itself. The Email History records only that one arrived, not who sent it.
 _Avoid_: signup, registration
 
 **Coverage**:
