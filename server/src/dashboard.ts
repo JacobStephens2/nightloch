@@ -99,10 +99,16 @@ function parseMonitors(json: string): Partial<MonitorSnapshot> {
 
 const CHECKS = Object.keys(MONITOR_LABELS) as (keyof MonitorSnapshot)[];
 
-function renderChecks(monitors: Partial<MonitorSnapshot>): string {
+/** A check that once reported for this Mac and now doesn't is failing, not unchecked. */
+function isLost(monitors: Partial<MonitorSnapshot>, key: keyof MonitorSnapshot, lost: Set<string>): boolean {
+  return (monitors[key] === null || monitors[key] === undefined) && lost.has(key);
+}
+
+function renderChecks(monitors: Partial<MonitorSnapshot>, lost: Set<string>): string {
   return CHECKS.map((key) => {
     const label = escapeHtml(MONITOR_LABELS[key]);
     const healthy = monitors[key];
+    if (isLost(monitors, key, lost)) return `<span class="bad">✗ ${label}: can no longer be checked</span>`;
     if (healthy === null || healthy === undefined) return `<span class="muted">? ${label}: not checked</span>`;
     return healthy ? `<span class="ok">✓ ${label}</span>` : `<span class="bad">✗ ${label}</span>`;
   }).join("<br>");
@@ -198,6 +204,13 @@ async function renderDashboard(env: Env, email: string, nowSec: number): Promise
     "SELECT mac_name, uninstalled_at FROM uninstall_state"
   ).all<{ mac_name: string; uninstalled_at: number }>();
 
+  // Checks the server last recorded as failing, per Mac.
+  const { results: failingChecks } = await env.DB.prepare(
+    "SELECT mac_name, monitor_key FROM monitor_states WHERE is_healthy = 0"
+  ).all<{ mac_name: string; monitor_key: string }>();
+  const lostFor = (macName: string) =>
+    new Set(failingChecks.filter((r) => r.mac_name === macName).map((r) => r.monitor_key));
+
   const { results: sleeps } = await env.DB.prepare(
     "SELECT mac_name, kind, received_at FROM power_notices WHERE kind != 'wake'"
   ).all<{ mac_name: string; kind: string; received_at: number }>();
@@ -232,7 +245,14 @@ async function renderDashboard(env: Env, email: string, nowSec: number): Promise
     ...gaps.map((g) => `No Heartbeats from ${g.mac_name} since ${formatEasternDateTime(g.gap_started_at ?? g.alert_sent_at)}`),
     ...macs.flatMap((m) => {
       const monitors = parseMonitors(m.monitors_json);
-      return CHECKS.filter((key) => monitors[key] === false).map((key) => `${MONITOR_LABELS[key]} is failing on ${m.mac_name}`);
+      const lost = lostFor(m.mac_name);
+      return CHECKS.flatMap((key) =>
+        monitors[key] === false
+          ? [`${MONITOR_LABELS[key]} is failing on ${m.mac_name}`]
+          : isLost(monitors, key, lost)
+            ? [`${MONITOR_LABELS[key]} can no longer be checked on ${m.mac_name}`]
+            : []
+      );
     }),
     ...open
       .filter((e) => e.ended_at === null && !CHECK_SIGNALS.includes(e.signal))
@@ -260,7 +280,7 @@ async function renderDashboard(env: Env, email: string, nowSec: number): Promise
       const time = c
         ? `Awake about ${hours(c.awake_m)}<br>Asleep or off ${hours(c.sleep_m)}<br>${c.offline_m > 0 ? `Offline ${hours(c.offline_m)}<br>` : ""}<span class="${c.gap_m > 0 ? "bad" : "ok"}">Unexplained ${hours(c.gap_m)}</span>`
         : "";
-      return `<tr><td>${escapeHtml(m.mac_name)}</td><td>${escapeHtml(formatEasternDateTime(m.received_at))}<br><span class="muted">${escapeHtml(state)}</span></td><td>${time}</td><td>${renderChecks(parseMonitors(m.monitors_json))}</td></tr>`;
+      return `<tr><td>${escapeHtml(m.mac_name)}</td><td>${escapeHtml(formatEasternDateTime(m.received_at))}<br><span class="muted">${escapeHtml(state)}</span></td><td>${time}</td><td>${renderChecks(parseMonitors(m.monitors_json), lostFor(m.mac_name))}</td></tr>`;
     })
     .join("");
 
