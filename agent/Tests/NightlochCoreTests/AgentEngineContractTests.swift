@@ -72,6 +72,11 @@ final class AgentEngineContractTests: XCTestCase {
         let req = try engine.buildHeartbeat(snapshot: snapshot)
         XCTAssertEqual(req.path, "/v1/heartbeat")
         XCTAssertEqual(String(data: req.body, encoding: .utf8), expected)
+        let url = try XCTUnwrap(URL(string: "https://app.nightloch.com"))
+        let request = try XCTUnwrap(req.urlRequest(baseURL: url))
+        XCTAssertEqual(request.value(forHTTPHeaderField: "X-Nightloch-Mac-Id"), "legacy")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "X-Nightloch-Signature"),
+                       "4a904fba766952baefe5b322c68c87d6c6f5adff65465f360f284da733101edf")
     }
 
     func testDetectionsMatchSharedContracts() throws {

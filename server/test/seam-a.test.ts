@@ -55,16 +55,18 @@ async function signedPost(
   payload: unknown,
   timestampSec: number,
   secret = env.HMAC_SECRET,
-  workerEnv = makeWorkerEnv()
+  workerEnv = makeWorkerEnv(),
+  macId: string | null = null
 ): Promise<Response> {
   const rawBody = typeof payload === "string" ? payload : JSON.stringify(payload);
-  const sig = await signPayload(secret, timestampSec, rawBody);
+  const sig = await signPayload(secret, timestampSec, rawBody, macId);
   const req = new Request(`https://app.nightloch.com${path}`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       "X-Nightloch-Timestamp": String(timestampSec),
       "X-Nightloch-Signature": sig,
+      ...(macId === null ? {} : { "X-Nightloch-Mac-Id": macId }),
     },
     body: rawBody,
   });
@@ -127,6 +129,87 @@ describe("Seam A: Nightloch Worker + D1", () => {
     const countRow = await env.DB.prepare("SELECT COUNT(*) AS cnt FROM heartbeats").first<{ cnt: number }>();
     expect(countRow?.cnt).toBe(0);
     expect(mail.sent).toHaveLength(0);
+  });
+
+  it("refuses an unknown Mac ID even with a valid signature for the existing Mac", async () => {
+    const now = Math.floor(Date.parse(heartbeatContract.timestamp) / 1000);
+    const worker = createWorker({ clock: new FakeClock(now), mailSender: new FakeMailSender() });
+    const body = JSON.stringify(heartbeatContract);
+    const request = new Request("https://app.nightloch.com/v1/heartbeat", {
+      method: "POST",
+      headers: {
+        "X-Nightloch-Mac-Id": "unknown-mac",
+        "X-Nightloch-Timestamp": String(now),
+        "X-Nightloch-Signature": await signPayload(env.HMAC_SECRET, now, body),
+      },
+      body,
+    });
+
+    expect((await worker.fetch(request, makeWorkerEnv())).status).toBe(401);
+  });
+
+  it("keeps same-name Macs' Alerts, Heartbeat Gaps, Coverage and weekly Reports in their Accounts", async () => {
+    const sunday = Date.parse("2026-12-14T02:05:00Z") / 1000;
+    const now = sunday - 15 * 60;
+    const clock = new FakeClock(now);
+    const mail = new FakeMailSender();
+    const worker = createWorker({ clock, mailSender: mail, onionooFetcher: async () => '{"relays":[]}' });
+    const config = makeWorkerEnv();
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO accounts (id, monitored_user_email, created_at) VALUES (2, 'other-user@example.com', 0)"),
+      env.DB.prepare("INSERT INTO partners (account_id, name, email) VALUES (2, 'Other Partner', 'other-partner@example.com')"),
+      env.DB.prepare("INSERT INTO macs (id, account_id, signing_key) VALUES ('other-mac', 2, 'other-mac-key')"),
+    ]);
+    const first = (path: string, payload: unknown, time = now) => signedPost(worker, path, payload, time);
+    const other = (path: string, payload: unknown, time = now, key = "other-mac-key") =>
+      signedPost(worker, path, payload, time, key, config, "other-mac");
+    const detect = (subject: string) => ({ ...detectionTorProcess, subject, timestamp: new Date(now * 1000).toISOString() });
+    const beat = (time: number) => ({ ...heartbeatContract, timestamp: new Date(time * 1000).toISOString() });
+
+    expect((await other("/v1/heartbeat", beat(now), now, env.HMAC_SECRET)).status).toBe(401);
+    expect((await first("/v1/heartbeat", beat(now), now)).status).toBe(200);
+    expect((await other("/v1/heartbeat", beat(now))).status).toBe(200);
+    expect((await first("/v1/detection", detect("first-only"))).status).toBe(200);
+    expect((await other("/v1/detection", detect("other-only"))).status).toBe(200);
+    expect((await other("/v1/detection", detect("first-only"))).status).toBe(200);
+    expect((await other("/v1/heartbeat", {
+      ...beat(now), monitors: { ...heartbeatContract.monitors, sipEnabled: false },
+    })).status).toBe(200);
+    expect(mail.sent.map((m) => [m.to, m.cc])).toEqual([
+      [["partner@example.com"], [env.MONITORED_USER_EMAIL]],
+      [["other-partner@example.com"], ["other-user@example.com"]],
+      [["other-partner@example.com"], ["other-user@example.com"]],
+      [["other-partner@example.com"], ["other-user@example.com"]],
+    ]);
+
+    clock.setEpochSeconds(sunday);
+    await first("/v1/heartbeat", beat(sunday), sunday);
+    await worker.scheduled({} as ScheduledController, config);
+    await worker.scheduled({} as ScheduledController, config);
+    const gaps = mail.sent.filter((m) => m.text.includes("has not received a Heartbeat"));
+    expect(gaps.map((m) => [m.to, m.cc])).toEqual([[["other-partner@example.com"], ["other-user@example.com"]]]);
+    const reports = mail.sent.filter((m) => m.subject.startsWith("Weekly Accountability Report"));
+    expect(reports.map((m) => [m.to, m.cc])).toEqual([
+      [["partner@example.com"], [env.MONITORED_USER_EMAIL]],
+      [["other-partner@example.com"], ["other-user@example.com"]],
+    ]);
+    const [firstReport, otherReport] = reports.map((m) => m.text);
+    expect(firstReport).toContain("first-only");
+    expect(firstReport).not.toContain("other-only");
+    expect(firstReport).toContain("sipEnabled: healthy");
+    expect(firstReport).toContain("Unexplained gaps 0.0h");
+    expect(otherReport).toContain("other-only");
+    expect(otherReport).toContain("sipEnabled: UNHEALTHY");
+    expect(otherReport).toContain("Unexplained gaps 0.3h");
+
+    await env.DB.prepare("UPDATE partners SET email = 'new-other@example.com' WHERE account_id = 2").run();
+    clock.advanceSeconds(60);
+    await worker.scheduled({} as ScheduledController, config);
+    const changes = mail.sent.filter((m) => m.subject.includes("server config"));
+    expect(changes.map((m) => [m.to, m.cc])).toEqual([
+      [["new-other@example.com", "other-partner@example.com"], ["other-user@example.com"]],
+    ]);
+    expect(changes[0].text).toContain("old: other-partner@example.com\n  new: new-other@example.com");
   });
 
   it("stores Heartbeats, returns updated vs unchanged relay list, and alerts once on >10m Heartbeat Gap", async () => {
@@ -448,15 +531,23 @@ describe("Seam A: Nightloch Worker + D1", () => {
     expect(mail.sent[0].text).toContain("partner@example.com");
     expect(mail.sent[0].text).toContain("new-partner@example.com");
 
-    // Rotate secret -> alerts naming secret without leaking secret value
+    // The existing Mac key is no longer part of the server configuration snapshot.
     const rotatedSecret = "super-secret-rotated-value-12345";
     clock.advanceSeconds(60);
     await worker.scheduled(
       {} as ScheduledController,
       makeWorkerEnv({ HMAC_SECRET: rotatedSecret })
     );
+    expect(mail.sent).toHaveLength(1);
+
+    clock.advanceSeconds(60);
+    await worker.scheduled(
+      {} as ScheduledController,
+      makeWorkerEnv({ HMAC_SECRET: rotatedSecret, RESEND_API_KEY: rotatedSecret })
+    );
     expect(mail.sent).toHaveLength(2);
-    expect(mail.sent[1].text).toContain("HMAC_SECRET");
+    expect(mail.sent[1].text).toContain("RESEND_API_KEY");
+    expect(mail.sent[1].text).not.toContain("HMAC_SECRET");
     expect(mail.sent[1].text).not.toContain(rotatedSecret);
   });
 

@@ -1,6 +1,7 @@
 import { deliveryFor } from "./delivery";
 import { sendAlertEmail } from "./email";
 import { clip, Interval, subtract, totalSeconds } from "./intervals";
+import { Mac } from "./macs";
 import { addCoverage } from "./report";
 import { Env, HEARTBEAT_GAP_THRESHOLD_SECONDS, MailSender, OfflinePayload, PowerEvent } from "./types";
 
@@ -43,16 +44,16 @@ function lastBoot(events: PowerEvent[], gap: Interval): number | null {
  */
 async function offlineIntervals(
   db: D1Database,
-  macName: string,
+  macId: string,
   gap: Interval,
   bootedAt: number | null
 ): Promise<Interval[]> {
   const { results } = await db
     .prepare(
       `SELECT started_at, ended_at FROM offline_periods
-       WHERE mac_name = ? AND started_at < ? AND ended_at > ? AND (agent_started_at <= ? OR agent_started_at >= ?)`
+       WHERE mac_id = ? AND started_at < ? AND ended_at > ? AND (agent_started_at <= ? OR agent_started_at >= ?)`
     )
-    .bind(macName, gap[1], gap[0], gap[0], bootedAt ?? gap[1])
+    .bind(macId, gap[1], gap[0], gap[0], bootedAt ?? gap[1])
     .all<{ started_at: number; ended_at: number }>();
   return results.map((r) => [r.started_at, r.ended_at]);
 }
@@ -60,7 +61,7 @@ async function offlineIntervals(
 /** Sleep alone explains a gap first. Offline time is used only when sleep isn't enough. */
 export async function explainGap(
   db: D1Database,
-  macName: string,
+  macId: string,
   gap: Interval,
   powerEvents: PowerEvent[]
 ): Promise<GapExplanation> {
@@ -71,7 +72,7 @@ export async function explainGap(
   if (gap[1] - gap[0] <= HEARTBEAT_GAP_THRESHOLD_SECONDS || covers(asleep)) {
     return { kind: "sleep" };
   }
-  const offline = clip(await offlineIntervals(db, macName, gap, lastBoot(powerEvents, gap)), gap);
+  const offline = clip(await offlineIntervals(db, macId, gap, lastBoot(powerEvents, gap)), gap);
   if (!covers(clip([...asleep, ...offline], gap))) {
     return { kind: "unexplained" };
   }
@@ -93,18 +94,20 @@ export async function explainGap(
  */
 export async function recordGap(
   env: Env,
-  macName: string,
+  mac: Mac,
   gap: Interval,
   unexplainedDetail: string,
   explanation: GapExplanation = { kind: "unexplained" }
 ): Promise<void> {
   const explained = explanation.kind === "offline";
   await env.DB.prepare(
-    `INSERT INTO episodes (mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery, explained)
-     VALUES (?, 'heartbeat_gap', 'No Heartbeats', ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO episodes (mac_id, account_id, mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery, explained)
+     VALUES (?, ?, ?, 'heartbeat_gap', 'No Heartbeats', ?, ?, ?, ?, ?, ?)`
   )
     .bind(
-      macName,
+      mac.mac_id,
+      mac.account_id,
+      mac.mac_name,
       explained ? explanation.detail : unexplainedDetail,
       gap[0],
       gap[1],
@@ -114,15 +117,15 @@ export async function recordGap(
     )
     .run();
   if (explained) {
-    await addCoverage(env.DB, macName, explanation.offline, "offline_minutes");
-    await addCoverage(env.DB, macName, explanation.asleep, "explained_sleep_minutes");
+    await addCoverage(env.DB, mac, explanation.offline, "offline_minutes");
+    await addCoverage(env.DB, mac, explanation.asleep, "explained_sleep_minutes");
   } else {
-    await addCoverage(env.DB, macName, [gap], "unexplained_gap_minutes");
+    await addCoverage(env.DB, mac, [gap], "unexplained_gap_minutes");
   }
 }
 
 /** Stores the Mac's offline periods. Returns false if the report is malformed. */
-export async function storeOfflinePeriods(db: D1Database, payload: OfflinePayload, nowSec: number): Promise<boolean> {
+export async function storeOfflinePeriods(db: D1Database, mac: Mac, payload: OfflinePayload, nowSec: number): Promise<boolean> {
   const seconds = (raw: unknown) => Math.floor(Date.parse(String(raw)) / 1000);
   const agentStartedAt = seconds(payload.agentStartedAt);
   if (!Array.isArray(payload.periods) || !Number.isFinite(agentStartedAt)) {
@@ -134,10 +137,10 @@ export async function storeOfflinePeriods(db: D1Database, payload: OfflinePayloa
   // One statement however many periods there are: D1 limits queries per request.
   await db
     .prepare(
-      `INSERT OR REPLACE INTO offline_periods (mac_name, started_at, ended_at, agent_started_at)
-       SELECT ?, json_extract(value, '$[0]'), json_extract(value, '$[1]'), ? FROM json_each(?)`
+      `INSERT OR REPLACE INTO offline_periods (mac_id, account_id, mac_name, started_at, ended_at, agent_started_at)
+       SELECT ?, ?, ?, json_extract(value, '$[0]'), json_extract(value, '$[1]'), ? FROM json_each(?)`
     )
-    .bind(payload.macName, agentStartedAt, JSON.stringify(rows))
+    .bind(mac.mac_id, mac.account_id, mac.mac_name, agentStartedAt, JSON.stringify(rows))
     .run();
   return true;
 }
@@ -146,10 +149,10 @@ export async function storeOfflinePeriods(db: D1Database, payload: OfflinePayloa
 export async function sendGapAlert(
   env: Env,
   mailSender: MailSender,
-  macName: string,
+  mac: Mac,
   text: string
 ): Promise<void> {
   if (deliveryFor(env, "heartbeat_gap") === "email") {
-    await sendAlertEmail(env.DB, env, mailSender, macName, text);
+    await sendAlertEmail(env, mailSender, mac, text);
   }
 }

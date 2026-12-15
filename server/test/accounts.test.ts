@@ -43,7 +43,7 @@ function workerEnv(overrides: Partial<Env> = {}): Env {
   };
 }
 
-async function heartbeatAt(worker: ReturnType<typeof createWorker>, sec: number, e: Env): Promise<Response> {
+async function heartbeatAt(worker: ReturnType<typeof createWorker>, sec: number, e: Env, macId: string | null = null): Promise<Response> {
   const body = JSON.stringify({ ...heartbeatContract, timestamp: new Date(sec * 1000).toISOString() });
   return worker.fetch(
     new Request("https://app.nightloch.com/v1/heartbeat", {
@@ -51,7 +51,8 @@ async function heartbeatAt(worker: ReturnType<typeof createWorker>, sec: number,
       headers: {
         "Content-Type": "application/json",
         "X-Nightloch-Timestamp": String(sec),
-        "X-Nightloch-Signature": await signPayload(env.HMAC_SECRET, sec, body),
+        "X-Nightloch-Signature": await signPayload(env.HMAC_SECRET, sec, body, macId),
+        ...(macId === null ? {} : { "X-Nightloch-Mac-Id": macId }),
       },
       body,
     }),
@@ -119,6 +120,8 @@ describe("Accounts: the single-user server becomes Account #1", () => {
     const worker = createWorker({ clock, mailSender: mail });
 
     expect((await heartbeatAt(worker, T0, workerEnv())).status).toBe(200);
+    // The updated agent's signed Mac ID uses the same key as the installed agent.
+    expect((await heartbeatAt(worker, T0, workerEnv(), "legacy")).status).toBe(200);
     await worker.scheduled({} as ScheduledController, workerEnv());
     clock.advanceSeconds(60);
     expect((await heartbeatAt(worker, T0 + 60, workerEnv())).status).toBe(200);

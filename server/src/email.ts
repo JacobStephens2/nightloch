@@ -1,4 +1,5 @@
-import { monitoredUserEmail } from "./accounts";
+import { FIRST_ACCOUNT_ID, monitoredUserEmail } from "./accounts";
+import { Mac } from "./macs";
 import { DetectionPayload, EmailMessage, Env, MailSender } from "./types";
 
 export const DEFAULT_FROM_EMAIL = "alerts@nightloch.com";
@@ -26,9 +27,10 @@ export class ResendMailSender implements MailSender {
   }
 }
 
-export async function getActivePartnerEmails(db: D1Database): Promise<string[]> {
+export async function getActivePartnerEmails(db: D1Database, accountId = FIRST_ACCOUNT_ID): Promise<string[]> {
   const { results } = await db
-    .prepare("SELECT email FROM partners WHERE active = 1 ORDER BY is_primary DESC, id ASC")
+    .prepare("SELECT email FROM partners WHERE account_id = ? AND active = 1 ORDER BY is_primary DESC, id ASC")
+    .bind(accountId)
     .all<{ email: string }>();
   return results.map((r) => r.email);
 }
@@ -36,6 +38,7 @@ export async function getActivePartnerEmails(db: D1Database): Promise<string[]> 
 export async function sendEmailToRecipients(
   env: Env,
   mailSender: MailSender,
+  accountId: number,
   recipients: string[],
   subject: string,
   text: string
@@ -43,7 +46,7 @@ export async function sendEmailToRecipients(
   if (recipients.length === 0) {
     return;
   }
-  const monitored = await monitoredUserEmail(env);
+  const monitored = await monitoredUserEmail(env, accountId);
   const cc = monitored ? [monitored] : [];
   await mailSender.send({
     from: env.FROM_EMAIL || DEFAULT_FROM_EMAIL,
@@ -55,18 +58,18 @@ export async function sendEmailToRecipients(
 }
 
 export async function sendAlertEmail(
-  db: D1Database,
   env: Env,
   mailSender: MailSender,
-  macName: string,
+  mac: Mac,
   text: string
 ): Promise<void> {
-  const recipients = await getActivePartnerEmails(db);
+  const recipients = await getActivePartnerEmails(env.DB, mac.account_id);
   await sendEmailToRecipients(
     env,
     mailSender,
+    mac.account_id,
     recipients,
-    `Accountability check-in needed (${macName})`,
+    `Accountability check-in needed (${mac.mac_name})`,
     text
   );
 }

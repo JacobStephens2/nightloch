@@ -1,6 +1,7 @@
 export interface Env {
   DB: D1Database;
-  HMAC_SECRET: string;
+  /** Signing key for Account #1's existing Mac. */
+  HMAC_SECRET?: string;
   RESEND_API_KEY: string;
   /** Only seeds Account #1's Monitored User address; the Account is the source after that. */
   MONITORED_USER_EMAIL?: string;

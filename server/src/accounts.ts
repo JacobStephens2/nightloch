@@ -7,7 +7,7 @@ export function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
 }
 
-/** The Account every row belongs to until there is more than one (ADR 0006). */
+/** The single-user server's Account (ADR 0006). */
 export const FIRST_ACCOUNT_ID = 1;
 
 /**
@@ -15,12 +15,12 @@ export const FIRST_ACCOUNT_ID = 1;
  * from the single-user server's MONITORED_USER_EMAIL secret on first use, so the real
  * address stays out of the repo and the secret can be removed afterwards.
  */
-export async function monitoredUserEmail(env: Env): Promise<string> {
+export async function monitoredUserEmail(env: Env, accountId = FIRST_ACCOUNT_ID): Promise<string> {
   const row = await env.DB.prepare("SELECT monitored_user_email FROM accounts WHERE id = ?")
-    .bind(FIRST_ACCOUNT_ID)
+    .bind(accountId)
     .first<{ monitored_user_email: string }>();
   const stored = normalizeEmail(row?.monitored_user_email ?? "");
-  if (stored) return stored;
+  if (stored || accountId !== FIRST_ACCOUNT_ID) return stored;
   const fromSecret = normalizeEmail(env.MONITORED_USER_EMAIL || "");
   if (fromSecret && row) {
     await env.DB.prepare("UPDATE accounts SET monitored_user_email = ? WHERE id = ? AND monitored_user_email = ''")
