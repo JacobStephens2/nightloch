@@ -164,14 +164,17 @@ export async function processMonitorTransitions(
   const transitions: MonitorTransition[] = [];
 
   for (const key of keys) {
-    if (monitors[key] === undefined || monitors[key] === null) {
-      continue;
-    }
-    const currentHealthy = Boolean(monitors[key]);
+    const reported = monitors[key] !== undefined && monitors[key] !== null;
     const existing = await db
       .prepare("SELECT is_healthy FROM monitor_states WHERE mac_name = ? AND monitor_key = ?")
       .bind(macName, key)
       .first<{ is_healthy: number }>();
+    // Never checked yet (e.g. no Full Disk Access): nothing to say. A check that used to
+    // report and now can't counts as failing, so it can't be silenced by blinding it.
+    if (!reported && !existing) {
+      continue;
+    }
+    const currentHealthy = reported && Boolean(monitors[key]);
 
     if (!existing) {
       await db

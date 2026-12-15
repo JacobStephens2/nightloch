@@ -14,7 +14,10 @@ let package = Package(
     targets: [
         .target(
             name: "NightlochCore",
-            dependencies: []
+            dependencies: [],
+            linkerSettings: [
+                .linkedLibrary("sqlite3"),
+            ]
         ),
         .executableTarget(
             name: "nightlochd",

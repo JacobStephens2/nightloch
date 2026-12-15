@@ -23,3 +23,11 @@ Research date: 2026-12-10. Scope: read-only verification of another app's Screen
      "SELECT client, auth_value FROM access WHERE service='kTCCServiceScreenCapture' AND lower(client) LIKE '%ever%';"
    ```
 3. Do **not** reset or revoke EverAccountable's permission to test this.
+
+## Implemented (2026-12-15)
+
+- `nightlochd` opens the system TCC database read-only (`SQLITE_OPEN_READONLY`) on each poll and reads the `kTCCServiceScreenCapture` rows (`ScreenCaptureGrants.read` in `agent/Sources/NightlochCore/ScreenCaptureGrant.swift`), waiting up to 1 s if `tccd` is writing.
+- EverAccountable counts as granted when `com.everaccountable.macos` or its bundled helper `com.everaccountable.macos.helper` (identifiers read from the installed app's `Info.plist`) has `auth_value = 2`. No row, or any other value, is reported as not granted (`ScreenCaptureGrants.everAccountableGranted`).
+- If the database can't be opened (no Full Disk Access), the check is `nil` and the Dashboard shows "not checked". Once a Mac has reported the check, a later `nil` counts as failing: the Partners get an Alert and the Dashboard shows "can no longer be checked", so taking away Nightloch's Full Disk Access can't quietly hide a lost grant.
+- Still to verify on the real Mac after granting Full Disk Access: the Dashboard shows ✓, and the `client` value matches one of the identifiers above.
+

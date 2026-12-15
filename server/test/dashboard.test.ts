@@ -618,6 +618,17 @@ describe("Dashboard priorities and Coverage", () => {
     expect(results).toEqual([{ signal: "monitor_down", subject: "EverAccountable process", secs: 3600, delivery: "email" }]);
   });
 
+  it("shows a check that used to report and no longer can as failing, not as not checked", async () => {
+    const { beat, clock, view } = setup();
+    await beat(t0, { everAccountableScreenRecordingGranted: true });
+    clock.advanceSeconds(60);
+    await beat(t0 + 60, { everAccountableScreenRecordingGranted: null });
+    const page = await view();
+    expect(page).toContain("✗ EverAccountable Screen Recording permission: can no longer be checked");
+    expect(page).toContain("EverAccountable Screen Recording permission can no longer be checked on");
+    expect(page).not.toContain("EverAccountable Screen Recording permission: not checked");
+  });
+
   it("counts a silence as sleep only, when a wake report explains a gap already opened", async () => {
     const { beat, clock, worker } = setup();
     await beat(t0);

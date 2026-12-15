@@ -391,6 +391,37 @@ describe("Seam A: Nightloch Worker + D1", () => {
     expect(mail.sent[3].text).toContain("recovered");
   });
 
+  it("treats a check that stops reporting as failing, but not one that never reported (#8)", async () => {
+    const t0 = Math.floor(new Date(heartbeatContract.timestamp).getTime() / 1000);
+    const clock = new FakeClock(t0);
+    const mail = new FakeMailSender();
+    const worker = createWorker({ clock, mailSender: mail });
+    const beat = (granted: boolean | null, at: number) =>
+      signedPost(
+        worker,
+        "/v1/heartbeat",
+        { ...heartbeatContract, monitors: { ...heartbeatContract.monitors, everAccountableScreenRecordingGranted: granted } },
+        at
+      );
+
+    // Never checked (no Full Disk Access yet): nothing to report.
+    await beat(null, t0);
+    await beat(null, t0 + 60);
+    expect(mail.sent).toHaveLength(0);
+
+    // Checked once, then unreadable: Nightloch's Full Disk Access was taken away.
+    await beat(true, t0 + 120);
+    await beat(null, t0 + 180);
+    expect(mail.sent).toHaveLength(1);
+    expect(mail.sent[0].text).toContain("EverAccountable Screen Recording permission");
+    await beat(null, t0 + 240);
+    expect(mail.sent).toHaveLength(1);
+
+    await beat(true, t0 + 300);
+    expect(mail.sent).toHaveLength(2);
+    expect(mail.sent[1].text).toContain("recovered");
+  });
+
   it("alerts old and new recipients on config changes and never exposes secret values (#6)", async () => {
     const t0 = 1_765_400_000;
     const clock = new FakeClock(t0);
