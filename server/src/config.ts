@@ -1,4 +1,4 @@
-import { monitoredUserEmail } from "./auth";
+import { monitoredUserEmail, normalizeEmail } from "./accounts";
 import { sha256Hex } from "./crypto";
 import { dashboardOnlySignals } from "./delivery";
 import { getActivePartnerEmails, sendEmailToRecipients } from "./email";
@@ -58,7 +58,8 @@ function diffConfigs(prev: ConfigSnapshot, next: ConfigSnapshot): string[] {
       `Partner recipients changed:\n  old: ${prev.partnerEmails.join(", ") || "(none)"}\n  new: ${next.partnerEmails.join(", ") || "(none)"}`
     );
   }
-  if (prev.monitoredUserEmail !== next.monitoredUserEmail) {
+  // Older baselines stored the secret as typed; compare addresses, not spelling.
+  if (normalizeEmail(prev.monitoredUserEmail) !== normalizeEmail(next.monitoredUserEmail)) {
     changes.push(
       `Monitored User email changed: old="${prev.monitoredUserEmail}" -> new="${next.monitoredUserEmail}"`
     );

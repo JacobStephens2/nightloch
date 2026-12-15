@@ -3,7 +3,7 @@ export interface Env {
   HMAC_SECRET: string;
   RESEND_API_KEY: string;
   /** Only seeds Account #1's Monitored User address; the Account is the source after that. */
-  MONITORED_USER_EMAIL: string;
+  MONITORED_USER_EMAIL?: string;
   /** The Operator, who receives Access Requests (ADR 0006). Falls back to Account #1's Monitored User. */
   OPERATOR_EMAIL?: string;
   FROM_EMAIL?: string;

@@ -1,4 +1,5 @@
-import { isValidEmail, normalizeEmail, operatorEmail } from "./auth";
+import { normalizeEmail, operatorEmail } from "./accounts";
+import { isValidEmail } from "./auth";
 import { DEFAULT_FROM_EMAIL } from "./email";
 import { escapeHtml, htmlResponse } from "./html";
 import { MAX_NAME_LENGTH } from "./invitations";
@@ -12,7 +13,7 @@ const APP_LOGIN_URL = "https://app.nightloch.com/login";
 const CODE_URL = "https://github.com/JacobStephens2/nightloch";
 
 const MAX_NOTE = 2000;
-/** Caps on what a public form can make Nightloch email its owner. */
+/** Caps on what a public form can make Nightloch email the Operator. */
 const DAILY_EMAIL_LIMIT = 20;
 const DAY_SECONDS = 86_400;
 export const ACCESS_REQUEST_DAYS = 90;
@@ -299,8 +300,8 @@ async function handleAccessRequest(request: Request, env: Env, deps: SiteDeps): 
     return retryPage(values, "Please give your name and a valid email address.", 400);
   }
 
-  const owner = await operatorEmail(env);
-  if (!owner) return retryPage(values, "Requests can't be sent right now. Please try again later.", 503);
+  const operator = await operatorEmail(env);
+  if (!operator) return retryPage(values, "Requests can't be sent right now. Please try again later.", 503);
 
   const counts = await env.DB.prepare(
     "SELECT COUNT(*) AS today, SUM(email = ?) AS fromThem FROM access_requests WHERE created_at > ?"
@@ -320,7 +321,7 @@ async function handleAccessRequest(request: Request, env: Env, deps: SiteDeps): 
   try {
     await deps.mailSender.send({
       from: env.FROM_EMAIL || DEFAULT_FROM_EMAIL,
-      to: [owner],
+      to: [operator],
       cc: [],
       reply_to: [email],
       subject: `Nightloch access request from ${name}`,

@@ -1,5 +1,6 @@
 import { applyD1Migrations, env } from "cloudflare:test";
 import { beforeAll, describe, expect, it } from "vitest";
+import detectionTorProcess from "../../contracts/detection-tor-process.json";
 import heartbeatContract from "../../contracts/heartbeat.json";
 import { sha256Hex } from "../src/crypto";
 import { signPayload } from "../src/hmac";
@@ -11,6 +12,8 @@ const PARTNER = "partner@example.com";
 const SESSION_TOKEN = "a".repeat(64);
 /** The last migration of the single-user server, before Accounts. */
 const SINGLE_USER_MIGRATIONS = 11;
+/** The Monitored User's address as it might have been typed into the secret. */
+const SECRET_AS_TYPED = ` ${env.MONITORED_USER_EMAIL.toUpperCase()}\n`;
 
 class FakeClock implements Clock {
   constructor(private epochSeconds: number) {}
@@ -34,7 +37,7 @@ function workerEnv(overrides: Partial<Env> = {}): Env {
     DB: env.DB,
     HMAC_SECRET: env.HMAC_SECRET,
     RESEND_API_KEY: env.RESEND_API_KEY,
-    MONITORED_USER_EMAIL: env.MONITORED_USER_EMAIL,
+    MONITORED_USER_EMAIL: SECRET_AS_TYPED,
     FROM_EMAIL: env.FROM_EMAIL,
     ...overrides,
   };
@@ -87,7 +90,7 @@ async function seedSingleUserServer(): Promise<void> {
   // The config baseline the single-user server wrote, field for field.
   const snapshot = {
     partnerEmails: [PARTNER],
-    monitoredUserEmail: env.MONITORED_USER_EMAIL,
+    monitoredUserEmail: SECRET_AS_TYPED,
     heartbeatGapThresholdSeconds: HEARTBEAT_GAP_THRESHOLD_SECONDS,
     episodeCloseThresholdSeconds: EPISODE_CLOSE_THRESHOLD_SECONDS,
     dashboardOnlySignals: [],
@@ -154,6 +157,23 @@ describe("Accounts: the single-user server becomes Account #1", () => {
     // With the secret gone, the Monitored User can still sign in, and is still copied on Alerts.
     const noSecret = workerEnv({ MONITORED_USER_EMAIL: "" });
     await signInLink(noSecret);
-    expect(mail.sent.map((m) => m.to)).toEqual([[env.MONITORED_USER_EMAIL], [env.MONITORED_USER_EMAIL]]);
+    const body = JSON.stringify({ ...detectionTorProcess, timestamp: new Date(T0 * 1000).toISOString() });
+    await worker.fetch(
+      new Request("https://app.nightloch.com/v1/detection", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Nightloch-Timestamp": String(T0),
+          "X-Nightloch-Signature": await signPayload(env.HMAC_SECRET, T0, body),
+        },
+        body,
+      }),
+      noSecret
+    );
+    expect(mail.sent.map((m) => [m.to, m.cc])).toEqual([
+      [[env.MONITORED_USER_EMAIL], []],
+      [[env.MONITORED_USER_EMAIL], []],
+      [[PARTNER], [env.MONITORED_USER_EMAIL]],
+    ]);
   });
 });

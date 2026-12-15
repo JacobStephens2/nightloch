@@ -1,4 +1,4 @@
-import { monitoredUserEmail } from "./auth";
+import { monitoredUserEmail } from "./accounts";
 import { DetectionPayload, EmailMessage, Env, MailSender } from "./types";
 
 export const DEFAULT_FROM_EMAIL = "alerts@nightloch.com";

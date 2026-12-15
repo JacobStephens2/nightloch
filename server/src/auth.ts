@@ -1,3 +1,4 @@
+import { monitoredUserEmail, normalizeEmail } from "./accounts";
 import { randomToken, sha256Hex, TOKEN_PATTERN } from "./crypto";
 import { DEFAULT_FROM_EMAIL, getActivePartnerEmails } from "./email";
 import { escapeHtml, htmlPage, redirect } from "./html";
@@ -17,10 +18,6 @@ function sessionCookie(value: string, maxAgeSeconds: number): string {
   return `${SESSION_COOKIE}=${value}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}`;
 }
 
-/** An address as stored and compared: trimmed and lower-cased. */
-export function normalizeEmail(email: string): string {
-  return email.trim().toLowerCase();
-}
 
 const EMAIL_PATTERN = /^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/;
 
@@ -29,40 +26,10 @@ export function isValidEmail(email: string): boolean {
   return EMAIL_PATTERN.test(email);
 }
 
-/** The Account every row belongs to until there is more than one (ADR 0006). */
-export const FIRST_ACCOUNT_ID = 1;
-
-/**
- * The Monitored User's address, from their Account. Account #1 starts empty and is filled
- * from the single-user server's MONITORED_USER_EMAIL secret on first use, so the real
- * address stays out of the repo and the secret can be removed afterwards.
- */
-export async function monitoredUserEmail(env: Env): Promise<string> {
-  const row = await env.DB.prepare("SELECT monitored_user_email FROM accounts WHERE id = ?")
-    .bind(FIRST_ACCOUNT_ID)
-    .first<{ monitored_user_email: string }>();
-  const stored = normalizeEmail(row?.monitored_user_email ?? "");
-  if (stored) return stored;
-  const fromSecret = normalizeEmail(env.MONITORED_USER_EMAIL || "");
-  if (fromSecret && row) {
-    await env.DB.prepare("UPDATE accounts SET monitored_user_email = ? WHERE id = ? AND monitored_user_email = ''")
-      .bind(fromSecret, FIRST_ACCOUNT_ID)
-      .run();
-  }
-  return fromSecret;
-}
-
-/** Who runs the service and receives Access Requests: the Operator, or until one is set, Account #1's Monitored User. */
-export async function operatorEmail(env: Env): Promise<string> {
-  return normalizeEmail(env.OPERATOR_EMAIL || "") || (await monitoredUserEmail(env));
-}
-
 /** Active Partners and the Monitored User may sign in. */
 async function allowedEmails(env: Env): Promise<string[]> {
   const partners = await getActivePartnerEmails(env.DB);
-  return [...partners, await monitoredUserEmail(env)]
-    .map(normalizeEmail)
-    .filter((e) => e.length > 0);
+  return [...partners.map(normalizeEmail), await monitoredUserEmail(env)].filter((e) => e.length > 0);
 }
 
 function sessionTokenFrom(request: Request): string | null {

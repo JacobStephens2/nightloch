@@ -1,4 +1,5 @@
-import { AuthDeps, currentSessionEmail, isValidEmail, monitoredUserEmail, normalizeEmail, startSession } from "./auth";
+import { monitoredUserEmail, normalizeEmail } from "./accounts";
+import { AuthDeps, currentSessionEmail, isValidEmail, startSession } from "./auth";
 import { randomToken, sha256Hex, TOKEN_PATTERN } from "./crypto";
 import { DEFAULT_FROM_EMAIL, getActivePartnerEmails, sendEmailToRecipients } from "./email";
 import { escapeHtml, htmlPage, redirect } from "./html";
