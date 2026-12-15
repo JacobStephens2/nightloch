@@ -308,7 +308,8 @@ async function routeDashboardRequest(request: Request, env: Env, deps: AuthDeps)
     case "/login":
       if (method === "GET") {
         // Someone already signed in has nothing to do here.
-        return (await currentSessionEmail(request, env, deps.nowSec)) ? redirect("/dashboard") : loginForm();
+        const email = await currentSessionEmail(request, env, deps.nowSec);
+        return email ? redirect("/dashboard") : loginForm();
       }
       if (method === "POST") return handleLoginRequest(request, env, deps);
       return null;

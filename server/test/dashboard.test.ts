@@ -233,7 +233,7 @@ describe("Partner dashboard and dashboard-only delivery", () => {
     expect((await loginPage("nl_session=" + "0".repeat(64))).status).toBe(200);
 
     await worker.fetch(formPost("/login", { email: "partner@example.com" }), makeWorkerEnv());
-    const signIn = await worker.fetch(formPost("/auth", { token: linkTokenFrom(mail.sent[0]) }), makeWorkerEnv());
+    const signIn = await worker.fetch(formPost("/auth", { token: linkTokenFrom(mail.sent[mail.sent.length - 1]) }), makeWorkerEnv());
     const cookie = (signIn.headers.get("Set-Cookie") ?? "").split(";")[0];
 
     const signedIn = await loginPage(cookie);
