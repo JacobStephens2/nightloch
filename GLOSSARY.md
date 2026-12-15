@@ -76,6 +76,10 @@ _Avoid_: dismissed, resolved, ignored
 A mark a Partner puts on a finished Episode to say the conversation happened. It records who and when, and the Partner can undo it. The Monitored User can't set it. See ADR 0004.
 _Avoid_: dismissed, resolved, acknowledged
 
+**Email History**:
+Every email Nightloch sent or tried to send in the last 90 days, shown on the Dashboard to Partners and the Monitored User. Sign-in and invitation links are removed before it's stored.
+_Avoid_: outbox, mail log
+
 **Coverage**:
 How much of a period the Mac was awake and sending Heartbeats, explained as asleep or shut down, explained as offline, or silent without explanation.
 _Avoid_: uptime

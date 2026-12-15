@@ -22,7 +22,7 @@ export function htmlPage(title: string, body: string, status = 200, headers: Rec
   th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e5e5e5; vertical-align: top; }
   .muted { color: #6e6e73; } .tag { font-size: 12px; padding: 1px 6px; border-radius: 4px; background: #f0f0f2; }
   .bad { color: #b3261e; } .ok { color: #1e7b34; } .note { background: #f5f5f7; padding: 10px 14px; border-radius: 8px; }
-  form { margin-bottom: 14px; } form.inline { margin: 0; } form.inline button { font-size: 13px; padding: 3px 8px; } .note ul { margin: 6px 0; } details { margin: 8px 0; } summary { cursor: pointer; }
+  form { margin-bottom: 14px; } form.inline { margin: 0; } form.inline button { font-size: 13px; padding: 3px 8px; } .note ul { margin: 6px 0; } details { margin: 8px 0; } summary { cursor: pointer; } pre { white-space: pre-wrap; font: 13px/1.45 ui-monospace, monospace; background: #f5f5f7; padding: 10px; border-radius: 6px; }
   input[type=email], input[type=text] { font: inherit; padding: 6px 8px; width: 280px; } input[type=text] { width: 160px; } button { font: inherit; padding: 6px 14px; }
 </style>
 </head>
