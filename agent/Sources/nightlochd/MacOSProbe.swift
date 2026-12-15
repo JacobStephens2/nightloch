@@ -57,6 +57,7 @@ public final class MacOSProbe: SystemProbe, @unchecked Sendable {
 
         let monitors = MonitorSnapshot(
             everAccountableRunning: everAccountableRunning,
+            everAccountableScreenRecordingGranted: everAccountableScreenRecordingGranted(readScreenCaptureGrants()),
             sipEnabled: sipEnabled,
             userAgentReachable: userAgentReachable,
             nightlochScreenRecordingGranted: screenRecordingGranted
