@@ -127,7 +127,7 @@ function homePage(): Response {
   <div class="grid">
     <div class="card"><h3>Tor</h3><p>Tor running on the Mac, or connections to Tor relays.</p></div>
     <div class="card"><h3>Hidden from screen capture</h3><p>Windows that opt out of screenshots, and copy-protected video.</p></div>
-    <div class="card"><h3>Monitors that stop</h3><p>Your screenshot accountability app stopping, and System Integrity Protection being turned off.</p></div>
+    <div class="card"><h3>Monitors that stop</h3><p>Your screenshot accountability app stopping or losing its Screen Recording permission, and System Integrity Protection being turned off.</p></div>
     <div class="card"><h3>Silence</h3><p>Nightloch going quiet, told apart from sleep, shutdown and lost Wi-Fi. Uninstalls and setting changes are reported too.</p></div>
   </div>
 </div></section>
