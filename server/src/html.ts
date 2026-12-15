@@ -23,7 +23,7 @@ export function htmlPage(title: string, body: string, status = 200, headers: Rec
   .muted { color: #6e6e73; } .tag { font-size: 12px; padding: 1px 6px; border-radius: 4px; background: #f0f0f2; }
   .bad { color: #b3261e; } .ok { color: #1e7b34; } .note { background: #f5f5f7; padding: 10px 14px; border-radius: 8px; }
   form { margin-bottom: 14px; } form.inline { margin: 0; } form.inline button { font-size: 13px; padding: 3px 8px; } .note ul { margin: 6px 0; } details { margin: 8px 0; } summary { cursor: pointer; }
-  input[type=email] { font: inherit; padding: 6px 8px; width: 280px; } button { font: inherit; padding: 6px 14px; }
+  input[type=email], input[type=text] { font: inherit; padding: 6px 8px; width: 280px; } input[type=text] { width: 160px; } button { font: inherit; padding: 6px 14px; }
 </style>
 </head>
 <body>

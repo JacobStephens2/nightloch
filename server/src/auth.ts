@@ -136,9 +136,14 @@ export async function handleAuth(request: Request, env: Env, deps: AuthDeps): Pr
     .first<{ email: string }>();
   if (!row || !(await allowedEmails(env)).includes(row.email)) return invalid;
 
+  return startSession(env, row.email, deps.nowSec);
+}
+
+/** Signs the address in and sends it to the dashboard. */
+export async function startSession(env: Env, email: string, nowSec: number): Promise<Response> {
   const session = randomToken();
   await env.DB.prepare("INSERT INTO sessions (session_hash, email, created_at, expires_at) VALUES (?, ?, ?, ?)")
-    .bind(await sha256Hex(session), row.email, deps.nowSec, deps.nowSec + SESSION_TTL_SECONDS)
+    .bind(await sha256Hex(session), email, nowSec, nowSec + SESSION_TTL_SECONDS)
     .run();
 
   return redirect("/dashboard", { "Set-Cookie": sessionCookie(session, SESSION_TTL_SECONDS) });

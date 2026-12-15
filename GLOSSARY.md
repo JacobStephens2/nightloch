@@ -12,6 +12,10 @@ _Avoid_: user (ambiguous), client, subject
 A person who receives Alerts and Reports about the Monitored User and checks in with them.
 _Avoid_: ally, accountability partner (fine in prose, but the term is Partner), admin
 
+**Invitation**:
+An emailed link the Monitored User sends from the Dashboard to make someone a Partner. Nobody is added until the invitee accepts, and every Partner is told at both steps. See ADR 0005.
+_Avoid_: request, signup
+
 ## What is watched
 
 **Monitor**:

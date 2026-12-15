@@ -3,6 +3,7 @@ import { Delivery, dashboardOnlySignals, SIGNAL_LABELS } from "./delivery";
 import { MONITOR_LABELS } from "./episodes";
 import { LATEST_HEARTBEATS_CTE } from "./heartbeats";
 import { escapeHtml, htmlPage, redirect } from "./html";
+import { handleAcceptInvitation, handleInvite, invitationLanding, renderPartners } from "./invitations";
 import { coverageBetween, formatDurationMinutes } from "./report";
 import { BLIND_SPOTS, Env, EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, MonitorSnapshot } from "./types";
 
@@ -274,6 +275,7 @@ ${other.length > 0 ? `<h2>Other detections</h2>\n${renderEpisodes(other, showMac
 <h2>Coverage</h2>
 <table><tr><th>Mac</th><th>Last Heartbeat</th><th>Last ${COVERAGE_WINDOW_DAYS} days</th><th>Checks</th></tr>${macRows || `<tr><td colspan="4" class="muted">No Heartbeats yet.</td></tr>`}</table>
 <p class="muted">Nightloch can't see: ${escapeHtml(BLIND_SPOTS.join("; "))}.</p>
+${await renderPartners(env, email, nowSec)}
 ${renderFalseAlarms(falseAlarms, showMac)}
 ${deliveryNote(env)}
 <p class="muted">Times are Eastern. An entry closes after ${EPISODE_CLOSE_MINUTES} minutes without a new sighting.${episodes.length === EPISODE_LIMIT ? ` Only ${EPISODE_LIMIT} entries are shown; older false alarms are left out first.` : ""}</p>`
@@ -319,6 +321,12 @@ async function routeDashboardRequest(request: Request, env: Env, deps: AuthDeps)
     }
     case "/dashboard/talked":
       return method === "POST" ? markTalked(request, env, deps.nowSec) : null;
+    case "/dashboard/invite":
+      return method === "POST" ? handleInvite(request, env, deps) : null;
+    case "/invite":
+      if (method === "GET") return invitationLanding(url.searchParams.get("token") ?? "");
+      if (method === "POST") return handleAcceptInvitation(request, env, deps);
+      return null;
     default:
       return null;
   }
