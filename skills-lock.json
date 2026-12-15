@@ -197,14 +197,6 @@
       "source": "mattpocock/skills",
       "sourceType": "github"
     },
-    "sources": {
-      "commit": "167bf510d803e4c4aad8fdba6d381e8c1bf8c104",
-      "computedHash": "4f87612b4f89bd7c8a7eb2c4b2124f190ed2a1cf5381a73f9968475f4d37ec78",
-      "ref": "main",
-      "skillPath": "sources/SKILL.md",
-      "source": "JacobStephens2/private-skills",
-      "sourceType": "github"
-    },
     "tdd": {
       "commit": "26fa27ad68141638ee4bc87a99b37dbca79a13da",
       "computedHash": "bffd3030bb0bf970d839dbff3e643492a45932d2a33e61edc8f193f4f69159a1",

@@ -24,7 +24,7 @@ So the answer is not "buy". But it is also not "build everything". The honest sp
 **Already solved — do not rebuild:**
 - **Heartbeat-gap detection.** Wazuh rule `504` ("Wazuh agent disconnected", level 3, MITRE
   `T1562.001`, default 15-minute threshold) and Elastic Agent's built-in offline alert rules
-  (fixed 5 minutes) genuinely do this server-side today. This is Q1.3's core mechanism,
+  (fixed 5 minutes) genuinely do this server-side today. This is the core mechanism of ADR 0001 (silence is a report),
   finished and open source.
 - **Tor relay identity data.** Onionoo (Tor Project) publishes every running relay's IP and OR
   port as JSON, refreshed daily; ET Open republishes a derived IP feed. No need to collect this.
@@ -47,9 +47,9 @@ execution, (c) reads the health of the other monitors, and (d) heartbeats to a s
 that emails/texts a partner on detection **or on silence**. Items (a) and (d) are the only
 genuinely novel engineering; (b) and (c) are assembly.
 
-**Q1.4 is settled by this research:** Ever Accountable publishes no public API or webhooks, so
-feeding events into its partner reports is not available self-serve. Option (a), a standalone
-companion, is the only buildable path.
+**Integrating with Ever Accountable is ruled out by this research:** Ever Accountable publishes no public API or webhooks, so
+feeding events into its partner reports is not available self-serve. A standalone
+companion is the only buildable path.
 
 ---
 
@@ -221,7 +221,7 @@ It has the **only published heartbeat threshold** of any accountability vendor �
 loose. A device that "has not contacted the server for more than 21 days (or 8 days if using
 iOS)" raises an account-needs-attention notice with "a big button (you can't miss it) inside the
 report" ([device-inactivity-alerts](https://everaccountable.com/blog/device-inactivity-alerts/)).
-21 days is far too slow for a single-evening regression, and the notice appears **inside the
+21 days is far too slow for something that happens in a single evening, and the notice appears **inside the
 partner's report** rather than as an out-of-band alert.
 
 Monitoring is browser-scoped, not network-scoped: coverage is "the most popular browsers on Mac
@@ -234,7 +234,7 @@ article covers VPNs and says only that sharing "works just fine with VPNs" witho
 **No public integration point.** No developer docs, no webhooks. The partnerships page offers
 "highly custom API integrations" and "deep integrations with custom backend software" only as a
 business arrangement ([partnerships](https://everaccountable.com/partnerships/)). This settles
-Q1.4 in favour of a standalone companion.
+the question in favour of a standalone companion.
 
 ### Covenant Eyes / Victory — holds the one useful precedent
 
@@ -522,15 +522,14 @@ detection yourself.
    manual System Settings actions; Canopy admits a factory reset defeats it; Tech Lockdown concedes
    settings may need disabling; Qustodio's answer is to take admin away. **No agent can be made
    tamper-proof against its own admin. The only honest design is to make tampering loudly visible**
-   — which validates Q1.2 (report-only) and makes Q1.3 (silence is a report) the load-bearing
+   — which validates report-only and makes silence-is-a-report (both ADR 0001) the load-bearing
    mechanism.
 6. **Tor bridges.** Not listed in the public Tor directory, so IP-list detection cannot see them.
    Accept and document; mitigate with process/execution signals and the heartbeat.
 7. **Plain-language partner notification as a product shape.** Nothing open-source is built to tell
    a non-technical person, in a sentence, that something happened. Tech Lockdown is the closest and
    is scoped to profile events.
-8. **Other devices, VPN/proxy/DoH, and non-browser capture-hidden windows** remain out of scope per
-   Q1.1(b) and are unaddressed by every candidate here.
+8. **Other devices, VPN/proxy/DoH, and non-browser capture-hidden windows** remain out of Nightloch's scope and are unaddressed by every candidate here.
 
 ### Open items (bot-blocked; need a manual browser pass)
 
