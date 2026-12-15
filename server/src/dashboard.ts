@@ -6,7 +6,7 @@ import { LATEST_HEARTBEATS_CTE } from "./heartbeats";
 import { escapeHtml, htmlPage, redirect } from "./html";
 import { handleAcceptInvitation, handleInvite, invitationLanding, renderPartners } from "./invitations";
 import { coverageBetween, formatDurationMinutes } from "./report";
-import { BLIND_SPOTS, Env, EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, MonitorSnapshot } from "./types";
+import { Env, EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, MonitorSnapshot } from "./types";
 
 const EPISODE_WINDOW_DAYS = 14;
 const COVERAGE_WINDOW_DAYS = 7;
@@ -275,7 +275,6 @@ ${talked.length > 0 ? `<details><summary>Talked about <span class="tag">${talked
 ${other.length > 0 ? `<h2>Other detections</h2>\n${renderEpisodes(other, showMac)}` : ""}
 <h2>Coverage</h2>
 <table><tr><th>Mac</th><th>Last Heartbeat</th><th>Last ${COVERAGE_WINDOW_DAYS} days</th><th>Checks</th></tr>${macRows || `<tr><td colspan="4" class="muted">No Heartbeats yet.</td></tr>`}</table>
-<p class="muted">Nightloch can't see: ${escapeHtml(BLIND_SPOTS.join("; "))}.</p>
 ${await renderPartners(env, email, nowSec)}
 ${renderFalseAlarms(falseAlarms, showMac)}
 ${deliveryNote(env)}
@@ -306,7 +305,11 @@ async function routeDashboardRequest(request: Request, env: Env, deps: AuthDeps)
     case "/":
       return method === "GET" ? redirect("/dashboard") : null;
     case "/login":
-      if (method === "GET") return loginForm();
+      if (method === "GET") {
+        // Someone already signed in has nothing to do here.
+        const email = await currentSessionEmail(request, env, deps.nowSec);
+        return email ? redirect("/dashboard") : loginForm();
+      }
       if (method === "POST") return handleLoginRequest(request, env, deps);
       return null;
     case "/auth":

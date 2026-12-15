@@ -49,7 +49,7 @@ A dead-man's switch held in a Partner's own account. It emails the Partner when 
 _Avoid_: uptime monitor, healthcheck (that's the vendor's name)
 
 **Blind Spot**:
-A known way activity can escape this tool, which every Report states so that a clean Report is never read as proof.
+A known way activity can escape this tool, which every Report states so that a clean Report is never read as proof. The Dashboard doesn't list them, so it doesn't suggest ways around Nightloch.
 _Avoid_: limitation, gap (gap is reserved for Heartbeat Gap)
 
 **Report**:

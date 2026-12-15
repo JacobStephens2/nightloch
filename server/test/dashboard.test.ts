@@ -6,7 +6,8 @@ import detectionTorRelay from "../../contracts/detection-tor-relay.json";
 import heartbeatContract from "../../contracts/heartbeat.json";
 import wakeContract from "../../contracts/wake.json";
 import { signPayload } from "../src/hmac";
-import { Clock, EmailMessage, Env, MailSender } from "../src/types";
+import { escapeHtml } from "../src/html";
+import { BLIND_SPOTS, Clock, EmailMessage, Env, MailSender } from "../src/types";
 import { createWorker } from "../src/worker";
 
 const DASHBOARD_ONLY = "capture_hidden_window,protected_video";
@@ -216,6 +217,42 @@ describe("Partner dashboard and dashboard-only delivery", () => {
     ).text();
     expect(html).toContain("&lt;img src=x onerror=alert(1)&gt;");
     expect(html).not.toContain("<img src=x");
+  });
+
+  it("sends someone already signed in from the sign-in page to the dashboard", async () => {
+    const mail = new FakeMailSender();
+    const worker = createWorker({ clock: new FakeClock(T0), mailSender: mail });
+    const loginPage = (cookie?: string) =>
+      worker.fetch(
+        new Request("https://app.nightloch.com/login", { headers: cookie ? { Cookie: cookie } : {}, redirect: "manual" }),
+        makeWorkerEnv()
+      );
+
+    const signedOut = await loginPage();
+    expect(signedOut.status).toBe(200);
+    expect(await signedOut.text()).toContain('action="/login"');
+    expect((await loginPage("nl_session=" + "0".repeat(64))).status).toBe(200);
+
+    await worker.fetch(formPost("/login", { email: "partner@example.com" }), makeWorkerEnv());
+    const signIn = await worker.fetch(formPost("/auth", { token: linkTokenFrom(mail.sent[mail.sent.length - 1]) }), makeWorkerEnv());
+    const cookie = (signIn.headers.get("Set-Cookie") ?? "").split(";")[0];
+
+    const signedIn = await loginPage(cookie);
+    expect(signedIn.status).toBe(303);
+    expect(signedIn.headers.get("Location")).toBe("/dashboard");
+  });
+
+  it("doesn't list Blind Spots on the dashboard, so it gives no ideas for getting around Nightloch", async () => {
+    const mail = new FakeMailSender();
+    const worker = createWorker({ clock: new FakeClock(T0), mailSender: mail });
+    await worker.fetch(formPost("/login", { email: "partner@example.com" }), makeWorkerEnv());
+    const signIn = await worker.fetch(formPost("/auth", { token: linkTokenFrom(mail.sent[mail.sent.length - 1]) }), makeWorkerEnv());
+    const cookie = (signIn.headers.get("Set-Cookie") ?? "").split(";")[0];
+    const html = await (
+      await worker.fetch(new Request("https://app.nightloch.com/dashboard", { headers: { Cookie: cookie } }), makeWorkerEnv())
+    ).text();
+    expect(html).not.toContain("can't see");
+    for (const spot of BLIND_SPOTS) expect(html).not.toContain(escapeHtml(spot));
   });
 
   it("summarises dashboard-only episodes in the weekly Report as a count, without their details", async () => {
