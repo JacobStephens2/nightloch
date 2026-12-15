@@ -1,4 +1,4 @@
-import { monitoredUserEmail, normalizeEmail } from "./accounts";
+import { FIRST_ACCOUNT_ID, monitoredUserEmail, normalizeEmail } from "./accounts";
 import { sha256Hex } from "./crypto";
 import { dashboardOnlySignals } from "./delivery";
 import { getActivePartnerEmails, sendEmailToRecipients } from "./email";
@@ -36,10 +36,10 @@ async function summarizeSecret(value: string | undefined): Promise<SecretSummary
 }
 
 async function buildConfigSnapshot(db: D1Database, env: Env): Promise<ConfigSnapshot> {
-  const partnerEmails = (await getActivePartnerEmails(db)).slice().sort();
+  const partnerEmails = (await getActivePartnerEmails(db, FIRST_ACCOUNT_ID)).sort();
   return {
     partnerEmails,
-    monitoredUserEmail: await monitoredUserEmail(env),
+    monitoredUserEmail: await monitoredUserEmail(env, FIRST_ACCOUNT_ID),
     heartbeatGapThresholdSeconds: HEARTBEAT_GAP_THRESHOLD_SECONDS,
     episodeCloseThresholdSeconds: EPISODE_CLOSE_THRESHOLD_SECONDS,
     dashboardOnlySignals: dashboardOnlySignals(env),
@@ -151,6 +151,7 @@ export async function checkConfigChanges(
     await sendEmailToRecipients(
       env,
       mailSender,
+      FIRST_ACCOUNT_ID,
       unionRecipients,
       "Accountability check-in needed (server config)",
       body

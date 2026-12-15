@@ -1,3 +1,4 @@
+import { FIRST_ACCOUNT_ID } from "./accounts";
 import { deliveryFor } from "./delivery";
 import { sendAlertEmail } from "./email";
 import { clip, Interval, subtract, totalSeconds } from "./intervals";
@@ -50,9 +51,9 @@ async function offlineIntervals(
   const { results } = await db
     .prepare(
       `SELECT started_at, ended_at FROM offline_periods
-       WHERE mac_name = ? AND started_at < ? AND ended_at > ? AND (agent_started_at <= ? OR agent_started_at >= ?)`
+       WHERE account_id = ? AND mac_name = ? AND started_at < ? AND ended_at > ? AND (agent_started_at <= ? OR agent_started_at >= ?)`
     )
-    .bind(macName, gap[1], gap[0], gap[0], bootedAt ?? gap[1])
+    .bind(FIRST_ACCOUNT_ID, macName, gap[1], gap[0], gap[0], bootedAt ?? gap[1])
     .all<{ started_at: number; ended_at: number }>();
   return results.map((r) => [r.started_at, r.ended_at]);
 }
@@ -100,10 +101,11 @@ export async function recordGap(
 ): Promise<void> {
   const explained = explanation.kind === "offline";
   await env.DB.prepare(
-    `INSERT INTO episodes (mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery, explained)
-     VALUES (?, 'heartbeat_gap', 'No Heartbeats', ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO episodes (account_id, mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery, explained)
+     VALUES (?, ?, 'heartbeat_gap', 'No Heartbeats', ?, ?, ?, ?, ?, ?)`
   )
     .bind(
+      FIRST_ACCOUNT_ID,
       macName,
       explained ? explanation.detail : unexplainedDetail,
       gap[0],
@@ -134,10 +136,10 @@ export async function storeOfflinePeriods(db: D1Database, payload: OfflinePayloa
   // One statement however many periods there are: D1 limits queries per request.
   await db
     .prepare(
-      `INSERT OR REPLACE INTO offline_periods (mac_name, started_at, ended_at, agent_started_at)
-       SELECT ?, json_extract(value, '$[0]'), json_extract(value, '$[1]'), ? FROM json_each(?)`
+      `INSERT OR REPLACE INTO offline_periods (account_id, mac_name, started_at, ended_at, agent_started_at)
+       SELECT ?, ?, json_extract(value, '$[0]'), json_extract(value, '$[1]'), ? FROM json_each(?)`
     )
-    .bind(payload.macName, agentStartedAt, JSON.stringify(rows))
+    .bind(FIRST_ACCOUNT_ID, payload.macName, agentStartedAt, JSON.stringify(rows))
     .run();
   return true;
 }

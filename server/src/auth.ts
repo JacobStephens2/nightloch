@@ -1,23 +1,25 @@
-import { monitoredUserEmail, normalizeEmail } from "./accounts";
+import { accountPath, FIRST_ACCOUNT_ID, monitoredUserEmail, normalizeEmail } from "./accounts";
 import { randomToken, sha256Hex, TOKEN_PATTERN } from "./crypto";
-import { DEFAULT_FROM_EMAIL, getActivePartnerEmails } from "./email";
+import { DEFAULT_FROM_EMAIL } from "./email";
 import { escapeHtml, htmlPage, redirect } from "./html";
 import { Env, MailSender } from "./types";
 
 export const LOGIN_TOKEN_TTL_SECONDS = 15 * 60;
 export const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60;
-const SESSION_COOKIE = "nl_session";
 const LOGIN_TOKEN_TTL_MINUTES = LOGIN_TOKEN_TTL_SECONDS / 60;
 
 export interface AuthDeps {
   nowSec: number;
-  mailSender: MailSender;
+  mailSenderFor: (accountId: number) => MailSender;
 }
 
-function sessionCookie(value: string, maxAgeSeconds: number): string {
-  return `${SESSION_COOKIE}=${value}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}`;
+function sessionCookieName(accountId: number): string {
+  return accountId === FIRST_ACCOUNT_ID ? "nl_session" : `nl_session_${accountId}`;
 }
 
+function sessionCookie(accountId: number, value: string, maxAgeSeconds: number): string {
+  return `${sessionCookieName(accountId)}=${value}; HttpOnly; Secure; SameSite=Lax; Path=${accountPath(accountId, "/")}; Max-Age=${maxAgeSeconds}`;
+}
 
 const EMAIL_PATTERN = /^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/;
 
@@ -26,16 +28,15 @@ export function isValidEmail(email: string): boolean {
   return EMAIL_PATTERN.test(email);
 }
 
-/** Active Partners and the Monitored User may sign in. */
-async function allowedEmails(env: Env): Promise<string[]> {
-  const partners = await getActivePartnerEmails(env.DB);
-  return [...partners.map(normalizeEmail), await monitoredUserEmail(env)].filter((e) => e.length > 0);
+interface SignInAccount {
+  id: number;
+  monitored_user_email: string;
 }
 
-function sessionTokenFrom(request: Request): string | null {
+function sessionTokenFrom(request: Request, accountId: number): string | null {
   for (const part of (request.headers.get("Cookie") ?? "").split(";")) {
     const [name, ...rest] = part.trim().split("=");
-    if (name === SESSION_COOKIE) {
+    if (name === sessionCookieName(accountId)) {
       const value = rest.join("=");
       return TOKEN_PATTERN.test(value) ? value : null;
     }
@@ -43,28 +44,39 @@ function sessionTokenFrom(request: Request): string | null {
   return null;
 }
 
-/** The signed-in email, or null. A Partner removed since sign-in loses access at once. */
-export async function currentSessionEmail(request: Request, env: Env, nowSec: number): Promise<string | null> {
-  const token = sessionTokenFrom(request);
-  if (!token) return null;
-  const row = await env.DB.prepare("SELECT email FROM sessions WHERE session_hash = ? AND expires_at > ?")
-    .bind(await sha256Hex(token), nowSec)
-    .first<{ email: string }>();
-  if (!row) return null;
-  return (await allowedEmails(env)).includes(row.email) ? row.email : null;
+export interface DashboardViewer {
+  accountId: number;
+  email: string;
+  monitoredUserEmail: string;
+  isMonitoredUser: boolean;
+  partnerName: string | null;
 }
 
-/**
- * The signed-in Partner's name, or null for anyone else. The Monitored User is never
- * a Partner here, even if their address is also registered as one (ADR 0004).
- */
-export async function partnerName(env: Env, email: string): Promise<string | null> {
-  const monitored = await monitoredUserEmail(env);
-  if (!monitored || email === monitored) return null;
-  const row = await env.DB.prepare("SELECT name FROM partners WHERE active = 1 AND LOWER(TRIM(email)) = ?")
-    .bind(email)
-    .first<{ name: string }>();
-  return row?.name ?? null;
+async function dashboardViewer(env: Env, accountId: number, email: string): Promise<DashboardViewer | null> {
+  const monitored = await monitoredUserEmail(env, accountId);
+  if (monitored && email === monitored) {
+    // The Monitored User cannot mark an Episode as Talked About, even with a Partner row (ADR 0004).
+    return { accountId, email, monitoredUserEmail: monitored, isMonitoredUser: true, partnerName: null };
+  }
+  const partner = await env.DB.prepare(
+    `SELECT partners.name FROM partners JOIN accounts ON accounts.id = partners.account_id
+     WHERE partners.account_id = ? AND active = 1 AND LOWER(TRIM(email)) = ?
+     ORDER BY is_primary DESC, partners.id LIMIT 1`
+  ).bind(accountId, email).first<{ name: string }>();
+  if (!partner || !email) return null;
+  return { accountId, email, monitoredUserEmail: monitored, isMonitoredUser: false, partnerName: monitored ? partner.name : null };
+}
+
+/** A Partner removed since sign-in loses access to that Account at once. */
+export async function currentViewer(
+  request: Request, env: Env, accountId: number, nowSec: number
+): Promise<DashboardViewer | null> {
+  const token = sessionTokenFrom(request, accountId);
+  if (!token) return null;
+  const row = await env.DB.prepare("SELECT email FROM sessions WHERE session_hash = ? AND account_id = ? AND expires_at > ?")
+    .bind(await sha256Hex(token), accountId, nowSec)
+    .first<{ email: string }>();
+  return row ? dashboardViewer(env, accountId, row.email) : null;
 }
 
 export function loginForm(message = ""): Response {
@@ -84,27 +96,42 @@ export async function handleLoginRequest(request: Request, env: Env, deps: AuthD
   const form = await request.formData();
   const email = normalizeEmail(String(form.get("email") ?? ""));
 
-  if (email && (await allowedEmails(env)).includes(email)) {
-    const token = randomToken();
-    await env.DB.prepare(
-      "INSERT INTO login_tokens (token_hash, email, created_at, expires_at, used_at) VALUES (?, ?, ?, ?, NULL)"
-    )
-      .bind(await sha256Hex(token), email, deps.nowSec, deps.nowSec + LOGIN_TOKEN_TTL_SECONDS)
-      .run();
-
+  if (email) {
+    await monitoredUserEmail(env, FIRST_ACCOUNT_ID);
+    const { results: accounts } = await env.DB.prepare(
+      `SELECT id, monitored_user_email FROM accounts
+       WHERE LOWER(TRIM(monitored_user_email)) = ?1
+          OR EXISTS (SELECT 1 FROM partners WHERE account_id = accounts.id AND active = 1 AND LOWER(TRIM(email)) = ?1)
+       ORDER BY id`
+    ).bind(email).all<SignInAccount>();
     const origin = new URL(request.url).origin;
-    await deps.mailSender.send({
-      from: env.FROM_EMAIL || DEFAULT_FROM_EMAIL,
-      to: [email],
-      cc: [],
-      subject: "Your Nightloch sign-in link",
-      text: `Sign in to the Nightloch dashboard:\n\n${origin}/auth?token=${token}\n\nThe link works once and expires in ${LOGIN_TOKEN_TTL_MINUTES} minutes. If you didn't ask for it, you can ignore this email.`,
-    });
+    for (const account of accounts) {
+      const token = randomToken();
+      await env.DB.prepare(
+        "INSERT INTO login_tokens (token_hash, account_id, email, created_at, expires_at) VALUES (?, ?, ?, ?, ?)"
+      )
+        .bind(await sha256Hex(token), account.id, email, deps.nowSec, deps.nowSec + LOGIN_TOKEN_TTL_SECONDS)
+        .run();
+
+      const monitored = normalizeEmail(account.monitored_user_email);
+      const dashboard = monitored ? `the Nightloch dashboard for ${monitored}` : "the Nightloch dashboard";
+      try {
+        await deps.mailSenderFor(account.id).send({
+          from: env.FROM_EMAIL || DEFAULT_FROM_EMAIL,
+          to: [email],
+          cc: [],
+          subject: "Your Nightloch sign-in link",
+          text: `Sign in to ${dashboard}:\n\n${origin}/auth?token=${token}\n\nThe link works once and expires in ${LOGIN_TOKEN_TTL_MINUTES} minutes. If you didn't ask for it, you can ignore this email.`,
+        });
+      } catch (err) {
+        console.error("could not send a sign-in link", err);
+      }
+    }
   }
 
   // Same response either way, so the form doesn't reveal who is registered.
   return loginForm(
-    `If that address belongs to a Nightloch Partner or the Monitored User, a sign-in link is on its way. It works once, for ${LOGIN_TOKEN_TTL_MINUTES} minutes.`
+    `If that address belongs to a Nightloch Partner or Monitored User, a sign-in link is on its way for each Account. Each link works once, for ${LOGIN_TOKEN_TTL_MINUTES} minutes.`
   );
 }
 
@@ -137,31 +164,32 @@ export async function handleAuth(request: Request, env: Env, deps: AuthDeps): Pr
   const row = await env.DB.prepare(
     `UPDATE login_tokens SET used_at = ?
      WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?
-     RETURNING email`
+     RETURNING account_id, email`
   )
     .bind(deps.nowSec, await sha256Hex(token), deps.nowSec)
-    .first<{ email: string }>();
-  if (!row || !(await allowedEmails(env)).includes(row.email)) return invalid;
+    .first<{ account_id: number; email: string }>();
+  if (!row || !(await dashboardViewer(env, row.account_id, row.email))) return invalid;
 
-  return startSession(env, row.email, deps.nowSec);
+  return startSession(env, row.account_id, row.email, deps.nowSec);
 }
 
 /** Signs the address in and sends it to the dashboard. */
-export async function startSession(env: Env, email: string, nowSec: number): Promise<Response> {
+export async function startSession(env: Env, accountId: number, email: string, nowSec: number): Promise<Response> {
   const session = randomToken();
-  await env.DB.prepare("INSERT INTO sessions (session_hash, email, created_at, expires_at) VALUES (?, ?, ?, ?)")
-    .bind(await sha256Hex(session), email, nowSec, nowSec + SESSION_TTL_SECONDS)
+  await env.DB.prepare("INSERT INTO sessions (session_hash, account_id, email, created_at, expires_at) VALUES (?, ?, ?, ?, ?)")
+    .bind(await sha256Hex(session), accountId, email, nowSec, nowSec + SESSION_TTL_SECONDS)
     .run();
 
-  return redirect("/dashboard", { "Set-Cookie": sessionCookie(session, SESSION_TTL_SECONDS) });
+  return redirect(accountPath(accountId, "/dashboard"), { "Set-Cookie": sessionCookie(accountId, session, SESSION_TTL_SECONDS) });
 }
 
-export async function handleLogout(request: Request, env: Env): Promise<Response> {
-  const token = sessionTokenFrom(request);
+export async function handleLogout(request: Request, env: Env, accountId: number): Promise<Response> {
+  const token = sessionTokenFrom(request, accountId);
   if (token) {
-    await env.DB.prepare("DELETE FROM sessions WHERE session_hash = ?").bind(await sha256Hex(token)).run();
+    await env.DB.prepare("DELETE FROM sessions WHERE session_hash = ? AND account_id = ?").bind(await sha256Hex(token), accountId).run();
   }
-  return redirect("/login", { "Set-Cookie": sessionCookie("", 0) });
+  const login = accountId === FIRST_ACCOUNT_ID ? "/login" : "/login?new=1";
+  return redirect(login, { "Set-Cookie": sessionCookie(accountId, "", 0) });
 }
 
 /** Drop used/expired sign-in links and expired sessions. */

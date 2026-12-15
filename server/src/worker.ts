@@ -1,3 +1,4 @@
+import { FIRST_ACCOUNT_ID } from "./accounts";
 import { checkConfigChanges } from "./config";
 import { pruneAuth } from "./auth";
 import { pruneEmailHistory, RecordingMailSender } from "./emailHistory";
@@ -67,17 +68,17 @@ async function setPowerNotice(
 ): Promise<void> {
   await db
     .prepare(
-      `INSERT INTO power_notices (mac_name, kind, received_at) VALUES (?, ?, ?)
-       ON CONFLICT(mac_name) DO UPDATE SET kind = excluded.kind, received_at = excluded.received_at`
+      `INSERT INTO power_notices (account_id, mac_name, kind, received_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT(account_id, mac_name) DO UPDATE SET kind = excluded.kind, received_at = excluded.received_at`
     )
-    .bind(macName, kind, nowSec)
+    .bind(FIRST_ACCOUNT_ID, macName, kind, nowSec)
     .run();
 }
 
 async function uninstalledSince(db: D1Database, macName: string, sinceSec: number): Promise<boolean> {
   const row = await db
-    .prepare("SELECT 1 FROM uninstall_state WHERE mac_name = ? AND uninstalled_at >= ?")
-    .bind(macName, sinceSec)
+    .prepare("SELECT 1 FROM uninstall_state WHERE account_id = ? AND mac_name = ? AND uninstalled_at >= ?")
+    .bind(FIRST_ACCOUNT_ID, macName, sinceSec)
     .first();
   return row !== null;
 }
@@ -89,15 +90,15 @@ async function uninstalledSince(db: D1Database, macName: string, sinceSec: numbe
  */
 async function unconfirmedSilence(db: D1Database, macName: string, nowSec: number): Promise<number | null> {
   const notice = await db
-    .prepare("SELECT kind FROM power_notices WHERE mac_name = ? AND kind != 'wake'")
-    .bind(macName)
+    .prepare("SELECT kind FROM power_notices WHERE account_id = ? AND mac_name = ? AND kind != 'wake'")
+    .bind(FIRST_ACCOUNT_ID, macName)
     .first();
   if (!notice) {
     return null;
   }
   const last = await db
-    .prepare("SELECT MAX(received_at) AS at FROM heartbeats WHERE mac_name = ?")
-    .bind(macName)
+    .prepare("SELECT MAX(received_at) AS at FROM heartbeats WHERE account_id = ? AND mac_name = ?")
+    .bind(FIRST_ACCOUNT_ID, macName)
     .first<{ at: number | null }>();
   if (!last?.at || nowSec - last.at <= HEARTBEAT_GAP_THRESHOLD_SECONDS) {
     return null;
@@ -107,8 +108,8 @@ async function unconfirmedSilence(db: D1Database, macName: string, nowSec: numbe
 
 export function createWorker(overrides: WorkerOverrides = {}) {
   const getClock = (): Clock => overrides.clock ?? { now: () => new Date() };
-  const getMailSender = (env: Env): MailSender =>
-    new RecordingMailSender(env.DB, overrides.mailSender ?? new ResendMailSender(env.RESEND_API_KEY), getClock());
+  const getMailSender = (env: Env, accountId: number): MailSender =>
+    new RecordingMailSender(env.DB, overrides.mailSender ?? new ResendMailSender(env.RESEND_API_KEY), getClock(), accountId);
   const getFetcher = (): OnionooFetcher => overrides.onionooFetcher ?? defaultOnionooFetcher;
 
   return {
@@ -120,7 +121,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       if (url.hostname === SITE_HOST) {
         return handleSiteRequest(request, env, {
           nowSec: Math.floor(getClock().now().getTime() / 1000),
-          mailSender: getMailSender(env),
+          mailSender: getMailSender(env, FIRST_ACCOUNT_ID),
         });
       }
       if (request.method === "GET" && url.pathname === "/health") {
@@ -129,7 +130,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
 
       const dashboardResponse = await handleDashboardRequest(request, env, {
         nowSec: Math.floor(getClock().now().getTime() / 1000),
-        mailSender: getMailSender(env),
+        mailSenderFor: (accountId) => getMailSender(env, accountId),
       });
       if (dashboardResponse) {
         return dashboardResponse;
@@ -146,7 +147,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         return jsonResponse({ error: auth.reason }, 401);
       }
 
-      const mailSender = getMailSender(env);
+      const mailSender = getMailSender(env, FIRST_ACCOUNT_ID);
 
       if (url.pathname === "/v1/heartbeat") {
         let payload: HeartbeatPayload;
@@ -160,9 +161,9 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         }
 
         const existingGap = await env.DB.prepare(
-          "SELECT alert_sent_at, gap_started_at FROM gap_state WHERE mac_name = ?"
+          "SELECT alert_sent_at, gap_started_at FROM gap_state WHERE account_id = ? AND mac_name = ?"
         )
-          .bind(payload.macName)
+          .bind(FIRST_ACCOUNT_ID, payload.macName)
           .first<{ alert_sent_at: number | null; gap_started_at: number | null }>();
         const unconfirmedSince = existingGap?.alert_sent_at
           ? null
@@ -170,10 +171,11 @@ export function createWorker(overrides: WorkerOverrides = {}) {
 
         await env.DB.prepare(
           `INSERT INTO heartbeats
-           (mac_name, serial, uptime_seconds, received_at, monitors_json, relay_list_version, active_detections_json)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`
+           (account_id, mac_name, serial, uptime_seconds, received_at, monitors_json, relay_list_version, active_detections_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
         )
           .bind(
+            FIRST_ACCOUNT_ID,
             payload.macName,
             payload.serial,
             payload.uptimeSeconds,
@@ -184,18 +186,18 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           )
           .run();
 
-        await env.DB.prepare("DELETE FROM uninstall_state WHERE mac_name = ?")
-          .bind(payload.macName)
+        await env.DB.prepare("DELETE FROM uninstall_state WHERE account_id = ? AND mac_name = ?")
+          .bind(FIRST_ACCOUNT_ID, payload.macName)
           .run();
-        await env.DB.prepare("DELETE FROM power_notices WHERE mac_name = ?")
-          .bind(payload.macName)
+        await env.DB.prepare("DELETE FROM power_notices WHERE account_id = ? AND mac_name = ?")
+          .bind(FIRST_ACCOUNT_ID, payload.macName)
           .run();
 
         if (existingGap?.alert_sent_at) {
           const gapStart = existingGap.gap_started_at ?? existingGap.alert_sent_at;
           const durationSec = Math.max(0, nowSec - gapStart);
-          await env.DB.prepare("DELETE FROM gap_state WHERE mac_name = ?")
-            .bind(payload.macName)
+          await env.DB.prepare("DELETE FROM gap_state WHERE account_id = ? AND mac_name = ?")
+            .bind(FIRST_ACCOUNT_ID, payload.macName)
             .run();
           const explanation = await explainGap(env.DB, payload.macName, [gapStart, nowSec], []);
           await recordGap(
@@ -354,9 +356,9 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         }
 
         const lastHb = await env.DB.prepare(
-          "SELECT MAX(received_at) AS last_received_at FROM heartbeats WHERE mac_name = ?"
+          "SELECT MAX(received_at) AS last_received_at FROM heartbeats WHERE account_id = ? AND mac_name = ?"
         )
-          .bind(payload.macName)
+          .bind(FIRST_ACCOUNT_ID, payload.macName)
           .first<{ last_received_at: number | null }>();
 
         const gapStart = lastHb?.last_received_at ?? nowSec;
@@ -388,8 +390,8 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         // The silence up to now is settled, so any new gap counts from this wake.
         // Without this, a cron run before the next Heartbeat sees the whole sleep as a gap.
         await setPowerNotice(env.DB, payload.macName, "wake", nowSec);
-        await env.DB.prepare("DELETE FROM gap_state WHERE mac_name = ?")
-          .bind(payload.macName)
+        await env.DB.prepare("DELETE FROM gap_state WHERE account_id = ? AND mac_name = ?")
+          .bind(FIRST_ACCOUNT_ID, payload.macName)
           .run();
 
         return jsonResponse({ ok: true, covered });
@@ -407,19 +409,19 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         }
 
         await env.DB.prepare(
-          `INSERT INTO uninstall_state (mac_name, uninstalled_at) VALUES (?, ?)
-           ON CONFLICT(mac_name) DO UPDATE SET uninstalled_at = excluded.uninstalled_at`
+          `INSERT INTO uninstall_state (account_id, mac_name, uninstalled_at) VALUES (?, ?, ?)
+           ON CONFLICT(account_id, mac_name) DO UPDATE SET uninstalled_at = excluded.uninstalled_at`
         )
-          .bind(payload.macName, nowSec)
+          .bind(FIRST_ACCOUNT_ID, payload.macName, nowSec)
           .run();
 
         const openGap = await env.DB.prepare(
-          "SELECT gap_started_at FROM gap_state WHERE mac_name = ? AND gap_started_at IS NOT NULL"
+          "SELECT gap_started_at FROM gap_state WHERE account_id = ? AND mac_name = ? AND gap_started_at IS NOT NULL"
         )
-          .bind(payload.macName)
+          .bind(FIRST_ACCOUNT_ID, payload.macName)
           .first<{ gap_started_at: number }>();
-        await env.DB.prepare("DELETE FROM gap_state WHERE mac_name = ?")
-          .bind(payload.macName)
+        await env.DB.prepare("DELETE FROM gap_state WHERE account_id = ? AND mac_name = ?")
+          .bind(FIRST_ACCOUNT_ID, payload.macName)
           .run();
         if (openGap) {
           await recordGap(env, payload.macName, [openGap.gap_started_at, nowSec], "Heartbeats stopped, then Nightloch was uninstalled");
@@ -442,7 +444,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
     async scheduled(_event: ScheduledController, env: Env): Promise<void> {
       const nowDate = getClock().now();
       const nowSec = Math.floor(nowDate.getTime() / 1000);
-      const mailSender = getMailSender(env);
+      const mailSender = getMailSender(env, FIRST_ACCOUNT_ID);
 
       // 1. Alert on server config changes (Issue #6)
       await checkConfigChanges(env.DB, env, mailSender, nowSec);
@@ -453,7 +455,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       // 3. Check Heartbeat Gaps (> 10 minutes since last heartbeat per Mac)
       const { results: latestRows } = await env.DB.prepare(
         `${LATEST_HEARTBEATS_CTE} SELECT mac_name, received_at AS last_received_at FROM latest`
-      ).all<{ mac_name: string; last_received_at: number }>();
+      ).bind(FIRST_ACCOUNT_ID).all<{ mac_name: string; last_received_at: number }>();
 
       for (const row of latestRows) {
         if (nowSec - row.last_received_at <= HEARTBEAT_GAP_THRESHOLD_SECONDS) {
@@ -465,9 +467,9 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         }
 
         const notice = await env.DB.prepare(
-          "SELECT kind, received_at FROM power_notices WHERE mac_name = ?"
+          "SELECT kind, received_at FROM power_notices WHERE account_id = ? AND mac_name = ?"
         )
-          .bind(row.mac_name)
+          .bind(FIRST_ACCOUNT_ID, row.mac_name)
           .first<{ kind: string; received_at: number }>();
         let silentSince = row.last_received_at;
         if (notice && notice.received_at >= row.last_received_at) {
@@ -481,9 +483,9 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         }
 
         const existingGap = await env.DB.prepare(
-          "SELECT alert_sent_at FROM gap_state WHERE mac_name = ?"
+          "SELECT alert_sent_at FROM gap_state WHERE account_id = ? AND mac_name = ?"
         )
-          .bind(row.mac_name)
+          .bind(FIRST_ACCOUNT_ID, row.mac_name)
           .first<{ alert_sent_at: number | null }>();
         if (existingGap?.alert_sent_at) {
           continue;
@@ -492,12 +494,12 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         // Record the alert before sending it: if D1 rejects the write (e.g. the
         // daily write limit), no email goes out, rather than one every minute.
         await env.DB.prepare(
-          `INSERT INTO gap_state (mac_name, alert_sent_at, gap_started_at) VALUES (?, ?, ?)
-           ON CONFLICT(mac_name) DO UPDATE SET
+          `INSERT INTO gap_state (account_id, mac_name, alert_sent_at, gap_started_at) VALUES (?, ?, ?, ?)
+           ON CONFLICT(account_id, mac_name) DO UPDATE SET
              alert_sent_at = excluded.alert_sent_at,
              gap_started_at = excluded.gap_started_at`
         )
-          .bind(row.mac_name, nowSec, silentSince)
+          .bind(FIRST_ACCOUNT_ID, row.mac_name, nowSec, silentSince)
           .run();
         const minutesSilent = Math.floor((nowSec - silentSince) / 60);
         await sendGapAlert(

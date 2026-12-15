@@ -1,3 +1,4 @@
+import { FIRST_ACCOUNT_ID } from "./accounts";
 import { Delivery } from "./delivery";
 import { EPISODE_CLOSE_THRESHOLD_SECONDS, MonitorSnapshot } from "./types";
 
@@ -39,10 +40,10 @@ export async function recordSighting(
   const existing = await db
     .prepare(
       `SELECT id FROM episodes
-       WHERE mac_name = ? AND signal = ? AND subject = ? AND ended_at IS NULL
+       WHERE account_id = ? AND mac_name = ? AND signal = ? AND subject = ? AND ended_at IS NULL
        ORDER BY started_at DESC LIMIT 1`
     )
-    .bind(macName, signal, subject)
+    .bind(FIRST_ACCOUNT_ID, macName, signal, subject)
     .first<{ id: number }>();
 
   if (existing) {
@@ -60,10 +61,10 @@ export async function recordSighting(
 
   await db
     .prepare(
-      `INSERT INTO episodes (mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery)
-       VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`
+      `INSERT INTO episodes (account_id, mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery)
+       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)`
     )
-    .bind(macName, signal, subject, detail, nowSec, nowSec, delivery)
+    .bind(FIRST_ACCOUNT_ID, macName, signal, subject, detail, nowSec, nowSec, delivery)
     .run();
   return { opened: true };
 }
@@ -89,23 +90,24 @@ export async function recordLateSighting(
            ended_at = MAX(ended_at, ?1), detail = COALESCE(detail, ?2)
        WHERE id = (
          SELECT id FROM episodes
-         WHERE mac_name = ?3 AND signal = ?4 AND subject = ?5
+         WHERE account_id = ?7 AND mac_name = ?3 AND signal = ?4 AND subject = ?5
            AND talked_at IS NULL AND false_alarm IS NULL
            AND started_at <= ?1 + ?6 AND last_seen_at >= ?1 - ?6
          ORDER BY started_at LIMIT 1
        )`
     )
-    .bind(seenAt, detail, macName, signal, subject, EPISODE_CLOSE_THRESHOLD_SECONDS)
+    .bind(seenAt, detail, macName, signal, subject, EPISODE_CLOSE_THRESHOLD_SECONDS, FIRST_ACCOUNT_ID)
     .run();
   if ((joined.meta.changes ?? 0) > 0) {
     return { opened: false };
   }
   await db
     .prepare(
-      `INSERT INTO episodes (mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7)`
+      `INSERT INTO episodes (account_id, mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8)`
     )
     .bind(
+      FIRST_ACCOUNT_ID,
       macName,
       signal,
       subject,
@@ -134,9 +136,9 @@ export async function recordHealthTransition(
   await db
     .prepare(
       `UPDATE episodes SET last_seen_at = ?, ended_at = ?
-       WHERE mac_name = ? AND signal = ? AND subject = ? AND ended_at IS NULL`
+       WHERE account_id = ? AND mac_name = ? AND signal = ? AND subject = ? AND ended_at IS NULL`
     )
-    .bind(nowSec, nowSec, macName, signal, transition.label)
+    .bind(nowSec, nowSec, FIRST_ACCOUNT_ID, macName, signal, transition.label)
     .run();
 }
 
@@ -147,9 +149,9 @@ export async function closeStaleEpisodes(db: D1Database, nowSec: number): Promis
     .prepare(
       `UPDATE episodes
        SET ended_at = last_seen_at
-       WHERE ended_at IS NULL AND last_seen_at < ? AND signal NOT IN ('nightloch_health', 'monitor_down')`
+       WHERE account_id = ? AND ended_at IS NULL AND last_seen_at < ? AND signal NOT IN ('nightloch_health', 'monitor_down')`
     )
-    .bind(cutoff)
+    .bind(FIRST_ACCOUNT_ID, cutoff)
     .run();
   return result.meta.changes ?? 0;
 }
@@ -166,8 +168,8 @@ export async function processMonitorTransitions(
   for (const key of keys) {
     const reported = monitors[key] !== undefined && monitors[key] !== null;
     const existing = await db
-      .prepare("SELECT is_healthy FROM monitor_states WHERE mac_name = ? AND monitor_key = ?")
-      .bind(macName, key)
+      .prepare("SELECT is_healthy FROM monitor_states WHERE account_id = ? AND mac_name = ? AND monitor_key = ?")
+      .bind(FIRST_ACCOUNT_ID, macName, key)
       .first<{ is_healthy: number }>();
     // Never checked yet (e.g. no Full Disk Access): nothing to say. A check that used to
     // report and now can't counts as failing, so it can't be silenced by blinding it.
@@ -179,9 +181,9 @@ export async function processMonitorTransitions(
     if (!existing) {
       await db
         .prepare(
-          "INSERT INTO monitor_states (mac_name, monitor_key, is_healthy, changed_at) VALUES (?, ?, ?, ?)"
+          "INSERT INTO monitor_states (account_id, mac_name, monitor_key, is_healthy, changed_at) VALUES (?, ?, ?, ?, ?)"
         )
-        .bind(macName, key, currentHealthy ? 1 : 0, nowSec)
+        .bind(FIRST_ACCOUNT_ID, macName, key, currentHealthy ? 1 : 0, nowSec)
         .run();
       if (!currentHealthy) {
         transitions.push({ monitorKey: key, isHealthy: false, label: MONITOR_LABELS[key] });
@@ -193,9 +195,9 @@ export async function processMonitorTransitions(
     if (wasHealthy !== currentHealthy) {
       await db
         .prepare(
-          "UPDATE monitor_states SET is_healthy = ?, changed_at = ? WHERE mac_name = ? AND monitor_key = ?"
+          "UPDATE monitor_states SET is_healthy = ?, changed_at = ? WHERE account_id = ? AND mac_name = ? AND monitor_key = ?"
         )
-        .bind(currentHealthy ? 1 : 0, nowSec, macName, key)
+        .bind(currentHealthy ? 1 : 0, nowSec, FIRST_ACCOUNT_ID, macName, key)
         .run();
       transitions.push({
         monitorKey: key,

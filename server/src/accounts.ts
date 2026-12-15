@@ -7,31 +7,36 @@ export function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
 }
 
-/** The Account every row belongs to until there is more than one (ADR 0006). */
+/** The original Account, still used by the Mac endpoints and scheduled reports. */
 export const FIRST_ACCOUNT_ID = 1;
+
+/** Preserve existing Account #1 URLs. Other Accounts have independent Dashboards. */
+export function accountPath(accountId: number, path: string): string {
+  return accountId === FIRST_ACCOUNT_ID ? path : `/accounts/${accountId}${path}`;
+}
 
 /**
  * The Monitored User's address, from their Account. Account #1 starts empty and is filled
  * from the single-user server's MONITORED_USER_EMAIL secret on first use, so the real
  * address stays out of the repo and the secret can be removed afterwards.
  */
-export async function monitoredUserEmail(env: Env): Promise<string> {
-  const row = await env.DB.prepare("SELECT monitored_user_email FROM accounts WHERE id = ?")
-    .bind(FIRST_ACCOUNT_ID)
-    .first<{ monitored_user_email: string }>();
+export async function monitoredUserEmail(env: Env, accountId: number): Promise<string> {
+  const lookup = env.DB.prepare("SELECT monitored_user_email FROM accounts WHERE id = ?").bind(accountId);
+  const row = await lookup.first<{ monitored_user_email: string }>();
   const stored = normalizeEmail(row?.monitored_user_email ?? "");
-  if (stored) return stored;
+  if (stored || !row || accountId !== FIRST_ACCOUNT_ID) return stored;
   const fromSecret = normalizeEmail(env.MONITORED_USER_EMAIL || "");
-  if (fromSecret && row) {
-    await env.DB.prepare("UPDATE accounts SET monitored_user_email = ? WHERE id = ? AND monitored_user_email = ''")
-      .bind(fromSecret, FIRST_ACCOUNT_ID)
-      .run();
-  }
-  return fromSecret;
+  if (!fromSecret) return "";
+  const seeded = await env.DB.prepare(
+    "UPDATE accounts SET monitored_user_email = ? WHERE id = ? AND monitored_user_email = '' RETURNING monitored_user_email"
+  ).bind(fromSecret, accountId).first<{ monitored_user_email: string }>();
+  return seeded ? fromSecret : normalizeEmail(
+    (await lookup.first<{ monitored_user_email: string }>())?.monitored_user_email ?? ""
+  );
 }
 
 /** Who runs the service and receives Access Requests: the Operator, or until one is set, Account #1's Monitored User. */
 export async function operatorEmail(env: Env): Promise<string> {
-  return normalizeEmail(env.OPERATOR_EMAIL || "") || (await monitoredUserEmail(env));
+  return normalizeEmail(env.OPERATOR_EMAIL || "") || (await monitoredUserEmail(env, FIRST_ACCOUNT_ID));
 }
 

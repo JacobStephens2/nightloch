@@ -1,3 +1,4 @@
+import { FIRST_ACCOUNT_ID } from "./accounts";
 import { DASHBOARD_URL, Delivery } from "./delivery";
 import { getActivePartnerEmails, sendEmailToRecipients } from "./email";
 import { Interval } from "./intervals";
@@ -30,12 +31,12 @@ export async function addCoverage(
     const minutes = Math.max(1, Math.round(seconds / 60));
     await db
       .prepare(
-        `INSERT INTO coverage_rollups (mac_name, hour_start, ${bucket})
-         VALUES (?, ?, ?)
-         ON CONFLICT(mac_name, hour_start) DO UPDATE SET
+        `INSERT INTO coverage_rollups (account_id, mac_name, hour_start, ${bucket})
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(account_id, mac_name, hour_start) DO UPDATE SET
            ${bucket} = MIN(60, coverage_rollups.${bucket} + excluded.${bucket})`
       )
-      .bind(macName, hourStart, minutes)
+      .bind(FIRST_ACCOUNT_ID, macName, hourStart, minutes)
       .run();
   }
 }
@@ -49,7 +50,7 @@ export interface Coverage {
 }
 
 /** Coverage per Mac. Includes Heartbeat Gaps still open, which aren't in the rollups yet. */
-export async function coverageBetween(db: D1Database, startSec: number, endSec: number): Promise<Coverage[]> {
+export async function coverageBetween(db: D1Database, accountId: number, startSec: number, endSec: number): Promise<Coverage[]> {
   const { results: rows } = await db
     .prepare(
       `SELECT mac_name,
@@ -58,13 +59,14 @@ export async function coverageBetween(db: D1Database, startSec: number, endSec: 
               COALESCE(SUM(offline_minutes), 0) AS offline_m,
               COALESCE(SUM(unexplained_gap_minutes), 0) AS gap_m
        FROM coverage_rollups
-       WHERE hour_start >= ? AND hour_start <= ?
+       WHERE account_id = ? AND hour_start >= ? AND hour_start <= ?
        GROUP BY mac_name`
     )
-    .bind(Math.floor(startSec / 3600) * 3600, endSec)
+    .bind(accountId, Math.floor(startSec / 3600) * 3600, endSec)
     .all<Coverage>();
   const { results: openGaps } = await db
-    .prepare("SELECT mac_name, gap_started_at FROM gap_state WHERE gap_started_at IS NOT NULL")
+    .prepare("SELECT mac_name, gap_started_at FROM gap_state WHERE account_id = ? AND gap_started_at IS NOT NULL")
+    .bind(accountId)
     .all<{ mac_name: string; gap_started_at: number }>();
 
   for (const gap of openGaps) {
@@ -95,22 +97,22 @@ export async function rollupAndPrune(db: D1Database, nowSec: number): Promise<vo
               CAST(received_at / 3600 AS INTEGER) * 3600 AS hour_start,
               MIN(60, COUNT(*)) AS mins
        FROM heartbeats
-       WHERE received_at >= ? OR received_at < ?
+       WHERE account_id = ? AND (received_at >= ? OR received_at < ?)
        GROUP BY +mac_name, hour_start` // The + keeps SQLite from walking the whole mac_name index.
     )
-    .bind(windowStart, fourteenDaysAgo)
+    .bind(FIRST_ACCOUNT_ID, windowStart, fourteenDaysAgo)
     .all<{ mac_name: string; hour_start: number; mins: number }>();
 
   for (const row of hourlyRows) {
     await db
       .prepare(
-        `INSERT INTO coverage_rollups (mac_name, hour_start, awake_minutes)
-         VALUES (?, ?, ?)
-         ON CONFLICT(mac_name, hour_start) DO UPDATE SET
+        `INSERT INTO coverage_rollups (account_id, mac_name, hour_start, awake_minutes)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(account_id, mac_name, hour_start) DO UPDATE SET
            awake_minutes = excluded.awake_minutes
          WHERE excluded.awake_minutes > coverage_rollups.awake_minutes`
       )
-      .bind(row.mac_name, row.hour_start, row.mins)
+      .bind(FIRST_ACCOUNT_ID, row.mac_name, row.hour_start, row.mins)
       .run();
   }
 
@@ -182,7 +184,7 @@ export async function maybeSendWeeklyReport(
     return false;
   }
 
-  const recipients = await getActivePartnerEmails(db);
+  const recipients = await getActivePartnerEmails(db, FIRST_ACCOUNT_ID);
   if (recipients.length === 0) {
     return false;
   }
@@ -197,10 +199,10 @@ export async function maybeSendWeeklyReport(
     .prepare(
       `SELECT mac_name, signal, subject, started_at, last_seen_at, ended_at, delivery
        FROM episodes
-       WHERE started_at <= ? AND (ended_at IS NULL OR ended_at >= ?)
+       WHERE account_id = ? AND started_at <= ? AND (ended_at IS NULL OR ended_at >= ?)
        ORDER BY started_at ASC`
     )
-    .bind(weekEndSec, weekStartSec)
+    .bind(FIRST_ACCOUNT_ID, weekEndSec, weekStartSec)
     .all<{
       mac_name: string;
       signal: string;
@@ -216,10 +218,11 @@ export async function maybeSendWeeklyReport(
   const emailedEpisodes = episodes.filter((ep) => ep.delivery !== "dashboard");
   const dashboardOnlyCount = episodes.length - emailedEpisodes.length;
 
-  const coverageRows = await coverageBetween(db, weekStartSec, weekEndSec);
+  const coverageRows = await coverageBetween(db, FIRST_ACCOUNT_ID, weekStartSec, weekEndSec);
 
   const { results: monitors } = await db
-    .prepare("SELECT mac_name, monitor_key, is_healthy FROM monitor_states ORDER BY mac_name, monitor_key")
+    .prepare("SELECT mac_name, monitor_key, is_healthy FROM monitor_states WHERE account_id = ? ORDER BY mac_name, monitor_key")
+    .bind(FIRST_ACCOUNT_ID)
     .all<{ mac_name: string; monitor_key: string; is_healthy: number }>();
 
   const episodeLines =
@@ -272,6 +275,7 @@ export async function maybeSendWeeklyReport(
   await sendEmailToRecipients(
     env,
     mailSender,
+    FIRST_ACCOUNT_ID,
     recipients,
     `Weekly Accountability Report (${ny.weekKey})`,
     body

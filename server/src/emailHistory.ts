@@ -1,3 +1,4 @@
+import { accountPath } from "./accounts";
 import { escapeHtml, htmlPage } from "./html";
 import { Clock, EmailMessage, MailSender } from "./types";
 
@@ -23,7 +24,8 @@ export class RecordingMailSender implements MailSender {
   constructor(
     private readonly db: D1Database,
     private readonly inner: MailSender,
-    private readonly clock: Clock
+    private readonly clock: Clock,
+    private readonly accountId: number
   ) {}
 
   async send(message: EmailMessage): Promise<void> {
@@ -42,8 +44,9 @@ export class RecordingMailSender implements MailSender {
   private async record(message: EmailMessage, error: string | null): Promise<void> {
     try {
       await this.db
-        .prepare("INSERT INTO sent_emails (sent_at, to_json, cc_json, subject, text, error) VALUES (?, ?, ?, ?, ?, ?)")
+        .prepare("INSERT INTO sent_emails (account_id, sent_at, to_json, cc_json, subject, text, error) VALUES (?, ?, ?, ?, ?, ?, ?)")
         .bind(
+          this.accountId,
           Math.floor(this.clock.now().getTime() / 1000),
           JSON.stringify(message.to),
           JSON.stringify(message.cc),
@@ -79,11 +82,15 @@ function addresses(json: string): string {
   }
 }
 
-export async function renderEmailHistory(db: D1Database, formatTime: (epochSec: number) => string): Promise<Response> {
+export async function renderEmailHistory(
+  db: D1Database, accountId: number, formatTime: (epochSec: number) => string
+): Promise<Response> {
   const { results } = await db
     .prepare(
-      `SELECT sent_at, to_json, cc_json, subject, text, error FROM sent_emails ORDER BY sent_at DESC, id DESC LIMIT ${EMAIL_HISTORY_LIMIT}`
+      `SELECT sent_at, to_json, cc_json, subject, text, error FROM sent_emails
+       WHERE account_id = ? ORDER BY sent_at DESC, id DESC LIMIT ${EMAIL_HISTORY_LIMIT}`
     )
+    .bind(accountId)
     .all<SentEmailRow>();
 
   const items = results
@@ -101,7 +108,7 @@ export async function renderEmailHistory(db: D1Database, formatTime: (epochSec: 
   return htmlPage(
     "Emails",
     `<h1>Emails sent</h1>
-<p><a href="/dashboard">Back to the dashboard</a></p>
+<p><a href="${accountPath(accountId, "/dashboard")}">Back to the dashboard</a></p>
 <p class="muted">Every email Nightloch sent or tried to send in the last ${EMAIL_HISTORY_DAYS} days, newest first${results.length === EMAIL_HISTORY_LIMIT ? ` (the latest ${EMAIL_HISTORY_LIMIT})` : ""}. Sign-in and invitation links are removed. Times are Eastern.</p>
 ${items || `<p class="muted">No emails yet.</p>`}`
   );
