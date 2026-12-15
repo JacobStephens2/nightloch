@@ -57,6 +57,16 @@ function setup() {
   return { clock, get, mail, request };
 }
 
+async function textAt(response: Response, selector: string): Promise<string> {
+  let text = "";
+  await new HTMLRewriter().on(selector, {
+    text(chunk) {
+      text += chunk.text;
+    },
+  }).transform(response).text();
+  return text.trim();
+}
+
 describe("nightloch.com", () => {
   beforeAll(async () => {
     await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
@@ -82,11 +92,11 @@ describe("nightloch.com", () => {
     const privacy = await get("https://nightloch.com/privacy");
     expect(privacy.status).toBe(200);
     expect(privacy.headers.get("Content-Type")).toContain("text/html");
-    expect(await privacy.text()).toContain("<h1>Privacy</h1>");
+    expect(await textAt(privacy, "main h1")).toBe("Privacy");
 
-    const home = await (await get("https://nightloch.com/")).text();
-    expect(home.match(/<footer\b[\s\S]*?<\/footer>/)?.[0]).toContain('<a href="/privacy">Privacy</a>');
-    expect(home.match(/<form\b[^>]*action="\/request-access"[\s\S]*?<\/form>/)?.[0]).toContain('<a href="/privacy">Privacy</a>');
+    const home = await get("https://nightloch.com/");
+    expect(await textAt(home.clone(), 'footer a[href="/privacy"]')).toBe("Privacy");
+    expect(await textAt(home, 'form[action="/request-access"] a[href="/privacy"]')).toBe("Privacy");
   });
 
   it("shows what a Partner receives and pictures the idea, with text alternatives", async () => {

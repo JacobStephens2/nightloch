@@ -1,8 +1,10 @@
 import { normalizeEmail, operatorEmail } from "./accounts";
 import { isValidEmail } from "./auth";
 import { DEFAULT_FROM_EMAIL } from "./email";
+import { EMAIL_HISTORY_DAYS } from "./emailHistory";
 import { escapeHtml, htmlResponse } from "./html";
 import { MAX_NAME_LENGTH } from "./invitations";
+import { HEARTBEAT_RETENTION_DAYS, REPORT_HISTORY_DAYS } from "./report";
 import { Env, MailSender } from "./types";
 
 /** The public site at nightloch.com: what Nightloch is, and a way to ask for access. */
@@ -275,7 +277,7 @@ function privacyPage(): Response {
   <h2>Who can see it</h2>
   <p>The Operator runs the hosted Nightloch server on Cloudflare and receives Access Requests by email. For other Accounts, the Operator's support view shows each Mac's last Heartbeat and Nightloch version. The Operator could read the database directly and has chosen not to build a way to view other Accounts' Episodes, Reports, or Email History through Nightloch.</p>
   <h2>Retention and deletion</h2>
-  <p>The server keeps Access Requests and Email History for 90 days, raw Heartbeats for 14 days, and hourly Coverage and finished Episodes for one year.</p>
+  <p>The server keeps Access Requests for ${ACCESS_REQUEST_DAYS} days, Email History for ${EMAIL_HISTORY_DAYS} days, raw Heartbeats for ${HEARTBEAT_RETENTION_DAYS} days, and hourly Coverage and finished Episodes for ${REPORT_HISTORY_DAYS} days.</p>
   <p>Asking to remove a Mac or delete your Account starts a 7-day Departure. Nightloch emails your Partners right away, the Mac keeps reporting, and you can cancel during those 7 days. When the Departure completes, Nightloch removes the Mac or deletes your Account's data from the service.</p>
 </div></section>`
   );
