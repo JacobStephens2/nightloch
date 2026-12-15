@@ -1,8 +1,8 @@
-import { FIRST_ACCOUNT_ID } from "./accounts";
+import { accountPath, FIRST_ACCOUNT_ID } from "./accounts";
 import { DASHBOARD_URL, Delivery } from "./delivery";
-import { getActivePartnerEmails, sendEmailToRecipients } from "./email";
+import { AccountMailSender, MailSenderForAccount } from "./email";
 import { Interval } from "./intervals";
-import { BLIND_SPOTS, Env, MailSender } from "./types";
+import { BLIND_SPOTS } from "./types";
 
 export type CoverageBucket =
   | "awake_minutes"
@@ -93,15 +93,15 @@ export async function rollupAndPrune(db: D1Database, nowSec: number): Promise<vo
   const windowStart = Math.floor((nowSec - ROLLUP_WINDOW_SECONDS) / 3600) * 3600;
   const { results: hourlyRows } = await db
     .prepare(
-      `SELECT mac_name,
+      `SELECT account_id, mac_name,
               CAST(received_at / 3600 AS INTEGER) * 3600 AS hour_start,
               MIN(60, COUNT(*)) AS mins
        FROM heartbeats
-       WHERE account_id = ? AND (received_at >= ? OR received_at < ?)
-       GROUP BY +mac_name, hour_start` // The + keeps SQLite from walking the whole mac_name index.
+       WHERE received_at >= ? OR received_at < ?
+       GROUP BY +account_id, +mac_name, hour_start` // Group the timestamp-index results instead of walking every Account's Heartbeats.
     )
-    .bind(FIRST_ACCOUNT_ID, windowStart, fourteenDaysAgo)
-    .all<{ mac_name: string; hour_start: number; mins: number }>();
+    .bind(windowStart, fourteenDaysAgo)
+    .all<{ account_id: number; mac_name: string; hour_start: number; mins: number }>();
 
   for (const row of hourlyRows) {
     await db
@@ -112,7 +112,7 @@ export async function rollupAndPrune(db: D1Database, nowSec: number): Promise<vo
            awake_minutes = excluded.awake_minutes
          WHERE excluded.awake_minutes > coverage_rollups.awake_minutes`
       )
-      .bind(FIRST_ACCOUNT_ID, row.mac_name, row.hour_start, row.mins)
+      .bind(row.account_id, row.mac_name, row.hour_start, row.mins)
       .run();
   }
 
@@ -165,33 +165,39 @@ export function formatDurationMinutes(seconds: number): string {
   return rem === 0 ? `${hrs}h` : `${hrs}h ${rem}m`;
 }
 
-export async function maybeSendWeeklyReport(
+export async function sendWeeklyReports(
   db: D1Database,
-  env: Env,
-  mailSender: MailSender,
+  mailSenderFor: MailSenderForAccount,
   nowDate: Date
-): Promise<boolean> {
+): Promise<void> {
   const nowSec = Math.floor(nowDate.getTime() / 1000);
   const ny = getNewYorkTimeParts(nowDate);
   if (ny.weekday !== "Sun" || ny.hour < 20) {
-    return false;
+    return;
   }
 
-  const existing = await db
-    .prepare("SELECT last_sent_week_key FROM report_state WHERE id = 1")
-    .first<{ last_sent_week_key: string }>();
-  if (existing?.last_sent_week_key === ny.weekKey) {
-    return false;
-  }
-
-  const recipients = await getActivePartnerEmails(db, FIRST_ACCOUNT_ID);
-  if (recipients.length === 0) {
-    return false;
-  }
+  const { results: pending } = await db.prepare(
+    `SELECT id FROM accounts
+     WHERE EXISTS (SELECT 1 FROM partners WHERE account_id = accounts.id AND active = 1)
+       AND NOT EXISTS (SELECT 1 FROM report_state WHERE account_id = accounts.id AND last_sent_week_key = ?)
+     ORDER BY id`
+  ).bind(ny.weekKey).all<{ id: number }>();
+  if (pending.length === 0) return;
 
   // The hourly rollup may not have run since the last Heartbeats.
   await rollupAndPrune(db, nowSec);
+  for (const { id } of pending) {
+    try {
+      await sendWeeklyReport(db, mailSenderFor(id), id, ny.weekKey, nowSec);
+    } catch (err) {
+      console.error("could not send weekly Report", err);
+    }
+  }
+}
 
+async function sendWeeklyReport(
+  db: D1Database, mailSender: AccountMailSender, accountId: number, weekKey: string, nowSec: number
+): Promise<void> {
   const weekEndSec = nowSec;
   const weekStartSec = weekEndSec - 7 * 86_400;
 
@@ -202,7 +208,7 @@ export async function maybeSendWeeklyReport(
        WHERE account_id = ? AND started_at <= ? AND (ended_at IS NULL OR ended_at >= ?)
        ORDER BY started_at ASC`
     )
-    .bind(FIRST_ACCOUNT_ID, weekEndSec, weekStartSec)
+    .bind(accountId, weekEndSec, weekStartSec)
     .all<{
       mac_name: string;
       signal: string;
@@ -218,11 +224,11 @@ export async function maybeSendWeeklyReport(
   const emailedEpisodes = episodes.filter((ep) => ep.delivery !== "dashboard");
   const dashboardOnlyCount = episodes.length - emailedEpisodes.length;
 
-  const coverageRows = await coverageBetween(db, FIRST_ACCOUNT_ID, weekStartSec, weekEndSec);
+  const coverageRows = await coverageBetween(db, accountId, weekStartSec, weekEndSec);
 
   const { results: monitors } = await db
     .prepare("SELECT mac_name, monitor_key, is_healthy FROM monitor_states WHERE account_id = ? ORDER BY mac_name, monitor_key")
-    .bind(FIRST_ACCOUNT_ID)
+    .bind(accountId)
     .all<{ mac_name: string; monitor_key: string; is_healthy: number }>();
 
   const episodeLines =
@@ -254,12 +260,12 @@ export async function maybeSendWeeklyReport(
   const blindSpotLines = BLIND_SPOTS.map((spot) => `  - ${spot}`);
 
   const body = [
-    `Nightloch Weekly Report (${ny.weekKey})`,
+    `Nightloch Weekly Report (${weekKey})`,
     "",
     "Alert Episodes:",
     ...episodeLines,
     ...(dashboardOnlyCount > 0
-      ? [`  Dashboard-only episodes: ${dashboardOnlyCount} (details at ${DASHBOARD_URL})`]
+      ? [`  Dashboard-only episodes: ${dashboardOnlyCount} (details at ${new URL(accountPath(accountId, "/dashboard"), DASHBOARD_URL).href})`]
       : []),
     "",
     "Coverage:",
@@ -272,22 +278,13 @@ export async function maybeSendWeeklyReport(
     ...blindSpotLines,
   ].join("\n");
 
-  await sendEmailToRecipients(
-    env,
-    mailSender,
-    FIRST_ACCOUNT_ID,
-    recipients,
-    `Weekly Accountability Report (${ny.weekKey})`,
-    body
-  );
+  await mailSender.notifyPartners(`Weekly Accountability Report (${weekKey})`, body);
 
   await db
     .prepare(
-      `INSERT INTO report_state (id, last_sent_week_key, sent_at) VALUES (1, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET last_sent_week_key = excluded.last_sent_week_key, sent_at = excluded.sent_at`
+      `INSERT INTO report_state (account_id, last_sent_week_key, sent_at) VALUES (?, ?, ?)
+       ON CONFLICT(account_id) DO UPDATE SET last_sent_week_key = excluded.last_sent_week_key, sent_at = excluded.sent_at`
     )
-    .bind(ny.weekKey, nowSec)
+    .bind(accountId, weekKey, nowSec)
     .run();
-
-  return true;
 }

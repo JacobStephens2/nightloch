@@ -1,7 +1,7 @@
 import { accountPath, monitoredUserEmail, normalizeEmail } from "./accounts";
-import { AuthDeps, DashboardViewer, isValidEmail, startSession } from "./auth";
+import { AuthDeps, DashboardViewer, isValidEmail, SIGN_IN_FORM_PATH, startSession } from "./auth";
 import { randomToken, sha256Hex, TOKEN_PATTERN } from "./crypto";
-import { DEFAULT_FROM_EMAIL, getActivePartnerEmails, sendEmailToRecipients } from "./email";
+import { DEFAULT_FROM_EMAIL } from "./email";
 import { escapeHtml, htmlPage, redirect } from "./html";
 import { Env } from "./types";
 
@@ -66,11 +66,7 @@ export async function handleInvite(request: Request, env: Env, viewer: Dashboard
   const mailSender = deps.mailSenderFor(accountId);
 
   try {
-    await sendEmailToRecipients(
-      env,
-      mailSender,
-      accountId,
-      await getActivePartnerEmails(env.DB, accountId),
+    await mailSender.notifyPartners(
       `Nightloch: ${name} was invited as a Partner`,
       `${monitored} invited ${name} (${email}) to be a Partner.
 
@@ -135,7 +131,7 @@ export async function handleAcceptInvitation(request: Request, env: Env, deps: A
   const token = String(form.get("token") ?? "");
   const invalid = htmlPage(
     "Invitation expired",
-    `<h1>That invitation has expired or was already used</h1><p>Ask for a new one, or <a href="/login">sign in</a> if you've already accepted.</p>`,
+    `<h1>That invitation has expired or was already used</h1><p>Ask for a new one, or <a href="${SIGN_IN_FORM_PATH}">sign in</a> if you've already accepted.</p>`,
     400
   );
   if (!TOKEN_PATTERN.test(token)) return invalid;
@@ -156,13 +152,10 @@ export async function handleAcceptInvitation(request: Request, env: Env, deps: A
   if (await inviteRefusal(env, accountId, await monitoredUserEmail(env, accountId), row.name, row.email)) return invalid;
 
   try {
-    await sendEmailToRecipients(
-      env,
-      deps.mailSenderFor(accountId),
-      accountId,
-      [...(await getActivePartnerEmails(env.DB, accountId)), row.email],
+    await deps.mailSenderFor(accountId).notifyPartners(
       `Nightloch: ${row.name} is now a Partner`,
-      `${row.name} (${row.email}) accepted the invitation and is now a Partner. They'll get the same Alerts and Reports as everyone else.`
+      `${row.name} (${row.email}) accepted the invitation and is now a Partner. They'll get the same Alerts and Reports as everyone else.`,
+      [row.email]
     );
   } catch (err) {
     console.error("could not tell Partners about an acceptance", err);

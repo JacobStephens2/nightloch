@@ -149,9 +149,9 @@ export async function closeStaleEpisodes(db: D1Database, nowSec: number): Promis
     .prepare(
       `UPDATE episodes
        SET ended_at = last_seen_at
-       WHERE account_id = ? AND ended_at IS NULL AND last_seen_at < ? AND signal NOT IN ('nightloch_health', 'monitor_down')`
+       WHERE ended_at IS NULL AND last_seen_at < ? AND signal NOT IN ('nightloch_health', 'monitor_down')`
     )
-    .bind(FIRST_ACCOUNT_ID, cutoff)
+    .bind(cutoff)
     .run();
   return result.meta.changes ?? 0;
 }

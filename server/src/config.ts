@@ -1,12 +1,11 @@
 import { FIRST_ACCOUNT_ID, monitoredUserEmail, normalizeEmail } from "./accounts";
 import { sha256Hex } from "./crypto";
 import { dashboardOnlySignals } from "./delivery";
-import { getActivePartnerEmails, sendEmailToRecipients } from "./email";
+import { getActivePartnerEmails, MailSenderForAccount } from "./email";
 import {
   EPISODE_CLOSE_THRESHOLD_SECONDS,
   Env,
   HEARTBEAT_GAP_THRESHOLD_SECONDS,
-  MailSender,
 } from "./types";
 
 interface SecretSummary {
@@ -50,7 +49,14 @@ async function buildConfigSnapshot(db: D1Database, env: Env): Promise<ConfigSnap
   };
 }
 
-function diffConfigs(prev: ConfigSnapshot, next: ConfigSnapshot): string[] {
+function diffDeliveryPolicy(prev: ConfigSnapshot, next: ConfigSnapshot): string | null {
+  const before = prev.dashboardOnlySignals ?? [];
+  const after = next.dashboardOnlySignals ?? [];
+  if (JSON.stringify(before) === JSON.stringify(after)) return null;
+  return `Signals recorded on the dashboard but no longer emailed changed:\n  old: ${before.join(", ") || "(none)"}\n  new: ${after.join(", ") || "(none)"}`;
+}
+
+function diffConfigs(prev: ConfigSnapshot, next: ConfigSnapshot, deliveryChange: string | null): string[] {
   const changes: string[] = [];
 
   if (JSON.stringify(prev.partnerEmails) !== JSON.stringify(next.partnerEmails)) {
@@ -75,13 +81,7 @@ function diffConfigs(prev: ConfigSnapshot, next: ConfigSnapshot): string[] {
     );
   }
 
-  const prevDashboardOnly = prev.dashboardOnlySignals ?? [];
-  const nextDashboardOnly = next.dashboardOnlySignals ?? [];
-  if (JSON.stringify(prevDashboardOnly) !== JSON.stringify(nextDashboardOnly)) {
-    changes.push(
-      `Signals recorded on the dashboard but no longer emailed changed:\n  old: ${prevDashboardOnly.join(", ") || "(none)"}\n  new: ${nextDashboardOnly.join(", ") || "(none)"}`
-    );
-  }
+  if (deliveryChange) changes.push(deliveryChange);
 
   for (const key of ["HMAC_SECRET", "RESEND_API_KEY"] as const) {
     const oldS = prev.secrets[key];
@@ -101,7 +101,7 @@ function diffConfigs(prev: ConfigSnapshot, next: ConfigSnapshot): string[] {
 export async function checkConfigChanges(
   db: D1Database,
   env: Env,
-  mailSender: MailSender,
+  mailSenderFor: MailSenderForAccount,
   nowSec: number
 ): Promise<boolean> {
   const snapshot = await buildConfigSnapshot(db, env);
@@ -127,7 +127,8 @@ export async function checkConfigChanges(
   }
 
   const prev = JSON.parse(existing.snapshot_json) as ConfigSnapshot;
-  const diffLines = diffConfigs(prev, snapshot);
+  const deliveryChange = diffDeliveryPolicy(prev, snapshot);
+  const diffLines = diffConfigs(prev, snapshot, deliveryChange);
 
   const unionRecipients = Array.from(
     new Set([...prev.partnerEmails, ...snapshot.partnerEmails])
@@ -141,21 +142,29 @@ export async function checkConfigChanges(
     .bind(configHash, snapshotJson, nowSec)
     .run();
 
+  const subject = "Accountability check-in needed (server config)";
+  const heading = "Nightloch server configuration changed:\n\n";
   if (diffLines.length > 0 && unionRecipients.length > 0) {
-    const body = [
-      "Nightloch server configuration changed:",
-      "",
-      ...diffLines,
-    ].join("\n");
+    try {
+      await mailSenderFor(FIRST_ACCOUNT_ID).sendToRecipients(unionRecipients, subject, heading + diffLines.join("\n"));
+    } catch (err) {
+      console.error("could not send Account #1 config-change Alert", err);
+    }
+  }
 
-    await sendEmailToRecipients(
-      env,
-      mailSender,
-      FIRST_ACCOUNT_ID,
-      unionRecipients,
-      "Accountability check-in needed (server config)",
-      body
-    );
+  if (deliveryChange) {
+    const { results: accounts } = await db.prepare(
+      `SELECT id FROM accounts WHERE id != ?
+       AND EXISTS (SELECT 1 FROM partners WHERE account_id = accounts.id AND active = 1)`
+    ).bind(FIRST_ACCOUNT_ID).all<{ id: number }>();
+    for (const { id } of accounts) {
+      // Other Accounts see the service-wide change without Account #1's recipient or secret changes.
+      try {
+        await mailSenderFor(id).notifyPartners(subject, heading + deliveryChange);
+      } catch (err) {
+        console.error("could not send delivery-policy Alert", err);
+      }
+    }
   }
 
   return true;

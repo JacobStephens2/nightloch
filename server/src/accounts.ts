@@ -7,7 +7,7 @@ export function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
 }
 
-/** The original Account, still used by the Mac endpoints and scheduled reports. */
+/** The original Account, still used by the Mac endpoints with the shared signing key. */
 export const FIRST_ACCOUNT_ID = 1;
 
 /** Preserve existing Account #1 URLs. Other Accounts have independent Dashboards. */

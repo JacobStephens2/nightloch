@@ -13,7 +13,6 @@ INSERT INTO partners_by_account (id, name, email, is_primary, active, account_id
   SELECT id, name, email, is_primary, active, account_id FROM partners;
 DROP TABLE partners;
 ALTER TABLE partners_by_account RENAME TO partners;
-CREATE INDEX partners_active_email ON partners (LOWER(TRIM(email)), account_id) WHERE active = 1;
 
 CREATE TABLE gap_state_by_account (
   mac_name TEXT NOT NULL,
@@ -93,8 +92,17 @@ INSERT INTO coverage_rollups_by_account
 DROP TABLE coverage_rollups;
 ALTER TABLE coverage_rollups_by_account RENAME TO coverage_rollups;
 
+CREATE TABLE report_state_by_account (
+  account_id INTEGER PRIMARY KEY,
+  last_sent_week_key TEXT NOT NULL,
+  sent_at INTEGER NOT NULL
+);
+INSERT INTO report_state_by_account (account_id, last_sent_week_key, sent_at)
+  SELECT account_id, last_sent_week_key, sent_at FROM report_state;
+DROP TABLE report_state;
+ALTER TABLE report_state_by_account RENAME TO report_state;
+
 CREATE INDEX heartbeats_account_mac_received ON heartbeats (account_id, mac_name, received_at DESC);
-CREATE INDEX heartbeats_account_received ON heartbeats (account_id, received_at);
 CREATE INDEX episodes_account_open ON episodes (account_id, mac_name, signal, subject, ended_at);
 CREATE INDEX episodes_account_ended ON episodes (account_id, ended_at, last_seen_at);
 CREATE INDEX sent_emails_account_sent ON sent_emails (account_id, sent_at DESC, id DESC);

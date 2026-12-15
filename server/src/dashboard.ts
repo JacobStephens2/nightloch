@@ -1,5 +1,5 @@
 import { accountPath, FIRST_ACCOUNT_ID } from "./accounts";
-import { authLanding, AuthDeps, currentViewer, DashboardViewer, handleAuth, handleLoginRequest, handleLogout, loginForm } from "./auth";
+import { authLanding, AuthDeps, currentViewer, DashboardViewer, handleAuth, handleLoginRequest, handleLogout, loginForm, SIGN_IN_FORM_PATH, signInPath } from "./auth";
 import { Delivery, dashboardOnlySignals, SIGNAL_LABELS } from "./delivery";
 import { renderEmailHistory } from "./emailHistory";
 import { MONITOR_LABELS } from "./episodes";
@@ -189,10 +189,10 @@ ${sections}`;
 async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number): Promise<Response> {
   const { accountId } = viewer;
   const { results: macs } = await env.DB.prepare(
-    `${LATEST_HEARTBEATS_CTE}
+    `WITH RECURSIVE heartbeat_accounts (id) AS (VALUES (?)), ${LATEST_HEARTBEATS_CTE}
      SELECT h.mac_name, h.received_at, h.monitors_json
      FROM latest
-     JOIN heartbeats h ON h.account_id = ?1 AND h.mac_name = latest.mac_name AND h.received_at = latest.received_at
+     JOIN heartbeats h ON h.account_id = latest.account_id AND h.mac_name = latest.mac_name AND h.received_at = latest.received_at
      GROUP BY h.mac_name
      ORDER BY h.mac_name`
   ).bind(accountId).all<MacRow>();
@@ -288,7 +288,7 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
     "Dashboard",
     `<h1>Nightloch</h1>
 <p>Monitored User: ${escapeHtml(viewer.monitoredUserEmail || "Address unavailable")}</p>
-<form method="post" action="${accountPath(accountId, "/logout")}" class="muted">Signed in as ${escapeHtml(viewer.email)} · <a href="${accountPath(accountId, "/dashboard/emails")}">Emails sent</a> · <a href="/login?new=1">Request another sign-in link</a> · <button type="submit">Sign out</button></form>
+<form method="post" action="${accountPath(accountId, "/logout")}" class="muted">Signed in as ${escapeHtml(viewer.email)} · <a href="${accountPath(accountId, "/dashboard/emails")}">Emails sent</a> · <a href="${SIGN_IN_FORM_PATH}">Request another sign-in link</a> · <button type="submit">Sign out</button></form>
 <div class="note">${headline}</div>
 <h2>Needs a conversation (last ${EPISODE_WINDOW_DAYS} days)</h2>
 ${conversation.length > 0 ? renderEpisodes(conversation, showMac, lastCell) : `<p class="muted">${talked.length > 0 ? "Nothing waiting." : "Nothing recorded."}</p>`}
@@ -351,7 +351,7 @@ async function routeDashboardRequest(request: Request, env: Env, deps: AuthDeps)
       const read = path === "/dashboard" || path === "/dashboard/emails";
       if (method !== (read ? "GET" : "POST")) return null;
       const viewer = await currentViewer(request, env, accountId, deps.nowSec);
-      if (!viewer) return redirect(accountId === FIRST_ACCOUNT_ID ? "/login" : "/login?new=1");
+      if (!viewer) return redirect(signInPath(accountId));
       if (path === "/dashboard") return renderDashboard(env, viewer, deps.nowSec);
       if (path === "/dashboard/emails") return renderEmailHistory(env.DB, accountId, formatEasternDateTime);
       if (path === "/dashboard/talked") return markTalked(request, env, viewer, deps.nowSec);

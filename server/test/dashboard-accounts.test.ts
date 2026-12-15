@@ -41,6 +41,12 @@ function token(message: EmailMessage, route: "auth" | "invite"): string {
   return match![1];
 }
 
+function signInMessageFor(monitored: string, messages: EmailMessage[] = sent): EmailMessage {
+  const message = messages.find((email) => email.text.includes(`dashboard for ${monitored}:`));
+  expect(message, `sign-in email for ${monitored}`).toBeDefined();
+  return message!;
+}
+
 function session(response: Response): { dashboard: string; cookie: string } {
   expect(response.status).toBe(303);
   return {
@@ -158,13 +164,12 @@ it("gives a shared Partner independent sessions and checks their membership in e
 
   expect((await request("/login", { email: SHARED_PARTNER })).status).toBe(200);
   expect(sent.map((m) => m.to)).toEqual([[SHARED_PARTNER], [SHARED_PARTNER]]);
-  expect(sent[0].text).toContain(FIRST_USER);
-  expect(sent[0].text).not.toContain(SECOND_USER);
-  expect(sent[1].text).toContain(SECOND_USER);
-  expect(sent[1].text).not.toContain(FIRST_USER);
-  const [firstLink, secondLink] = sent.map((m) => token(m, "auth"));
-  const first = session(await request("/auth", { token: firstLink }));
-  const second = session(await request("/auth", { token: secondLink }));
+  const firstLink = signInMessageFor(FIRST_USER);
+  const secondLink = signInMessageFor(SECOND_USER);
+  expect(firstLink.text).not.toContain(SECOND_USER);
+  expect(secondLink.text).not.toContain(FIRST_USER);
+  const first = session(await request("/auth", { token: token(firstLink, "auth") }));
+  const second = session(await request("/auth", { token: token(secondLink, "auth") }));
   const both = `${first.cookie}; ${second.cookie}`;
   const firstPage = await (await request(first.dashboard, undefined, both)).text();
   const secondPage = await (await request(second.dashboard, undefined, both)).text();
@@ -182,7 +187,7 @@ it("gives a shared Partner independent sessions and checks their membership in e
   const start = sent.length;
   await request("/login", { email: SHARED_PARTNER });
   await env.DB.prepare("UPDATE partners SET active = 0 WHERE account_id = 1 AND email = ?").bind(SHARED_PARTNER).run();
-  expect((await request("/auth", { token: token(sent[start], "auth") })).status).toBe(400);
+  expect((await request("/auth", { token: token(signInMessageFor(FIRST_USER, sent.slice(start)), "auth") })).status).toBe(400);
   expect((await request(first.dashboard, undefined, both)).status).toBe(303);
   expect((await request(second.dashboard, undefined, both)).status).toBe(200);
 });
@@ -194,8 +199,8 @@ it("cannot mark or undo another Account's Episode, even when the Partner belongs
     VALUES (2, 'Jamie Mac', 'tor_process', 'Conversation about Jamie Mac', ?, ?, ?)`)
     .bind(NOW_SEC - 60, NOW_SEC - 60, NOW_SEC - 60).run();
   await request("/login", { email: SHARED_PARTNER });
-  const first = session(await request("/auth", { token: token(sent[0], "auth") }));
-  const second = session(await request("/auth", { token: token(sent[1], "auth") }));
+  const first = session(await request("/auth", { token: token(signInMessageFor(FIRST_USER), "auth") }));
+  const second = session(await request("/auth", { token: token(signInMessageFor(SECOND_USER), "auth") }));
   const viewSecond = async () => (await request(second.dashboard, undefined, second.cookie)).text();
   const id = (await viewSecond()).match(/name="id" value="(\d+)"/)![1];
 
@@ -243,10 +248,72 @@ it("keeps Coverage for Macs with the same name separate during Dashboard reads a
   expect(secondPage).toContain("Awake about 0.8h");
   expect(secondPage).toContain("No Heartbeats from Shared Mac");
   expect(secondPage).toContain("Asleep since");
-  expect(sent).toHaveLength(1);
-  expect(sent[0].subject).toContain("Weekly Accountability Report");
-  expect(sent[0].to).toEqual([FIRST_PARTNER]);
-  expect(sent[0].text).not.toContain("Jamie Other Mac");
-  expect(sent[0].text).not.toContain("Jamie Alert Episode");
-  expect(sent[0].text).not.toContain("sipEnabled: UNHEALTHY");
+  const reports = sent.filter((message) => message.subject.startsWith("Weekly Accountability Report"));
+  expect(reports).toHaveLength(2);
+  const firstReport = reports.find((message) => message.to.includes(FIRST_PARTNER))!;
+  const secondReport = reports.find((message) => message.to.includes(SECOND_PARTNER))!;
+  expect(firstReport.to).toEqual([FIRST_PARTNER]);
+  expect(firstReport.text).not.toContain("Jamie Other Mac");
+  expect(firstReport.text).not.toContain("Jamie Alert Episode");
+  expect(firstReport.text).not.toContain("sipEnabled: UNHEALTHY");
+  expect(secondReport.to).toEqual([SECOND_PARTNER]);
+  expect(secondReport.text).toContain("Jamie Alert Episode");
+  const gapAlert = sent.find((message) => message.subject === "Accountability check-in needed (Jamie Other Mac)");
+  expect(gapAlert?.to).toEqual([SECOND_PARTNER]);
+  expect(gapAlert?.cc).toEqual([SECOND_USER]);
+});
+
+it("sends the delivery-policy change to Partners on every Account", async () => {
+  const event = {} as ScheduledController;
+  await worker.scheduled(event, { ...testEnv, DASHBOARD_ONLY_SIGNALS: "capture_hidden_window" });
+  sent.length = 0;
+  await worker.scheduled(event, { ...testEnv, DASHBOARD_ONLY_SIGNALS: "capture_hidden_window,protected_video" });
+  const alerts = sent.filter(({ subject }) => subject.includes("server config"));
+  expect(alerts).toEqual(expect.arrayContaining([
+    expect.objectContaining({ to: [SECOND_PARTNER], cc: [SECOND_USER], text: expect.stringContaining("protected_video") }),
+  ]));
+});
+
+it("rolls Account #2 Heartbeats into Dashboard Coverage", async () => {
+  await env.DB.prepare(`INSERT INTO heartbeats
+    (account_id, mac_name, serial, uptime_seconds, received_at, monitors_json, active_detections_json)
+    SELECT 2, 'Jamie Mac', 'J', 3600, ? - 7200 + value * 60, '{}', '[]'
+    FROM json_each(?)`).bind(NOW_SEC, JSON.stringify(Array.from({ length: 60 }, (_, index) => index))).run();
+  const { dashboard, cookie } = await signIn(SECOND_PARTNER);
+  await worker.scheduled({} as ScheduledController, testEnv);
+  expect(await (await request(dashboard, undefined, cookie)).text()).toContain("Awake about 1.0h");
+});
+
+it("closes an Account #2 Episode after 30 minutes of silence", async () => {
+  await env.DB.prepare(`INSERT INTO episodes (account_id, mac_name, signal, subject, started_at, last_seen_at)
+    VALUES (2, 'Jamie Mac', 'tor_process', 'Jamie Episode', ?, ?)`).bind(NOW_SEC - 1860, NOW_SEC - 1860).run();
+  const { dashboard, cookie } = await signIn(SECOND_PARTNER);
+  await worker.scheduled({} as ScheduledController, testEnv);
+  expect(await (await request(dashboard, undefined, cookie)).text()).toContain("We talked about this");
+});
+
+it("sends Account #2 Partners their own weekly Report even in a quiet week", async () => {
+  await worker.scheduled({} as ScheduledController, testEnv);
+  const reports = sent.filter(({ subject }) => subject.startsWith("Weekly Accountability Report"));
+  expect(reports.map(({ to, cc }) => ({ to, cc }))).toContainEqual({ to: [SECOND_PARTNER], cc: [SECOND_USER] });
+});
+
+it("records an unexplained Heartbeat Gap for Account #2", async () => {
+  await env.DB.prepare(`INSERT INTO heartbeats
+    (account_id, mac_name, serial, uptime_seconds, received_at, monitors_json, active_detections_json)
+    VALUES (2, 'Jamie Mac', 'J', 3600, ?, '{}', '[]')`).bind(NOW_SEC - 15 * 60).run();
+  const { dashboard, cookie } = await signIn(SECOND_PARTNER);
+  await worker.scheduled({} as ScheduledController, { ...testEnv, DASHBOARD_ONLY_SIGNALS: "heartbeat_gap" });
+  expect(await (await request(dashboard, undefined, cookie)).text()).toContain("No Heartbeats from Jamie Mac");
+});
+
+it("allows recovery from a used sign-in link while signed into another Account", async () => {
+  const first = await signIn(FIRST_PARTNER);
+  const start = sent.length;
+  await request("/login", { email: SECOND_PARTNER });
+  const used = token(sent[start], "auth");
+  session(await request("/auth", { token: used }, first.cookie));
+  const invalid = await request("/auth", { token: used }, first.cookie);
+  const recovery = (await invalid.text()).match(/href="([^"]+)">Request a new one<\/a>/)![1];
+  expect((await request(recovery, undefined, first.cookie)).status).toBe(200);
 });

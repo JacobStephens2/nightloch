@@ -1,5 +1,6 @@
-import { FIRST_ACCOUNT_ID, monitoredUserEmail } from "./accounts";
-import { DetectionPayload, EmailMessage, Env, MailSender } from "./types";
+import { monitoredUserEmail } from "./accounts";
+import { RecordingMailSender } from "./emailHistory";
+import { Clock, DetectionPayload, EmailMessage, Env, MailSender } from "./types";
 
 export const DEFAULT_FROM_EMAIL = "alerts@nightloch.com";
 
@@ -34,44 +35,43 @@ export async function getActivePartnerEmails(db: D1Database, accountId: number):
   return results.map((r) => r.email);
 }
 
-export async function sendEmailToRecipients(
-  env: Env,
-  mailSender: MailSender,
-  accountId: number,
-  recipients: string[],
-  subject: string,
-  text: string
-): Promise<void> {
-  if (recipients.length === 0) {
-    return;
-  }
-  const monitored = await monitoredUserEmail(env, accountId);
-  const cc = monitored ? [monitored] : [];
-  await mailSender.send({
-    from: env.FROM_EMAIL || DEFAULT_FROM_EMAIL,
-    to: recipients,
-    cc,
-    subject,
-    text,
-  });
+export interface AccountMailSender extends MailSender {
+  notifyPartners(subject: string, text: string, additionalRecipients?: string[]): Promise<void>;
+  sendToRecipients(recipients: string[], subject: string, text: string): Promise<void>;
 }
 
-export async function sendAlertEmail(
-  db: D1Database,
+export type MailSenderForAccount = (accountId: number) => AccountMailSender;
+
+/** Bind recipients, the Monitored User and Email History to the same Account. */
+export function accountMailSender(
   env: Env,
-  mailSender: MailSender,
-  macName: string,
-  text: string
-): Promise<void> {
-  const recipients = await getActivePartnerEmails(db, FIRST_ACCOUNT_ID);
-  await sendEmailToRecipients(
-    env,
-    mailSender,
-    FIRST_ACCOUNT_ID,
-    recipients,
-    `Accountability check-in needed (${macName})`,
-    text
-  );
+  accountId: number,
+  inner: MailSender,
+  clock: Clock
+): AccountMailSender {
+  const sender = new RecordingMailSender(env.DB, inner, clock, accountId);
+  const sendToRecipients = async (recipients: string[], subject: string, text: string): Promise<void> => {
+    if (recipients.length === 0) return;
+    const monitored = await monitoredUserEmail(env, accountId);
+    await sender.send({
+      from: env.FROM_EMAIL || DEFAULT_FROM_EMAIL,
+      to: recipients,
+      cc: monitored ? [monitored] : [],
+      subject,
+      text,
+    });
+  };
+  return {
+    send: (message) => sender.send(message),
+    sendToRecipients,
+    async notifyPartners(subject, text, additionalRecipients = []) {
+      await sendToRecipients([...(await getActivePartnerEmails(env.DB, accountId)), ...additionalRecipients], subject, text);
+    },
+  };
+}
+
+export async function sendAlertEmail(mailSender: AccountMailSender, macName: string, text: string): Promise<void> {
+  await mailSender.notifyPartners(`Accountability check-in needed (${macName})`, text);
 }
 
 function formatEasternTime(isoTimestamp: string): string {
