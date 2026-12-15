@@ -75,8 +75,7 @@ export async function handleInvite(request: Request, env: Env, deps: AuthDeps): 
     await sendEmailToRecipients(
       env,
       deps.mailSender,
-      FIRST_ACCOUNT_ID,
-      await getActivePartnerEmails(env.DB),
+      await getActivePartnerEmails(env.DB, deps.mailSender.accountId),
       `Nightloch: ${name} was invited as a Partner`,
       `${monitored} invited ${name} (${email}) to be a Partner.
 
@@ -164,8 +163,7 @@ export async function handleAcceptInvitation(request: Request, env: Env, deps: A
     await sendEmailToRecipients(
       env,
       deps.mailSender,
-      FIRST_ACCOUNT_ID,
-      [...(await getActivePartnerEmails(env.DB)), row.email],
+      [...(await getActivePartnerEmails(env.DB, deps.mailSender.accountId)), row.email],
       `Nightloch: ${row.name} is now a Partner`,
       `${row.name} (${row.email}) accepted the invitation and is now a Partner. They'll get the same Alerts and Reports as everyone else.`
     );

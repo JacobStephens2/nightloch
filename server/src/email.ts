@@ -1,6 +1,5 @@
 import { FIRST_ACCOUNT_ID, monitoredUserEmail } from "./accounts";
-import { Mac } from "./macs";
-import { DetectionPayload, EmailMessage, Env, MailSender } from "./types";
+import { AccountMailSender, DetectionPayload, EmailMessage, Env, MailSender } from "./types";
 
 export const DEFAULT_FROM_EMAIL = "alerts@nightloch.com";
 
@@ -37,8 +36,7 @@ export async function getActivePartnerEmails(db: D1Database, accountId = FIRST_A
 
 export async function sendEmailToRecipients(
   env: Env,
-  mailSender: MailSender,
-  accountId: number,
+  mailSender: AccountMailSender,
   recipients: string[],
   subject: string,
   text: string
@@ -46,7 +44,7 @@ export async function sendEmailToRecipients(
   if (recipients.length === 0) {
     return;
   }
-  const monitored = await monitoredUserEmail(env, accountId);
+  const monitored = await monitoredUserEmail(env, mailSender.accountId);
   const cc = monitored ? [monitored] : [];
   await mailSender.send({
     from: env.FROM_EMAIL || DEFAULT_FROM_EMAIL,
@@ -59,17 +57,16 @@ export async function sendEmailToRecipients(
 
 export async function sendAlertEmail(
   env: Env,
-  mailSender: MailSender,
-  mac: Mac,
+  mailSender: AccountMailSender,
+  macName: string,
   text: string
 ): Promise<void> {
-  const recipients = await getActivePartnerEmails(env.DB, mac.account_id);
+  const recipients = await getActivePartnerEmails(env.DB, mailSender.accountId);
   await sendEmailToRecipients(
     env,
     mailSender,
-    mac.account_id,
     recipients,
-    `Accountability check-in needed (${mac.mac_name})`,
+    `Accountability check-in needed (${macName})`,
     text
   );
 }

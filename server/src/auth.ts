@@ -2,7 +2,7 @@ import { FIRST_ACCOUNT_ID, monitoredUserEmail, normalizeEmail } from "./accounts
 import { randomToken, sha256Hex, TOKEN_PATTERN } from "./crypto";
 import { DEFAULT_FROM_EMAIL, getActivePartnerEmails } from "./email";
 import { escapeHtml, htmlPage, redirect } from "./html";
-import { Env, MailSender } from "./types";
+import { AccountMailSender, Env } from "./types";
 
 export const LOGIN_TOKEN_TTL_SECONDS = 15 * 60;
 export const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60;
@@ -11,7 +11,7 @@ const LOGIN_TOKEN_TTL_MINUTES = LOGIN_TOKEN_TTL_SECONDS / 60;
 
 export interface AuthDeps {
   nowSec: number;
-  mailSender: MailSender;
+  mailSender: AccountMailSender;
 }
 
 function sessionCookie(value: string, maxAgeSeconds: number): string {

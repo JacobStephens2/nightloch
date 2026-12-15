@@ -112,6 +112,10 @@ export interface MailSender {
   send(message: EmailMessage): Promise<void>;
 }
 
+export interface AccountMailSender extends MailSender {
+  readonly accountId: number;
+}
+
 export interface Clock {
   now(): Date;
 }

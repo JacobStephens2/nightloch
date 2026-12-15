@@ -3,10 +3,10 @@ import { sha256Hex } from "./crypto";
 import { dashboardOnlySignals } from "./delivery";
 import { getActivePartnerEmails, sendEmailToRecipients } from "./email";
 import {
+  AccountMailSender,
   EPISODE_CLOSE_THRESHOLD_SECONDS,
   Env,
   HEARTBEAT_GAP_THRESHOLD_SECONDS,
-  MailSender,
 } from "./types";
 
 interface SecretSummary {
@@ -96,11 +96,11 @@ function diffConfigs(prev: ConfigSnapshot, next: ConfigSnapshot): string[] {
 
 export async function checkConfigChanges(
   env: Env,
-  mailSender: MailSender,
-  accountId: number,
+  mailSender: AccountMailSender,
   nowSec: number
 ): Promise<void> {
   const db = env.DB;
+  const { accountId } = mailSender;
   const snapshot = await buildConfigSnapshot(env, accountId);
   const snapshotJson = JSON.stringify(snapshot);
   const configHash = await sha256Hex(snapshotJson);
@@ -150,11 +150,9 @@ export async function checkConfigChanges(
     await sendEmailToRecipients(
       env,
       mailSender,
-      accountId,
       unionRecipients,
       "Accountability check-in needed (server config)",
       body
     );
   }
-
 }

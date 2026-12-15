@@ -21,6 +21,7 @@ import { authenticateMac, Mac } from "./macs";
 import { defaultOnionooFetcher, getRelayStateForAgent, refreshTorRelays } from "./onionoo";
 import { addCoverage, maybeSendWeeklyReports, rollupAndPrune } from "./report";
 import {
+  AccountMailSender,
   Clock,
   DetectionPayload,
   Env,
@@ -110,7 +111,7 @@ async function unconfirmedSilence(db: D1Database, macId: string, nowSec: number)
 
 export function createWorker(overrides: WorkerOverrides = {}) {
   const getClock = (): Clock => overrides.clock ?? { now: () => new Date() };
-  const getMailSender = (env: Env, accountId: number): MailSender =>
+  const getMailSender = (env: Env, accountId: number): AccountMailSender =>
     new RecordingMailSender(env.DB, overrides.mailSender ?? new ResendMailSender(env.RESEND_API_KEY), getClock(), accountId);
   const getFetcher = (): OnionooFetcher => overrides.onionooFetcher ?? defaultOnionooFetcher;
 
@@ -218,7 +219,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           await sendGapAlert(
             env,
             mailSender,
-            mac,
+            mac.mac_name,
             `Heartbeats resumed on ${payload.macName} after ${formatGapDuration(durationSec)}.${reason}`
           );
         }
@@ -229,7 +230,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           await sendGapAlert(
             env,
             mailSender,
-            mac,
+            mac.mac_name,
             `Nightloch detected an unexplained Heartbeat Gap on ${payload.macName} (${formatGapDuration(nowSec - unconfirmedSince)}). ${detail}.`
           );
         }
@@ -251,7 +252,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           const text = t.isHealthy
             ? `${t.label} recovered on ${payload.macName} at ${payload.timestamp}.`
             : `${t.label} stopped or became unhealthy on ${payload.macName} at ${payload.timestamp}.`;
-          await sendAlertEmail(env, mailSender, mac, text);
+          await sendAlertEmail(env, mailSender, mac.mac_name, text);
         }
 
         for (const det of payload.activeDetections ?? []) {
@@ -277,7 +278,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
             await sendAlertEmail(
               env,
               mailSender,
-              mac,
+              mac.mac_name,
               formatDetectionBody(syntheticDet)
             );
           }
@@ -305,7 +306,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           await sendAlertEmail(
             env,
             mailSender,
-            mac,
+            mac.mac_name,
             formatDetectionBody(payload) + (late ? lateNote(seen) : "")
           );
         }
@@ -362,7 +363,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
             await sendGapAlert(
               env,
               mailSender,
-              mac,
+              mac.mac_name,
               `Nightloch detected an unexplained Heartbeat Gap on ${payload.macName} (${formatGapDuration(gapDuration)}) not covered by the Mac's power log.`
             );
           }
@@ -405,7 +406,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         await sendAlertEmail(
           env,
           mailSender,
-          mac,
+          mac.mac_name,
           `Nightloch was uninstalled from ${payload.macName} at ${payload.timestamp}.`
         );
 
@@ -423,7 +424,11 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       // 1. Alert on server config changes (Issue #6)
       const { results: accounts } = await env.DB.prepare("SELECT id FROM accounts ORDER BY id").all<{ id: number }>();
       for (const { id } of accounts) {
-        await checkConfigChanges(env, mailSenderFor(id), id, nowSec);
+        try {
+          await checkConfigChanges(env, mailSenderFor(id), nowSec);
+        } catch (err) {
+          console.error("could not check configuration changes for Account", id, err);
+        }
       }
 
       // 2. Close episodes silent for > 30 minutes
@@ -477,12 +482,16 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           .bind(row.mac_id, row.account_id, row.mac_name, nowSec, silentSince)
           .run();
         const minutesSilent = Math.floor((nowSec - silentSince) / 60);
-        await sendGapAlert(
-          env,
-          mailSenderFor(row.account_id),
-          row,
-          `Nightloch has not received a Heartbeat from ${row.mac_name} for ${minutesSilent} minutes.`
-        );
+        try {
+          await sendGapAlert(
+            env,
+            mailSenderFor(row.account_id),
+            row.mac_name,
+            `Nightloch has not received a Heartbeat from ${row.mac_name} for ${minutesSilent} minutes.`
+          );
+        } catch (err) {
+          console.error("could not send the Heartbeat Gap Alert for Mac", row.mac_id, err);
+        }
       }
 
       // 4. Refresh Tor relay list hourly from Onionoo

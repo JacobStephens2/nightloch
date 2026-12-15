@@ -212,6 +212,46 @@ describe("Seam A: Nightloch Worker + D1", () => {
     expect(changes[0].text).toContain("old: other-partner@example.com\n  new: new-other@example.com");
   });
 
+  it("keeps sending other Accounts' weekly Reports when one Account's email fails", async () => {
+    const t = Date.parse("2026-12-14T02:05:00Z") / 1000;
+    const sent: EmailMessage[] = [];
+    const worker = createWorker({
+      clock: new FakeClock(t),
+      onionooFetcher: async () => '{"relays":[]}',
+      mailSender: {
+        async send(message) {
+          if (message.to.includes("partner@example.com")) throw new Error("Account #1 delivery failed");
+          sent.push(message);
+        },
+      },
+    });
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO accounts (id, monitored_user_email, created_at) VALUES (2, 'other-user@example.com', 0)"),
+      env.DB.prepare("INSERT INTO partners (account_id, name, email) VALUES (2, 'Other Partner', 'other-partner@example.com')"),
+    ]);
+
+    await Promise.allSettled([worker.scheduled({} as ScheduledController, makeWorkerEnv())]);
+    expect(sent.map((message) => message.to)).toContainEqual(["other-partner@example.com"]);
+  });
+
+  it("labels a renamed Mac's Coverage and Monitor states with its current name", async () => {
+    const t = Date.parse("2026-12-14T02:05:00Z") / 1000;
+    const clock = new FakeClock(t - 120);
+    const mail = new FakeMailSender();
+    const worker = createWorker({ clock, mailSender: mail, onionooFetcher: async () => '{"relays":[]}' });
+    for (const [time, macName] of [[t - 120, "Zebra"], [t - 60, "Alpha"]] as const) {
+      clock.setEpochSeconds(time);
+      const payload = { ...heartbeatContract, macName, timestamp: new Date(time * 1000).toISOString() };
+      expect((await signedPost(worker, "/v1/heartbeat", payload, time)).status).toBe(200);
+    }
+    clock.setEpochSeconds(t);
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    const report = mail.sent.find((message) => message.subject.startsWith("Weekly Accountability Report"));
+    expect(report?.text).toContain("Alpha: Awake & reporting");
+    expect(report?.text).toContain("[Alpha] sipEnabled: healthy");
+    expect(report?.text).not.toContain("Zebra");
+  });
+
   it("stores Heartbeats, returns updated vs unchanged relay list, and alerts once on >10m Heartbeat Gap", async () => {
     const t0 = Math.floor(new Date(heartbeatContract.timestamp).getTime() / 1000);
     const clock = new FakeClock(t0);

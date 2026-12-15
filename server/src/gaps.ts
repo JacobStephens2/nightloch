@@ -3,7 +3,7 @@ import { sendAlertEmail } from "./email";
 import { clip, Interval, subtract, totalSeconds } from "./intervals";
 import { Mac } from "./macs";
 import { addCoverage } from "./report";
-import { Env, HEARTBEAT_GAP_THRESHOLD_SECONDS, MailSender, OfflinePayload, PowerEvent } from "./types";
+import { AccountMailSender, Env, HEARTBEAT_GAP_THRESHOLD_SECONDS, OfflinePayload, PowerEvent } from "./types";
 
 export type GapExplanation =
   | { kind: "sleep" }
@@ -148,11 +148,11 @@ export async function storeOfflinePeriods(db: D1Database, mac: Mac, payload: Off
 /** Emails a Heartbeat Gap Alert unless gaps are on Dashboard-Only Delivery. */
 export async function sendGapAlert(
   env: Env,
-  mailSender: MailSender,
-  mac: Mac,
+  mailSender: AccountMailSender,
+  macName: string,
   text: string
 ): Promise<void> {
   if (deliveryFor(env, "heartbeat_gap") === "email") {
-    await sendAlertEmail(env, mailSender, mac, text);
+    await sendAlertEmail(env, mailSender, macName, text);
   }
 }

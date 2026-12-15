@@ -1,6 +1,6 @@
 import { FIRST_ACCOUNT_ID } from "./accounts";
 import { escapeHtml, htmlPage } from "./html";
-import { Clock, EmailMessage, MailSender } from "./types";
+import { AccountMailSender, Clock, EmailMessage, MailSender } from "./types";
 
 export const EMAIL_HISTORY_DAYS = 90;
 const EMAIL_HISTORY_LIMIT = 200;
@@ -20,12 +20,12 @@ function withoutLinks(text: string): string {
  * Wraps the real sender so every email, sent or failed, lands in the history.
  * A history write that fails is logged and never stops the email.
  */
-export class RecordingMailSender implements MailSender {
+export class RecordingMailSender implements AccountMailSender {
   constructor(
     private readonly db: D1Database,
     private readonly inner: MailSender,
     private readonly clock: Clock,
-    private readonly accountId: number
+    readonly accountId: number
   ) {}
 
   async send(message: EmailMessage): Promise<void> {

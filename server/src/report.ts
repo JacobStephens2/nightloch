@@ -1,8 +1,9 @@
 import { DASHBOARD_URL, Delivery } from "./delivery";
 import { getActivePartnerEmails, sendEmailToRecipients } from "./email";
+import { LATEST_HEARTBEATS_CTE } from "./heartbeats";
 import { Interval } from "./intervals";
 import { Mac } from "./macs";
-import { BLIND_SPOTS, Env, MailSender } from "./types";
+import { AccountMailSender, BLIND_SPOTS, Env } from "./types";
 
 export type CoverageBucket =
   | "awake_minutes"
@@ -169,7 +170,7 @@ export function formatDurationMinutes(seconds: number): string {
 export async function maybeSendWeeklyReports(
   env: Env,
   accounts: number[],
-  mailSenderFor: (accountId: number) => MailSender,
+  mailSenderFor: (accountId: number) => AccountMailSender,
   nowDate: Date
 ): Promise<void> {
   const db = env.DB;
@@ -187,7 +188,8 @@ export async function maybeSendWeeklyReports(
   for (const accountId of accounts) {
     if (sentAccounts.has(accountId)) continue;
 
-    const recipients = await getActivePartnerEmails(db, accountId);
+    const mailSender = mailSenderFor(accountId);
+    const recipients = await getActivePartnerEmails(db, mailSender.accountId);
     if (recipients.length === 0) continue;
 
     // The hourly rollup may not have run since the last Heartbeats.
@@ -195,19 +197,24 @@ export async function maybeSendWeeklyReports(
       await rollupAndPrune(db, nowSec);
       rolledUp = true;
     }
-    await sendWeeklyReport(env, accountId, mailSenderFor(accountId), recipients, ny.weekKey, nowSec);
+    try {
+      await sendWeeklyReport(env, mailSender, recipients, ny.weekKey, nowSec);
+    } catch (err) {
+      // An unsent Report remains eligible for the next cron run.
+      console.error("could not send the weekly Report for Account", accountId, err);
+    }
   }
 }
 
 async function sendWeeklyReport(
   env: Env,
-  accountId: number,
-  mailSender: MailSender,
+  mailSender: AccountMailSender,
   recipients: string[],
   weekKey: string,
   nowSec: number
 ): Promise<void> {
   const db = env.DB;
+  const { accountId } = mailSender;
   const weekEndSec = nowSec;
   const weekStartSec = weekEndSec - 7 * 86_400;
 
@@ -236,10 +243,17 @@ async function sendWeeklyReport(
 
   const coverageRows = await coverageBetween(db, accountId, weekStartSec, weekEndSec);
 
-  const { results: monitors } = await db
-    .prepare("SELECT mac_name, monitor_key, is_healthy FROM monitor_states WHERE account_id = ? ORDER BY mac_name, monitor_key")
+  const { results: latest } = await db
+    .prepare(`${LATEST_HEARTBEATS_CTE} SELECT mac_id, mac_name FROM latest WHERE account_id = ?`)
     .bind(accountId)
-    .all<{ mac_name: string; monitor_key: string; is_healthy: number }>();
+    .all<Pick<Mac, "mac_id" | "mac_name">>();
+  const currentNames = new Map(latest.map((mac) => [mac.mac_id, mac.mac_name]));
+  const currentName = (mac: Pick<Mac, "mac_id" | "mac_name">) => currentNames.get(mac.mac_id) ?? mac.mac_name;
+
+  const { results: monitors } = await db
+    .prepare("SELECT mac_id, mac_name, monitor_key, is_healthy FROM monitor_states WHERE account_id = ? ORDER BY mac_name, monitor_key")
+    .bind(accountId)
+    .all<Pick<Mac, "mac_id" | "mac_name"> & { monitor_key: string; is_healthy: number }>();
 
   const episodeLines =
     emailedEpisodes.length === 0
@@ -257,14 +271,14 @@ async function sendWeeklyReport(
       ? ["  Awake & reporting: 0.0h | Explained sleep/shutdown: 0.0h | Offline: 0.0h | Unexplained gaps: 0.0h"]
       : coverageRows.map(
           (c) =>
-            `  - ${c.mac_name}: Awake & reporting ${(c.awake_m / 60).toFixed(1)}h | Explained sleep/shutdown ${(c.sleep_m / 60).toFixed(1)}h | Offline ${(c.offline_m / 60).toFixed(1)}h | Unexplained gaps ${(c.gap_m / 60).toFixed(1)}h`
+            `  - ${currentName(c)}: Awake & reporting ${(c.awake_m / 60).toFixed(1)}h | Explained sleep/shutdown ${(c.sleep_m / 60).toFixed(1)}h | Offline ${(c.offline_m / 60).toFixed(1)}h | Unexplained gaps ${(c.gap_m / 60).toFixed(1)}h`
         );
 
   const monitorLines =
     monitors.length === 0
       ? ["  No monitors recorded yet"]
       : monitors.map(
-          (m) => `  - [${m.mac_name}] ${m.monitor_key}: ${m.is_healthy === 1 ? "healthy" : "UNHEALTHY"}`
+          (m) => `  - [${currentName(m)}] ${m.monitor_key}: ${m.is_healthy === 1 ? "healthy" : "UNHEALTHY"}`
         );
 
   const blindSpotLines = BLIND_SPOTS.map((spot) => `  - ${spot}`);
@@ -291,7 +305,6 @@ async function sendWeeklyReport(
   await sendEmailToRecipients(
     env,
     mailSender,
-    accountId,
     recipients,
     `Weekly Accountability Report (${weekKey})`,
     body
@@ -304,5 +317,4 @@ async function sendWeeklyReport(
     )
     .bind(accountId, weekKey, nowSec)
     .run();
-
 }
