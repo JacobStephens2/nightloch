@@ -218,6 +218,29 @@ describe("Partner dashboard and dashboard-only delivery", () => {
     expect(html).not.toContain("<img src=x");
   });
 
+  it("sends someone already signed in from the sign-in page to the dashboard", async () => {
+    const mail = new FakeMailSender();
+    const worker = createWorker({ clock: new FakeClock(T0), mailSender: mail });
+    const loginPage = (cookie?: string) =>
+      worker.fetch(
+        new Request("https://app.nightloch.com/login", { headers: cookie ? { Cookie: cookie } : {}, redirect: "manual" }),
+        makeWorkerEnv()
+      );
+
+    const signedOut = await loginPage();
+    expect(signedOut.status).toBe(200);
+    expect(await signedOut.text()).toContain('action="/login"');
+    expect((await loginPage("nl_session=" + "0".repeat(64))).status).toBe(200);
+
+    await worker.fetch(formPost("/login", { email: "partner@example.com" }), makeWorkerEnv());
+    const signIn = await worker.fetch(formPost("/auth", { token: linkTokenFrom(mail.sent[0]) }), makeWorkerEnv());
+    const cookie = (signIn.headers.get("Set-Cookie") ?? "").split(";")[0];
+
+    const signedIn = await loginPage(cookie);
+    expect(signedIn.status).toBe(303);
+    expect(signedIn.headers.get("Location")).toBe("/dashboard");
+  });
+
   it("summarises dashboard-only episodes in the weekly Report as a count, without their details", async () => {
     const reportEpoch = Math.floor(new Date("2026-12-14T01:00:00Z").getTime() / 1000); // Sun 8pm EST
     const mail = new FakeMailSender();
