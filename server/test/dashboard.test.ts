@@ -6,7 +6,8 @@ import detectionTorRelay from "../../contracts/detection-tor-relay.json";
 import heartbeatContract from "../../contracts/heartbeat.json";
 import wakeContract from "../../contracts/wake.json";
 import { signPayload } from "../src/hmac";
-import { Clock, EmailMessage, Env, MailSender } from "../src/types";
+import { escapeHtml } from "../src/html";
+import { BLIND_SPOTS, Clock, EmailMessage, Env, MailSender } from "../src/types";
 import { createWorker } from "../src/worker";
 
 const DASHBOARD_ONLY = "capture_hidden_window,protected_video";
@@ -239,6 +240,19 @@ describe("Partner dashboard and dashboard-only delivery", () => {
     const signedIn = await loginPage(cookie);
     expect(signedIn.status).toBe(303);
     expect(signedIn.headers.get("Location")).toBe("/dashboard");
+  });
+
+  it("doesn't list Blind Spots on the dashboard, so it gives no ideas for getting around Nightloch", async () => {
+    const mail = new FakeMailSender();
+    const worker = createWorker({ clock: new FakeClock(T0), mailSender: mail });
+    await worker.fetch(formPost("/login", { email: "partner@example.com" }), makeWorkerEnv());
+    const signIn = await worker.fetch(formPost("/auth", { token: linkTokenFrom(mail.sent[mail.sent.length - 1]) }), makeWorkerEnv());
+    const cookie = (signIn.headers.get("Set-Cookie") ?? "").split(";")[0];
+    const html = await (
+      await worker.fetch(new Request("https://app.nightloch.com/dashboard", { headers: { Cookie: cookie } }), makeWorkerEnv())
+    ).text();
+    expect(html).not.toContain("can't see");
+    for (const spot of BLIND_SPOTS) expect(html).not.toContain(escapeHtml(spot));
   });
 
   it("summarises dashboard-only episodes in the weekly Report as a count, without their details", async () => {

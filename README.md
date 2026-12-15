@@ -24,4 +24,4 @@ The design reasons are in [`docs/adr/`](docs/adr/), and the terms are defined in
 
 ## Limits
 
-Nightloch makes impulsive evasion visible. It isn't built to stop someone determined to forge its reports ([ADR 0002](docs/adr/0002-tamper-evident-against-impulse-not-forgery.md)), and it can't see other devices. The Dashboard lists what it can't see.
+Nightloch makes impulsive evasion visible. It isn't built to stop someone determined to forge its reports ([ADR 0002](docs/adr/0002-tamper-evident-against-impulse-not-forgery.md)), and it can't see other devices. The weekly Report lists what it can't see.
