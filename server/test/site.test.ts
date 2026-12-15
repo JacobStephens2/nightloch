@@ -77,6 +77,16 @@ describe("nightloch.com", () => {
     expect(html).toContain("https://github.com/JacobStephens2/nightloch");
   });
 
+  it("shows what a Partner receives and pictures the idea, with text alternatives", async () => {
+    const { get } = setup();
+    const html = await (await get("https://nightloch.com/")).text();
+    expect(html).toContain('aria-label="An example Alert email a Partner receives"');
+    expect(html).toContain("Partners never see the screen");
+    const diagrams = html.match(/<svg[^>]*role="img"[^>]*aria-label="[^"]+"/g) ?? [];
+    expect(diagrams).toHaveLength(2);
+    expect(html).not.toMatch(/<svg[\s\S]*?<script/);
+  });
+
   it("sends www to the bare domain", async () => {
     const { get } = setup();
     const res = await get("https://www.nightloch.com/anything");

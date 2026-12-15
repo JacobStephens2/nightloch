@@ -46,6 +46,7 @@ const STYLE = `
   h2 { font-size: 28px; margin: 0 0 12px; letter-spacing: -0.005em; }
   .lead { color: var(--muted); max-width: 720px; margin: 0 0 32px; }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
+  .grid.four { grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); }
   .card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 22px; }
   .card h3 { margin: 0 0 6px; font-size: 18px; }
   .card p { margin: 0; color: var(--muted); font-size: 16px; }
@@ -59,6 +60,34 @@ const STYLE = `
   .trap { position: absolute; left: -10000px; width: 1px; height: 1px; overflow: hidden; }
   .fine { color: var(--muted); font-size: 14px; margin: 14px 0 0; }
   .problem { color: #ffb4a8; font-size: 15px; margin: 0 0 16px; }
+  .hero-grid { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 48px; align-items: center; }
+  .hero-grid > * { min-width: 0; }
+  @media (max-width: 880px) { .hero-grid { grid-template-columns: 1fr; } }
+  figure { margin: 0; }
+  figcaption { color: var(--muted); font-size: 14px; margin-top: 12px; }
+  .mail { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.35); }
+  .mail-bar { display: flex; gap: 6px; padding: 12px 14px; border-bottom: 1px solid var(--line); }
+  .mail-bar span { width: 10px; height: 10px; border-radius: 50%; background: var(--line); }
+  .mail-head { padding: 14px 18px; border-bottom: 1px solid var(--line); font-size: 14px; color: var(--muted); }
+  .mail-head div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mail-head strong { color: var(--text); font-weight: 600; }
+  .mail-body { padding: 18px; font-size: 15px; }
+  .hero .mail-body p { font-size: 15px; color: var(--text); max-width: none; margin: 0 0 14px; }
+  .facts { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 14px; padding: 0; list-style: none; }
+  .facts li { font-size: 13px; border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; color: var(--muted); }
+  .hero .mail-body .no-screen { font-size: 13px; color: var(--accent); margin: 0; }
+  .diagram { overflow-x: auto; margin: 0 0 32px; }
+  .diagram svg { display: block; width: 100%; min-width: 640px; height: auto; }
+  .dg text { fill: var(--text); font-size: 15px; font-family: inherit; }
+  .dg text.muted { fill: var(--muted); font-size: 13px; }
+  .dg text.title { font-weight: 600; font-size: 16px; }
+  .dg text.hot { fill: var(--accent); }
+  .dg .box { fill: var(--panel); stroke: var(--line); stroke-width: 1.5; }
+  .dg .box.hot { stroke: var(--accent); }
+  .dg .ln { fill: none; stroke: var(--muted); stroke-width: 1.5; }
+  .dg .ln.hot { stroke: var(--accent); stroke-dasharray: 7 5; }
+  .dg .head { fill: var(--muted); }
+  .dg .head.hot { fill: var(--accent); }
   section.first { border-top: 0; }
   .message { padding: 120px 0; }
   footer { border-top: 1px solid var(--line); padding: 28px 0 48px; color: var(--muted); font-size: 14px; }
@@ -113,19 +142,60 @@ function requestForm(values: { name?: string; email?: string; note?: string } = 
 function homePage(): Response {
   return sitePage(
     "Nightloch · Accountability that notices when it's being got around",
-    `<div class="hero"><div class="wrap">
+    `<div class="hero"><div class="wrap hero-grid">
+  <div>
   <h1>Accountability that notices when it's being got around.</h1>
   <p>Nightloch is for someone who wants to stop looking at pornography and has chosen to put friction and accountability in place. It watches your Mac for the quiet ways around your other accountability tools, and tells your accountability&nbsp;partners.</p>
   <div class="cta">
     <a class="button" href="#request">Request access</a>
     <a class="button ghost" href="${CODE_URL}">Read the source</a>
   </div>
+  </div>
+  <figure class="mail" aria-label="An example Alert email a Partner receives">
+    <div class="mail-bar"><span></span><span></span><span></span></div>
+    <div class="mail-head">
+      <div>From: <strong>Nightloch</strong></div>
+      <div>To: <strong>Robin</strong> (Partner)</div>
+      <div>Subject: <strong>Accountability check-in needed (Pat's MacBook)</strong></div>
+    </div>
+    <div class="mail-body">
+      <p>Process <strong>tor</strong> opened a connection to a public Tor relay at 11:42 PM on Pat's MacBook.</p>
+      <ul class="facts"><li>What</li><li>When</li><li>Which app</li></ul>
+      <p class="no-screen">No screenshot. Partners never see the screen.</p>
+    </div>
+  </figure>
 </div></div>
 
 <section><div class="wrap">
   <h2>The gap it closes</h2>
   <p class="lead">Screenshot-based accountability apps and filters work well until the person they protect, who usually keeps admin rights on their own Mac, steps around them. Nightloch doesn't try to block that. Anything it blocked, an admin could unblock. It makes stepping around visible, so the conversation happens.</p>
-  <div class="grid">
+  <figure class="diagram">
+    <svg class="dg" viewBox="0 0 960 300" role="img" aria-label="The usual path runs through the screenshot accountability app to your Partners. A way around skips that app, and that is the path Nightloch watches: it sends your Partners an Alert.">
+      <rect class="box" x="20" y="40" width="200" height="220" rx="12"/>
+      <text class="title" x="120" y="144" text-anchor="middle">What you do</text>
+      <text class="title" x="120" y="166" text-anchor="middle">on your Mac</text>
+      <rect class="box" x="330" y="60" width="260" height="70" rx="12"/>
+      <text class="title" x="460" y="90" text-anchor="middle">Screenshot accountability app</text>
+      <text class="muted" x="460" y="113" text-anchor="middle">e.g. EverAccountable</text>
+      <text class="muted" x="460" y="155" text-anchor="middle">can't see what goes around it</text>
+      <rect class="box hot" x="330" y="170" width="260" height="70" rx="12"/>
+      <text class="title hot" x="460" y="200" text-anchor="middle">Nightloch</text>
+      <text class="muted" x="460" y="223" text-anchor="middle">notices the way around</text>
+      <rect class="box" x="740" y="40" width="200" height="220" rx="12"/>
+      <text class="title" x="840" y="155" text-anchor="middle">Your Partners</text>
+      <line class="ln" x1="220" y1="95" x2="321" y2="95"/><polygon class="head" points="330,95 321,90 321,100"/>
+      <text class="muted" x="275" y="85" text-anchor="middle">captured</text>
+      <line class="ln" x1="590" y1="95" x2="731" y2="95"/><polygon class="head" points="740,95 731,90 731,100"/>
+      <text class="muted" x="665" y="85" text-anchor="middle">screenshots</text>
+      <line class="ln hot" x1="220" y1="205" x2="321" y2="205"/><polygon class="head hot" points="330,205 321,200 321,210"/>
+      <text class="muted" x="275" y="195" text-anchor="middle">a way around</text>
+      <line class="ln hot" x1="590" y1="205" x2="731" y2="205"/><polygon class="head hot" points="740,205 731,200 731,210"/>
+      <text class="hot" x="665" y="195" text-anchor="middle">Alert</text>
+      <text class="muted" x="665" y="226" text-anchor="middle">the facts only</text>
+    </svg>
+    <figcaption>Your other accountability tools cover the usual path. Nightloch covers the way around them.</figcaption>
+  </figure>
+  <div class="grid four">
     <div class="card"><h3>Tor</h3><p>Tor running on the Mac, or connections to Tor relays.</p></div>
     <div class="card"><h3>Hidden from screen capture</h3><p>Windows that opt out of screenshots, and copy-protected video.</p></div>
     <div class="card"><h3>Monitors that stop</h3><p>Your screenshot accountability app stopping or losing its Screen Recording permission, and System Integrity Protection being turned off.</p></div>
@@ -136,6 +206,37 @@ function homePage(): Response {
 <section><div class="wrap steps">
   <h2>How it works</h2>
   <p class="lead">Three parts, so that no one of them can be switched off quietly.</p>
+  <figure class="diagram">
+    <svg class="dg" viewBox="0 0 960 320" role="img" aria-label="The Nightloch agent on your Mac sends a signed check-in to the Nightloch server about once a minute, and the server sends your Partners Alerts and Reports. The Mac also pings a watchdog in your Partner's own account, which emails them if the pings stop, without going through the server.">
+      <rect class="box" x="20" y="40" width="200" height="150" rx="12"/>
+      <text class="title" x="120" y="82" text-anchor="middle">Your Mac</text>
+      <text class="muted" x="120" y="108" text-anchor="middle">Nightloch agent</text>
+      <text class="muted" x="120" y="130" text-anchor="middle">checks every few seconds</text>
+      <rect class="box" x="380" y="40" width="200" height="150" rx="12"/>
+      <text class="title" x="480" y="82" text-anchor="middle">Nightloch server</text>
+      <text class="muted" x="480" y="108" text-anchor="middle">tells silence apart from</text>
+      <text class="muted" x="480" y="130" text-anchor="middle">sleep, shutdown and Wi-Fi</text>
+      <rect class="box" x="740" y="40" width="200" height="150" rx="12"/>
+      <text class="title" x="840" y="82" text-anchor="middle">Your Partners</text>
+      <text class="muted" x="840" y="108" text-anchor="middle">Alert emails</text>
+      <text class="muted" x="840" y="130" text-anchor="middle">a weekly Report</text>
+      <text class="muted" x="840" y="152" text-anchor="middle">a dashboard</text>
+      <line class="ln" x1="220" y1="105" x2="371" y2="105"/><polygon class="head" points="380,105 371,100 371,110"/>
+      <text class="muted" x="300" y="93" text-anchor="middle">signed check-in</text>
+      <text class="muted" x="300" y="126" text-anchor="middle">about once a minute</text>
+      <line class="ln" x1="580" y1="105" x2="731" y2="105"/><polygon class="head" points="740,105 731,100 731,110"/>
+      <text class="muted" x="660" y="93" text-anchor="middle">Alerts and</text>
+      <text class="muted" x="660" y="126" text-anchor="middle">Reports</text>
+      <rect class="box hot" x="740" y="230" width="200" height="70" rx="12"/>
+      <text class="title hot" x="840" y="259" text-anchor="middle">Watchdog</text>
+      <text class="muted" x="840" y="282" text-anchor="middle">in your Partner's own account</text>
+      <polyline class="ln hot" points="120,190 120,265 731,265"/><polygon class="head hot" points="740,265 731,260 731,270"/>
+      <text class="muted" x="430" y="255" text-anchor="middle">ping, without going through the server</text>
+      <line class="ln hot" x1="840" y1="230" x2="840" y2="199"/><polygon class="head hot" points="840,190 835,199 845,199"/>
+      <text class="muted" x="828" y="216" text-anchor="end">emails if the pings stop</text>
+    </svg>
+    <figcaption>If the Mac goes silent, or the server does, your Partners still hear about it.</figcaption>
+  </figure>
   <div class="grid">
     <div class="card"><h3>On the Mac</h3><p>A small agent checks every few seconds and sends a signed check-in about once a minute.</p></div>
     <div class="card"><h3>To your partners</h3><p>An email the moment something serious happens, a weekly report that covers the quiet weeks too, and a dashboard of what needs a conversation.</p></div>
