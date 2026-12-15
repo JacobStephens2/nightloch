@@ -97,6 +97,11 @@ export interface EmailMessage {
   text: string;
   /** Where replies go, in Resend's field name. */
   reply_to?: string[];
+  /**
+   * What the Email History stores instead of the subject and text, for mail that carries
+   * a stranger's details and isn't about the Monitored User. It's never sent to Resend.
+   */
+  history?: { subject: string; text: string };
 }
 
 export interface MailSender {

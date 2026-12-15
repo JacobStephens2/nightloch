@@ -77,11 +77,11 @@ A mark a Partner puts on a finished Episode to say the conversation happened. It
 _Avoid_: dismissed, resolved, acknowledged
 
 **Email History**:
-Every email Nightloch sent or tried to send in the last 90 days (the latest 200), shown on the Dashboard to Partners and the Monitored User. Sign-in and invitation links are removed before it's stored.
+Every email Nightloch sent or tried to send in the last 90 days (the latest 200), shown on the Dashboard to Partners and the Monitored User. Sign-in and invitation links are removed before it's stored, and an Access Request is recorded without the requester's details.
 _Avoid_: outbox, mail log
 
 **Access Request**:
-A message someone sends from the public site at nightloch.com asking to use Nightloch or to be someone's Partner. It's emailed to the maintainer; it grants nothing by itself.
+A message someone sends from the public site at nightloch.com asking to use Nightloch or to be someone's Partner. It's emailed to the Monitored User who runs this Nightloch, and it grants nothing by itself. The Email History records only that one arrived, not who sent it.
 _Avoid_: signup, registration
 
 **Coverage**:

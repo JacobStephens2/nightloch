@@ -1,6 +1,7 @@
-import { normalizeEmail } from "./auth";
+import { isValidEmail, monitoredUserEmail, normalizeEmail } from "./auth";
 import { DEFAULT_FROM_EMAIL } from "./email";
 import { escapeHtml, htmlResponse } from "./html";
+import { MAX_NAME_LENGTH } from "./invitations";
 import { Env, MailSender } from "./types";
 
 /** The public site at nightloch.com: what Nightloch is, and a way to ask for access. */
@@ -10,11 +11,10 @@ export const SITE_WWW_HOST = "www.nightloch.com";
 const APP_LOGIN_URL = "https://app.nightloch.com/login";
 const CODE_URL = "https://github.com/JacobStephens2/nightloch";
 
-const EMAIL_PATTERN = /^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/;
-const MAX_NAME = 80;
 const MAX_NOTE = 2000;
 /** Caps on what a public form can make Nightloch email its owner. */
 const DAILY_EMAIL_LIMIT = 20;
+const DAY_SECONDS = 86_400;
 export const ACCESS_REQUEST_DAYS = 90;
 
 export interface SiteDeps {
@@ -57,6 +57,8 @@ const STYLE = `
   textarea { min-height: 110px; resize: vertical; }
   .trap { position: absolute; left: -10000px; width: 1px; height: 1px; overflow: hidden; }
   .fine { color: var(--muted); font-size: 14px; margin: 14px 0 0; }
+  .problem { color: #ffb4a8; font-size: 15px; margin: 0 0 16px; }
+  section.first { border-top: 0; }
   .message { padding: 120px 0; }
   footer { border-top: 1px solid var(--line); padding: 28px 0 48px; color: var(--muted); font-size: 14px; }
   footer .wrap { display: flex; gap: 20px; flex-wrap: wrap; justify-content: space-between; }
@@ -94,16 +96,16 @@ ${main}
 
 function requestForm(values: { name?: string; email?: string; note?: string } = {}, problem = ""): string {
   return `<form class="request" method="post" action="/request-access">
-  ${problem ? `<p class="fine" role="alert" style="color:#ffb4a8;margin:0 0 16px">${escapeHtml(problem)}</p>` : ""}
+  ${problem ? `<p class="problem" role="alert">${escapeHtml(problem)}</p>` : ""}
   <label for="name">Your name</label>
-  <input id="name" name="name" required maxlength="${MAX_NAME}" autocomplete="name" value="${escapeHtml(values.name ?? "")}">
+  <input id="name" name="name" required maxlength="${MAX_NAME_LENGTH}" autocomplete="name" value="${escapeHtml(values.name ?? "")}">
   <label for="email">Email</label>
   <input id="email" name="email" type="email" required autocomplete="email" value="${escapeHtml(values.email ?? "")}">
   <label for="note">Anything about your setup (optional)</label>
   <textarea id="note" name="note" maxlength="${MAX_NOTE}" placeholder="Which Mac, which accountability tools you use now, who your partners are.">${escapeHtml(values.note ?? "")}</textarea>
   <div class="trap" aria-hidden="true"><label for="website">Leave this empty</label><input id="website" name="website" tabindex="-1" autocomplete="off"></div>
   <button class="button" type="submit">Request access</button>
-  <p class="fine">Your request is emailed to Nightloch's maintainer, who will reply personally. Nothing else is done with it.</p>
+  <p class="fine">Your request is emailed to the person who runs Nightloch, who will reply personally. It's kept for ${ACCESS_REQUEST_DAYS} days to limit spam, then deleted, and it's never shared.</p>
 </form>`;
 }
 
@@ -124,8 +126,8 @@ function homePage(): Response {
   <p class="lead">Screenshot-based accountability apps and filters work well until the person they protect, who usually keeps admin rights on their own Mac, steps around them. Nightloch doesn't try to block that. Anything it blocked, an admin could unblock. It makes stepping around visible, so the conversation happens.</p>
   <div class="grid">
     <div class="card"><h3>Tor</h3><p>Tor running on the Mac, or connections to Tor relays.</p></div>
-    <div class="card"><h3>Hidden from screen capture</h3><p>Windows that opt out of screenshots, and copy-protected video that captures as black.</p></div>
-    <div class="card"><h3>Monitors that stop</h3><p>Your screenshot app stopping or losing its Screen Recording permission, and System Integrity Protection being turned off.</p></div>
+    <div class="card"><h3>Hidden from screen capture</h3><p>Windows that opt out of screenshots, and copy-protected video.</p></div>
+    <div class="card"><h3>Monitors that stop</h3><p>Your screenshot accountability app stopping, and System Integrity Protection being turned off.</p></div>
     <div class="card"><h3>Silence</h3><p>Nightloch going quiet, told apart from sleep, shutdown and lost Wi-Fi. Uninstalls and setting changes are reported too.</p></div>
   </div>
 </div></section>
@@ -167,41 +169,53 @@ function thanksPage(): Response {
   );
 }
 
+/** The request form again, with what the visitor typed and why it didn't go through. */
+function retryPage(values: { name: string; email: string; note: string }, problem: string, status: number): Response {
+  return sitePage(
+    "Request access · Nightloch",
+    `<section id="request" class="first"><div class="wrap"><h2>Request access</h2>${requestForm(values, problem)}</div></section>`,
+    status
+  );
+}
+
+/** Drops control characters, so a name can't add lines to an email's headers. */
+function plainText(value: string): string {
+  return value.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "").trim();
+}
+
 async function handleAccessRequest(request: Request, env: Env, deps: SiteDeps): Promise<Response> {
   const form = await request.formData();
-  const name = String(form.get("name") ?? "").trim();
+  const name = plainText(String(form.get("name") ?? "")).replace(/[\r\n\t]+/g, " ");
   const email = normalizeEmail(String(form.get("email") ?? ""));
-  const note = String(form.get("note") ?? "").trim().slice(0, MAX_NOTE);
+  const note = plainText(String(form.get("note") ?? "")).slice(0, MAX_NOTE);
+  const values = { name, email, note };
 
   // Bots fill every field; people never see this one.
   if (String(form.get("website") ?? "") !== "") return thanksPage();
 
-  if (name.length === 0 || name.length > MAX_NAME || !EMAIL_PATTERN.test(email)) {
-    return sitePage(
-      "Request access · Nightloch",
-      `<section id="request" style="border-top:0"><div class="wrap"><h2>Request access</h2>${requestForm(
-        { name, email, note },
-        "Please give your name and a valid email address."
-      )}</div></section>`,
-      400
-    );
+  if (name.length === 0 || name.length > MAX_NAME_LENGTH || !isValidEmail(email)) {
+    return retryPage(values, "Please give your name and a valid email address.", 400);
   }
 
-  const dayAgo = deps.nowSec - 86_400;
+  const owner = monitoredUserEmail(env);
+  if (!owner) return retryPage(values, "Requests can't be sent right now. Please try again later.", 503);
+
   const counts = await env.DB.prepare(
-    `SELECT COUNT(*) AS today, SUM(email = ?) AS fromThem
-     FROM access_requests WHERE emailed = 1 AND created_at > ?`
+    "SELECT COUNT(*) AS today, SUM(email = ?) AS fromThem FROM access_requests WHERE created_at > ?"
   )
-    .bind(email, dayAgo)
+    .bind(email, deps.nowSec - DAY_SECONDS)
     .first<{ today: number; fromThem: number | null }>();
-  const owner = normalizeEmail(env.MONITORED_USER_EMAIL || "");
-  const shouldEmail = owner.length > 0 && (counts?.today ?? 0) < DAILY_EMAIL_LIMIT && (counts?.fromThem ?? 0) === 0;
+  if ((counts?.fromThem ?? 0) > 0) {
+    return sitePage(
+      "Thanks · Nightloch",
+      `<div class="message"><div class="wrap"><h1>We already have your request from today.</h1><p class="lead">You'll get a reply by email. <a href="/">Back to Nightloch</a></p></div></div>`
+    );
+  }
+  if ((counts?.today ?? 0) >= DAILY_EMAIL_LIMIT) {
+    return retryPage(values, "Nightloch has had a lot of requests today. Please try again tomorrow.", 429);
+  }
 
-  await env.DB.prepare("INSERT INTO access_requests (created_at, name, email, note, emailed) VALUES (?, ?, ?, ?, ?)")
-    .bind(deps.nowSec, name, email, note, shouldEmail ? 1 : 0)
-    .run();
-
-  if (shouldEmail) {
+  try {
     await deps.mailSender.send({
       from: env.FROM_EMAIL || DEFAULT_FROM_EMAIL,
       to: [owner],
@@ -209,8 +223,21 @@ async function handleAccessRequest(request: Request, env: Env, deps: SiteDeps): 
       reply_to: [email],
       subject: `Nightloch access request from ${name}`,
       text: `${name} (${email}) asked for access to Nightloch on nightloch.com.\n\n${note ? `They wrote:\n\n${note}\n\n` : ""}Reply to this email to answer them.`,
+      // The requester is a stranger to the Partners who read the Email History.
+      history: {
+        subject: "Nightloch access request",
+        text: "Someone asked for access on nightloch.com. Their details went only to this email's recipient.",
+      },
     });
+  } catch (err) {
+    console.error("could not send access request", err);
+    return retryPage(values, "Your request couldn't be sent. Please try again in a few minutes.", 503);
   }
+
+  // Only requests that were emailed are kept, for the daily limits above.
+  await env.DB.prepare("INSERT INTO access_requests (created_at, name, email, note, emailed) VALUES (?, ?, ?, ?, 1)")
+    .bind(deps.nowSec, name, email, note)
+    .run();
   return thanksPage();
 }
 

@@ -27,14 +27,15 @@ export class RecordingMailSender implements MailSender {
   ) {}
 
   async send(message: EmailMessage): Promise<void> {
+    const { history, ...outgoing } = message;
     let error: string | null = null;
     try {
-      await this.inner.send(message);
+      await this.inner.send(outgoing);
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
       throw err;
     } finally {
-      await this.record(message, error);
+      await this.record(history ? { ...outgoing, ...history } : outgoing, error);
     }
   }
 

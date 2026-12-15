@@ -22,6 +22,13 @@ export function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
 }
 
+const EMAIL_PATTERN = /^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/;
+
+/** A plausible address: something@domain.tld, with no spaces or markup characters. */
+export function isValidEmail(email: string): boolean {
+  return EMAIL_PATTERN.test(email);
+}
+
 export function monitoredUserEmail(env: Env): string {
   return normalizeEmail(env.MONITORED_USER_EMAIL || "");
 }

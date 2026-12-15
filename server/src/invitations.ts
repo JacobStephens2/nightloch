@@ -1,4 +1,4 @@
-import { AuthDeps, currentSessionEmail, monitoredUserEmail, normalizeEmail, startSession } from "./auth";
+import { AuthDeps, currentSessionEmail, isValidEmail, monitoredUserEmail, normalizeEmail, startSession } from "./auth";
 import { randomToken, sha256Hex, TOKEN_PATTERN } from "./crypto";
 import { DEFAULT_FROM_EMAIL, getActivePartnerEmails, sendEmailToRecipients } from "./email";
 import { escapeHtml, htmlPage, redirect } from "./html";
@@ -6,8 +6,7 @@ import { Env } from "./types";
 
 export const INVITATION_TTL_SECONDS = 7 * 86_400;
 const INVITATION_TTL_DAYS = INVITATION_TTL_SECONDS / 86_400;
-const EMAIL_PATTERN = /^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/;
-const MAX_NAME_LENGTH = 80;
+export const MAX_NAME_LENGTH = 80;
 
 function isMonitoredUser(env: Env, email: string): boolean {
   const monitored = monitoredUserEmail(env);
@@ -37,7 +36,7 @@ const NOT_TOLD = () =>
 
 /** Why this address can't be invited, or null if it can. Every Partner row counts, removed ones too. */
 async function inviteRefusal(env: Env, name: string, email: string): Promise<string | null> {
-  if (name.length === 0 || name.length > MAX_NAME_LENGTH || !EMAIL_PATTERN.test(email)) {
+  if (name.length === 0 || name.length > MAX_NAME_LENGTH || !isValidEmail(email)) {
     return `Give a name (up to ${MAX_NAME_LENGTH} characters) and an email address.`;
   }
   if (mailbox(email) === mailbox(monitoredUserEmail(env))) return "You can't be your own Partner.";
