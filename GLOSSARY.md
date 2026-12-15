@@ -80,6 +80,10 @@ _Avoid_: dismissed, resolved, acknowledged
 Every email Nightloch sent or tried to send in the last 90 days (the latest 200), shown on the Dashboard to Partners and the Monitored User. Sign-in and invitation links are removed before it's stored.
 _Avoid_: outbox, mail log
 
+**Access Request**:
+A message someone sends from the public site at nightloch.com asking to use Nightloch or to be someone's Partner. It's emailed to the maintainer; it grants nothing by itself.
+_Avoid_: signup, registration
+
 **Coverage**:
 How much of a period the Mac was awake and sending Heartbeats, explained as asleep or shut down, explained as offline, or silent without explanation.
 _Avoid_: uptime

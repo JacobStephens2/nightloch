@@ -1,0 +1,227 @@
+import { normalizeEmail } from "./auth";
+import { DEFAULT_FROM_EMAIL } from "./email";
+import { escapeHtml, htmlResponse } from "./html";
+import { Env, MailSender } from "./types";
+
+/** The public site at nightloch.com: what Nightloch is, and a way to ask for access. */
+
+export const SITE_HOST = "nightloch.com";
+export const SITE_WWW_HOST = "www.nightloch.com";
+const APP_LOGIN_URL = "https://app.nightloch.com/login";
+const CODE_URL = "https://github.com/JacobStephens2/nightloch";
+
+const EMAIL_PATTERN = /^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/;
+const MAX_NAME = 80;
+const MAX_NOTE = 2000;
+/** Caps on what a public form can make Nightloch email its owner. */
+const DAILY_EMAIL_LIMIT = 20;
+export const ACCESS_REQUEST_DAYS = 90;
+
+export interface SiteDeps {
+  nowSec: number;
+  mailSender: MailSender;
+}
+
+const STYLE = `
+  :root { --bg: #0b1020; --panel: #121a30; --line: #24304f; --text: #e8ecf4; --muted: #a3adc2; --accent: #9cc7ff; --accent-ink: #0b1020; }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 17px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
+  a { color: var(--accent); }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 0 24px; }
+  header { position: sticky; top: 0; background: rgba(11, 16, 32, 0.92); border-bottom: 1px solid var(--line); z-index: 1; }
+  header .wrap { display: flex; align-items: center; justify-content: space-between; height: 64px; }
+  .brand { color: var(--text); text-decoration: none; font-weight: 700; font-size: 19px; letter-spacing: 0.02em; }
+  .brand span { color: var(--accent); }
+  .signin { color: var(--text); text-decoration: none; border: 1px solid var(--line); padding: 7px 16px; border-radius: 8px; font-size: 15px; }
+  .signin:hover { border-color: var(--accent); }
+  .hero { padding: 96px 0 72px; }
+  .hero h1 { font-size: clamp(34px, 5vw, 54px); line-height: 1.12; margin: 0 0 22px; max-width: 820px; letter-spacing: -0.01em; }
+  .hero p { color: var(--muted); font-size: 20px; max-width: 700px; margin: 0 0 34px; }
+  .cta { display: flex; gap: 14px; flex-wrap: wrap; }
+  .button { display: inline-block; background: var(--accent); color: var(--accent-ink); font-weight: 600; text-decoration: none; padding: 12px 22px; border-radius: 10px; border: 1px solid var(--accent); line-height: 1.4; font: inherit; font-weight: 600; cursor: pointer; }
+  .button.ghost { background: transparent; color: var(--text); border: 1px solid var(--line); }
+  section { padding: 64px 0; border-top: 1px solid var(--line); }
+  h2 { font-size: 28px; margin: 0 0 12px; letter-spacing: -0.005em; }
+  .lead { color: var(--muted); max-width: 720px; margin: 0 0 32px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 22px; }
+  .card h3 { margin: 0 0 6px; font-size: 18px; }
+  .card p { margin: 0; color: var(--muted); font-size: 16px; }
+  .steps { counter-reset: step; }
+  .steps .card h3::before { counter-increment: step; content: counter(step); display: inline-grid; place-items: center; width: 26px; height: 26px; margin-right: 10px; border-radius: 50%; background: var(--accent); color: var(--accent-ink); font-size: 14px; }
+  form.request { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 28px; max-width: 620px; }
+  label { display: block; font-size: 15px; color: var(--muted); margin: 0 0 6px; }
+  input, textarea { width: 100%; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin: 0 0 18px; }
+  input:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+  textarea { min-height: 110px; resize: vertical; }
+  .trap { position: absolute; left: -10000px; width: 1px; height: 1px; overflow: hidden; }
+  .fine { color: var(--muted); font-size: 14px; margin: 14px 0 0; }
+  .message { padding: 120px 0; }
+  footer { border-top: 1px solid var(--line); padding: 28px 0 48px; color: var(--muted); font-size: 14px; }
+  footer .wrap { display: flex; gap: 20px; flex-wrap: wrap; justify-content: space-between; }
+  footer a { color: var(--muted); }
+`;
+
+function sitePage(title: string, main: string, status = 200): Response {
+  return htmlResponse(
+    `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(title)}</title>
+<meta name="description" content="Nightloch tells your accountability partners when Tor, a window hidden from screen capture, or a stopped monitor gets around the accountability software on your Mac.">
+<style>${STYLE}</style>
+</head>
+<body>
+<header><div class="wrap">
+  <a class="brand" href="/">Night<span>loch</span></a>
+  <a class="signin" href="${APP_LOGIN_URL}">Sign in</a>
+</div></header>
+<main>
+${main}
+</main>
+<footer><div class="wrap">
+  <span>Nightloch · accountability for the Mac</span>
+  <span><a href="${CODE_URL}">Source code</a> · <a href="${APP_LOGIN_URL}">Partner and member sign-in</a></span>
+</div></footer>
+</body>
+</html>`,
+    status
+  );
+}
+
+function requestForm(values: { name?: string; email?: string; note?: string } = {}, problem = ""): string {
+  return `<form class="request" method="post" action="/request-access">
+  ${problem ? `<p class="fine" role="alert" style="color:#ffb4a8;margin:0 0 16px">${escapeHtml(problem)}</p>` : ""}
+  <label for="name">Your name</label>
+  <input id="name" name="name" required maxlength="${MAX_NAME}" autocomplete="name" value="${escapeHtml(values.name ?? "")}">
+  <label for="email">Email</label>
+  <input id="email" name="email" type="email" required autocomplete="email" value="${escapeHtml(values.email ?? "")}">
+  <label for="note">Anything about your setup (optional)</label>
+  <textarea id="note" name="note" maxlength="${MAX_NOTE}" placeholder="Which Mac, which accountability tools you use now, who your partners are.">${escapeHtml(values.note ?? "")}</textarea>
+  <div class="trap" aria-hidden="true"><label for="website">Leave this empty</label><input id="website" name="website" tabindex="-1" autocomplete="off"></div>
+  <button class="button" type="submit">Request access</button>
+  <p class="fine">Your request is emailed to Nightloch's maintainer, who will reply personally. Nothing else is done with it.</p>
+</form>`;
+}
+
+function homePage(): Response {
+  return sitePage(
+    "Nightloch · Accountability that notices when it's being got around",
+    `<div class="hero"><div class="wrap">
+  <h1>Accountability that notices when it's being got around.</h1>
+  <p>Nightloch is for someone who wants to stop looking at pornography and has chosen to put friction and accountability in place. It watches your Mac for the quiet ways around your other accountability tools, and tells your accountability partners.</p>
+  <div class="cta">
+    <a class="button" href="#request">Request access</a>
+    <a class="button ghost" href="${CODE_URL}">Read the source</a>
+  </div>
+</div></div>
+
+<section><div class="wrap">
+  <h2>The gap it closes</h2>
+  <p class="lead">Screenshot-based accountability apps and filters work well until the person they protect, who usually keeps admin rights on their own Mac, steps around them. Nightloch doesn't try to block that. Anything it blocked, an admin could unblock. It makes stepping around visible, so the conversation happens.</p>
+  <div class="grid">
+    <div class="card"><h3>Tor</h3><p>Tor running on the Mac, or connections to Tor relays.</p></div>
+    <div class="card"><h3>Hidden from screen capture</h3><p>Windows that opt out of screenshots, and copy-protected video that captures as black.</p></div>
+    <div class="card"><h3>Monitors that stop</h3><p>Your screenshot app stopping or losing its Screen Recording permission, and System Integrity Protection being turned off.</p></div>
+    <div class="card"><h3>Silence</h3><p>Nightloch going quiet, told apart from sleep, shutdown and lost Wi-Fi. Uninstalls and setting changes are reported too.</p></div>
+  </div>
+</div></section>
+
+<section><div class="wrap steps">
+  <h2>How it works</h2>
+  <p class="lead">Three parts, so that no one of them can be switched off quietly.</p>
+  <div class="grid">
+    <div class="card"><h3>On the Mac</h3><p>A small agent checks every few seconds and sends a signed check-in about once a minute.</p></div>
+    <div class="card"><h3>To your partners</h3><p>An email the moment something serious happens, a weekly report that covers the quiet weeks too, and a dashboard of what needs a conversation.</p></div>
+    <div class="card"><h3>In their hands</h3><p>A free watchdog in your partner's own account emails them if the Mac stops checking in, even if Nightloch's server is turned off.</p></div>
+  </div>
+</div></section>
+
+<section><div class="wrap">
+  <h2>What it will never do</h2>
+  <div class="grid">
+    <div class="card"><h3>Never sees your screen</h3><p>Partners get the facts of an event: what, when, and which app. Never a screenshot.</p></div>
+    <div class="card"><h3>Never blocks</h3><p>It only observes and reports, so there's nothing to defeat and no false sense of safety.</p></div>
+    <div class="card"><h3>Nothing hidden</h3><p>The code is public, so your partners can check exactly what Nightloch does and doesn't do.</p></div>
+  </div>
+</div></section>
+
+<section id="request"><div class="wrap">
+  <h2>Request access</h2>
+  <p class="lead">Nightloch is early and runs on macOS. If you'd like to use it, or be someone's partner on it, say hello.</p>
+  ${requestForm()}
+</div></section>`
+  );
+}
+
+function thanksPage(): Response {
+  return sitePage(
+    "Thanks · Nightloch",
+    `<div class="message"><div class="wrap">
+  <h1>Thanks, your request is in.</h1>
+  <p class="lead">You'll get a reply by email. <a href="/">Back to Nightloch</a></p>
+</div></div>`
+  );
+}
+
+async function handleAccessRequest(request: Request, env: Env, deps: SiteDeps): Promise<Response> {
+  const form = await request.formData();
+  const name = String(form.get("name") ?? "").trim();
+  const email = normalizeEmail(String(form.get("email") ?? ""));
+  const note = String(form.get("note") ?? "").trim().slice(0, MAX_NOTE);
+
+  // Bots fill every field; people never see this one.
+  if (String(form.get("website") ?? "") !== "") return thanksPage();
+
+  if (name.length === 0 || name.length > MAX_NAME || !EMAIL_PATTERN.test(email)) {
+    return sitePage(
+      "Request access · Nightloch",
+      `<section id="request" style="border-top:0"><div class="wrap"><h2>Request access</h2>${requestForm(
+        { name, email, note },
+        "Please give your name and a valid email address."
+      )}</div></section>`,
+      400
+    );
+  }
+
+  const dayAgo = deps.nowSec - 86_400;
+  const counts = await env.DB.prepare(
+    `SELECT COUNT(*) AS today, SUM(email = ?) AS fromThem
+     FROM access_requests WHERE emailed = 1 AND created_at > ?`
+  )
+    .bind(email, dayAgo)
+    .first<{ today: number; fromThem: number | null }>();
+  const owner = normalizeEmail(env.MONITORED_USER_EMAIL || "");
+  const shouldEmail = owner.length > 0 && (counts?.today ?? 0) < DAILY_EMAIL_LIMIT && (counts?.fromThem ?? 0) === 0;
+
+  await env.DB.prepare("INSERT INTO access_requests (created_at, name, email, note, emailed) VALUES (?, ?, ?, ?, ?)")
+    .bind(deps.nowSec, name, email, note, shouldEmail ? 1 : 0)
+    .run();
+
+  if (shouldEmail) {
+    await deps.mailSender.send({
+      from: env.FROM_EMAIL || DEFAULT_FROM_EMAIL,
+      to: [owner],
+      cc: [],
+      reply_to: [email],
+      subject: `Nightloch access request from ${name}`,
+      text: `${name} (${email}) asked for access to Nightloch on nightloch.com.\n\n${note ? `They wrote:\n\n${note}\n\n` : ""}Reply to this email to answer them.`,
+    });
+  }
+  return thanksPage();
+}
+
+export async function pruneAccessRequests(db: D1Database, nowSec: number): Promise<void> {
+  await db.prepare("DELETE FROM access_requests WHERE created_at < ?").bind(nowSec - ACCESS_REQUEST_DAYS * 86_400).run();
+}
+
+/** Every request to nightloch.com. The app's pages and API are never served here. */
+export async function handleSiteRequest(request: Request, env: Env, deps: SiteDeps): Promise<Response> {
+  const url = new URL(request.url);
+  if (url.pathname === "/" && request.method === "GET") return homePage();
+  if (url.pathname === "/request-access" && request.method === "POST") return handleAccessRequest(request, env, deps);
+  return sitePage("Not found · Nightloch", `<div class="message"><div class="wrap"><h1>Page not found</h1><p class="lead"><a href="/">Back to Nightloch</a></p></div></div>`, 404);
+}

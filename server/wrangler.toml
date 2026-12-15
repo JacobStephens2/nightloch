@@ -1,7 +1,11 @@
 name = "nightloch"
 main = "src/index.ts"
 compatibility_date = "2025-04-01"
-routes = [{ pattern = "app.nightloch.com", custom_domain = true }]
+routes = [
+  { pattern = "app.nightloch.com", custom_domain = true },
+  { pattern = "nightloch.com", custom_domain = true },
+  { pattern = "www.nightloch.com", custom_domain = true },
+]
 
 [[d1_databases]]
 binding = "DB"

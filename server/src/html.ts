@@ -30,6 +30,11 @@ export function htmlPage(title: string, body: string, status = 200, headers: Rec
 ${body}
 </body>
 </html>`;
+  return htmlResponse(html, status, headers);
+}
+
+/** An HTML response with the headers every Nightloch page gets: no scripts, no framing. */
+export function htmlResponse(html: string, status = 200, headers: Record<string, string> = {}): Response {
   return new Response(html, {
     status,
     headers: {

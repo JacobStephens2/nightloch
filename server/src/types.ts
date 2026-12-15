@@ -95,6 +95,8 @@ export interface EmailMessage {
   cc: string[];
   subject: string;
   text: string;
+  /** Where replies go, in Resend's field name. */
+  reply_to?: string[];
 }
 
 export interface MailSender {

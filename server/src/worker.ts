@@ -1,6 +1,7 @@
 import { checkConfigChanges } from "./config";
 import { pruneAuth } from "./auth";
 import { pruneEmailHistory, RecordingMailSender } from "./emailHistory";
+import { handleSiteRequest, pruneAccessRequests, SITE_HOST, SITE_WWW_HOST } from "./site";
 import { handleDashboardRequest } from "./dashboard";
 import { deliveryFor } from "./delivery";
 import { formatDetectionBody, lateNote, ResendMailSender, sendAlertEmail } from "./email";
@@ -113,6 +114,15 @@ export function createWorker(overrides: WorkerOverrides = {}) {
   return {
     async fetch(request: Request, env: Env): Promise<Response> {
       const url = new URL(request.url);
+      if (url.hostname === SITE_WWW_HOST) {
+        return new Response(null, { status: 301, headers: { Location: `https://${SITE_HOST}/` } });
+      }
+      if (url.hostname === SITE_HOST) {
+        return handleSiteRequest(request, env, {
+          nowSec: Math.floor(getClock().now().getTime() / 1000),
+          mailSender: getMailSender(env),
+        });
+      }
       if (request.method === "GET" && url.pathname === "/health") {
         return jsonResponse({ ok: true });
       }
@@ -506,6 +516,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         await rollupAndPrune(env.DB, nowSec);
         await pruneAuth(env.DB, nowSec);
         await pruneEmailHistory(env.DB, nowSec);
+        await pruneAccessRequests(env.DB, nowSec);
       }
 
       // 6. Send the Sunday 8pm ET Report
