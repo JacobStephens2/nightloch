@@ -37,6 +37,7 @@ const STYLE = `
   .signin:hover { border-color: var(--accent); }
   .hero { padding: 96px 0 72px; }
   .hero h1 { font-size: clamp(34px, 5vw, 54px); line-height: 1.12; margin: 0 0 22px; max-width: 820px; letter-spacing: -0.01em; }
+  p, h1, h2, h3 { text-wrap: pretty; }
   .hero p { color: var(--muted); font-size: 20px; max-width: 700px; margin: 0 0 34px; }
   .cta { display: flex; gap: 14px; flex-wrap: wrap; }
   .button { display: inline-block; background: var(--accent); color: var(--accent-ink); font-weight: 600; text-decoration: none; padding: 12px 22px; border-radius: 10px; border: 1px solid var(--accent); line-height: 1.4; font: inherit; font-weight: 600; cursor: pointer; }
@@ -114,7 +115,7 @@ function homePage(): Response {
     "Nightloch · Accountability that notices when it's being got around",
     `<div class="hero"><div class="wrap">
   <h1>Accountability that notices when it's being got around.</h1>
-  <p>Nightloch is for someone who wants to stop looking at pornography and has chosen to put friction and accountability in place. It watches your Mac for the quiet ways around your other accountability tools, and tells your accountability partners.</p>
+  <p>Nightloch is for someone who wants to stop looking at pornography and has chosen to put friction and accountability in place. It watches your Mac for the quiet ways around your other accountability tools, and tells your accountability&nbsp;partners.</p>
   <div class="cta">
     <a class="button" href="#request">Request access</a>
     <a class="button ghost" href="${CODE_URL}">Read the source</a>
