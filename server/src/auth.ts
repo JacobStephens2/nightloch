@@ -17,11 +17,20 @@ function sessionCookie(value: string, maxAgeSeconds: number): string {
   return `${SESSION_COOKIE}=${value}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}`;
 }
 
+/** An address as stored and compared: trimmed and lower-cased. */
+export function normalizeEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
+
+export function monitoredUserEmail(env: Env): string {
+  return normalizeEmail(env.MONITORED_USER_EMAIL || "");
+}
+
 /** Active Partners and the Monitored User may sign in. */
 async function allowedEmails(env: Env): Promise<string[]> {
   const partners = await getActivePartnerEmails(env.DB);
   return [...partners, env.MONITORED_USER_EMAIL || ""]
-    .map((e) => e.trim().toLowerCase())
+    .map(normalizeEmail)
     .filter((e) => e.length > 0);
 }
 
@@ -52,7 +61,7 @@ export async function currentSessionEmail(request: Request, env: Env, nowSec: nu
  * a Partner here, even if their address is also registered as one (ADR 0004).
  */
 export async function partnerName(env: Env, email: string): Promise<string | null> {
-  const monitored = (env.MONITORED_USER_EMAIL || "").trim().toLowerCase();
+  const monitored = monitoredUserEmail(env);
   if (!monitored || email === monitored) return null;
   const row = await env.DB.prepare("SELECT name FROM partners WHERE active = 1 AND LOWER(TRIM(email)) = ?")
     .bind(email)
@@ -75,7 +84,7 @@ ${message ? `<p class="note">${escapeHtml(message)}</p>` : ""}
 
 export async function handleLoginRequest(request: Request, env: Env, deps: AuthDeps): Promise<Response> {
   const form = await request.formData();
-  const email = String(form.get("email") ?? "").trim().toLowerCase();
+  const email = normalizeEmail(String(form.get("email") ?? ""));
 
   if (email && (await allowedEmails(env)).includes(email)) {
     const token = randomToken();
