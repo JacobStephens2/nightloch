@@ -12,6 +12,10 @@ _Avoid_: user (ambiguous), client, subject
 A person who receives Alerts and Reports about the Monitored User and checks in with them.
 _Avoid_: ally, accountability partner (fine in prose, but the term is Partner), admin
 
+**Invitation**:
+An emailed link the Monitored User sends from the Dashboard to make someone a Partner. Nobody is added until the invitee accepts, and every Partner is told at both steps. See ADR 0005.
+_Avoid_: request, signup
+
 ## What is watched
 
 **Monitor**:
@@ -71,6 +75,10 @@ _Avoid_: dismissed, resolved, ignored
 **Talked About**:
 A mark a Partner puts on a finished Episode to say the conversation happened. It records who and when, and the Partner can undo it. The Monitored User can't set it. See ADR 0004.
 _Avoid_: dismissed, resolved, acknowledged
+
+**Email History**:
+Every email Nightloch sent or tried to send in the last 90 days (the latest 200), shown on the Dashboard to Partners and the Monitored User. Sign-in and invitation links are removed before it's stored.
+_Avoid_: outbox, mail log
 
 **Coverage**:
 How much of a period the Mac was awake and sending Heartbeats, explained as asleep or shut down, explained as offline, or silent without explanation.

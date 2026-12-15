@@ -1,5 +1,6 @@
 import { checkConfigChanges } from "./config";
 import { pruneAuth } from "./auth";
+import { pruneEmailHistory, RecordingMailSender } from "./emailHistory";
 import { handleDashboardRequest } from "./dashboard";
 import { deliveryFor } from "./delivery";
 import { formatDetectionBody, lateNote, ResendMailSender, sendAlertEmail } from "./email";
@@ -106,7 +107,7 @@ async function unconfirmedSilence(db: D1Database, macName: string, nowSec: numbe
 export function createWorker(overrides: WorkerOverrides = {}) {
   const getClock = (): Clock => overrides.clock ?? { now: () => new Date() };
   const getMailSender = (env: Env): MailSender =>
-    overrides.mailSender ?? new ResendMailSender(env.RESEND_API_KEY);
+    new RecordingMailSender(env.DB, overrides.mailSender ?? new ResendMailSender(env.RESEND_API_KEY), getClock());
   const getFetcher = (): OnionooFetcher => overrides.onionooFetcher ?? defaultOnionooFetcher;
 
   return {
@@ -504,6 +505,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       if (nowDate.getUTCMinutes() === 0) {
         await rollupAndPrune(env.DB, nowSec);
         await pruneAuth(env.DB, nowSec);
+        await pruneEmailHistory(env.DB, nowSec);
       }
 
       // 6. Send the Sunday 8pm ET Report
