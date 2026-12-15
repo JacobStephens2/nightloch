@@ -157,8 +157,16 @@ describe("nightloch.com", () => {
     expect((await request({ name: "Robin", email: "robin@example.org" })).status).toBe(200);
     expect(mail.sent).toHaveLength(1);
 
+    // No Operator address set, and no Monitored User on Account #1 to fall back to.
+    await env.DB.exec("UPDATE accounts SET monitored_user_email = ''");
     const noOwner = await request({ name: "Pat", email: "pat@example.org" }, { MONITORED_USER_EMAIL: "" });
     expect(noOwner.status).toBe(503);
+  });
+
+  it("sends Access Requests to the Operator when one is set", async () => {
+    const { mail, request } = setup();
+    await request({ name: "Robin", email: "robin@example.org" }, { OPERATOR_EMAIL: "Operator@Example.net " });
+    expect(mail.sent.map((m) => m.to)).toEqual([["operator@example.net"]]);
   });
 
   it("strips control characters from the name before it reaches the subject", async () => {

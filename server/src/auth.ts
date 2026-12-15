@@ -29,14 +29,38 @@ export function isValidEmail(email: string): boolean {
   return EMAIL_PATTERN.test(email);
 }
 
-export function monitoredUserEmail(env: Env): string {
-  return normalizeEmail(env.MONITORED_USER_EMAIL || "");
+/** The Account every row belongs to until there is more than one (ADR 0006). */
+export const FIRST_ACCOUNT_ID = 1;
+
+/**
+ * The Monitored User's address, from their Account. Account #1 starts empty and is filled
+ * from the single-user server's MONITORED_USER_EMAIL secret on first use, so the real
+ * address stays out of the repo and the secret can be removed afterwards.
+ */
+export async function monitoredUserEmail(env: Env): Promise<string> {
+  const row = await env.DB.prepare("SELECT monitored_user_email FROM accounts WHERE id = ?")
+    .bind(FIRST_ACCOUNT_ID)
+    .first<{ monitored_user_email: string }>();
+  const stored = normalizeEmail(row?.monitored_user_email ?? "");
+  if (stored) return stored;
+  const fromSecret = normalizeEmail(env.MONITORED_USER_EMAIL || "");
+  if (fromSecret && row) {
+    await env.DB.prepare("UPDATE accounts SET monitored_user_email = ? WHERE id = ? AND monitored_user_email = ''")
+      .bind(fromSecret, FIRST_ACCOUNT_ID)
+      .run();
+  }
+  return fromSecret;
+}
+
+/** Who runs the service and receives Access Requests: the Operator, or until one is set, Account #1's Monitored User. */
+export async function operatorEmail(env: Env): Promise<string> {
+  return normalizeEmail(env.OPERATOR_EMAIL || "") || (await monitoredUserEmail(env));
 }
 
 /** Active Partners and the Monitored User may sign in. */
 async function allowedEmails(env: Env): Promise<string[]> {
   const partners = await getActivePartnerEmails(env.DB);
-  return [...partners, env.MONITORED_USER_EMAIL || ""]
+  return [...partners, await monitoredUserEmail(env)]
     .map(normalizeEmail)
     .filter((e) => e.length > 0);
 }
@@ -68,7 +92,7 @@ export async function currentSessionEmail(request: Request, env: Env, nowSec: nu
  * a Partner here, even if their address is also registered as one (ADR 0004).
  */
 export async function partnerName(env: Env, email: string): Promise<string | null> {
-  const monitored = monitoredUserEmail(env);
+  const monitored = await monitoredUserEmail(env);
   if (!monitored || email === monitored) return null;
   const row = await env.DB.prepare("SELECT name FROM partners WHERE active = 1 AND LOWER(TRIM(email)) = ?")
     .bind(email)

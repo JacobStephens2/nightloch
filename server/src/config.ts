@@ -1,3 +1,4 @@
+import { monitoredUserEmail } from "./auth";
 import { sha256Hex } from "./crypto";
 import { dashboardOnlySignals } from "./delivery";
 import { getActivePartnerEmails, sendEmailToRecipients } from "./email";
@@ -38,7 +39,7 @@ async function buildConfigSnapshot(db: D1Database, env: Env): Promise<ConfigSnap
   const partnerEmails = (await getActivePartnerEmails(db)).slice().sort();
   return {
     partnerEmails,
-    monitoredUserEmail: env.MONITORED_USER_EMAIL || "",
+    monitoredUserEmail: await monitoredUserEmail(env),
     heartbeatGapThresholdSeconds: HEARTBEAT_GAP_THRESHOLD_SECONDS,
     episodeCloseThresholdSeconds: EPISODE_CLOSE_THRESHOLD_SECONDS,
     dashboardOnlySignals: dashboardOnlySignals(env),

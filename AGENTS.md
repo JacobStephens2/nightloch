@@ -20,7 +20,7 @@ Run Wrangler through `scripts/wrangler`, never bare `wrangler`. It unsets the sh
 
 The Resend sending key lives in vaulted-agent as `RESEND_NIGHTLOCH_WORKER_API_KEY`, never in the repo. Set it as a Worker secret without printing it: `va bash -c './scripts/wrangler secret put RESEND_API_KEY <<< "$RESEND_NIGHTLOCH_WORKER_API_KEY"'`.
 
-Provisioned: Worker `nightloch` on custom domain `app.nightloch.com`, and D1 database `nightloch` (`be12ee78-802f-4ffd-886e-eb53c60b7623`). Worker secrets: `HMAC_SECRET`, `RESEND_API_KEY`, and `MONITORED_USER_EMAIL` (a secret, not a `[vars]` entry, so the real address stays out of the repo).
+Provisioned: Worker `nightloch` on custom domain `app.nightloch.com`, and D1 database `nightloch` (`be12ee78-802f-4ffd-886e-eb53c60b7623`). Worker secrets: `HMAC_SECRET`, `RESEND_API_KEY`, `MONITORED_USER_EMAIL` and optionally `OPERATOR_EMAIL` (secrets, not `[vars]` entries, so real addresses stay out of the repo). `MONITORED_USER_EMAIL` only seeds Account #1's Monitored User address on first use; after that the Account is the source. `OPERATOR_EMAIL` receives Access Requests and falls back to Account #1's Monitored User.
 
 ## Agent skills
 

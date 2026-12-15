@@ -1,3 +1,4 @@
+import { monitoredUserEmail } from "./auth";
 import { DetectionPayload, EmailMessage, Env, MailSender } from "./types";
 
 export const DEFAULT_FROM_EMAIL = "alerts@nightloch.com";
@@ -42,7 +43,8 @@ export async function sendEmailToRecipients(
   if (recipients.length === 0) {
     return;
   }
-  const cc = env.MONITORED_USER_EMAIL ? [env.MONITORED_USER_EMAIL] : [];
+  const monitored = await monitoredUserEmail(env);
+  const cc = monitored ? [monitored] : [];
   await mailSender.send({
     from: env.FROM_EMAIL || DEFAULT_FROM_EMAIL,
     to: recipients,

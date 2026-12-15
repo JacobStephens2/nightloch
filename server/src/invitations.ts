@@ -8,8 +8,8 @@ export const INVITATION_TTL_SECONDS = 7 * 86_400;
 const INVITATION_TTL_DAYS = INVITATION_TTL_SECONDS / 86_400;
 export const MAX_NAME_LENGTH = 80;
 
-function isMonitoredUser(env: Env, email: string): boolean {
-  const monitored = monitoredUserEmail(env);
+async function isMonitoredUser(env: Env, email: string): Promise<boolean> {
+  const monitored = await monitoredUserEmail(env);
   return monitored.length > 0 && email === monitored;
 }
 
@@ -39,7 +39,7 @@ async function inviteRefusal(env: Env, name: string, email: string): Promise<str
   if (name.length === 0 || name.length > MAX_NAME_LENGTH || !isValidEmail(email)) {
     return `Give a name (up to ${MAX_NAME_LENGTH} characters) and an email address.`;
   }
-  if (mailbox(email) === mailbox(monitoredUserEmail(env))) return "You can't be your own Partner.";
+  if (mailbox(email) === mailbox(await monitoredUserEmail(env))) return "You can't be your own Partner.";
   const { results } = await env.DB.prepare("SELECT email, active FROM partners").all<{ email: string; active: number }>();
   const match = results.find((p) => mailbox(p.email) === mailbox(email));
   if (match) {
@@ -58,7 +58,7 @@ async function inviteRefusal(env: Env, name: string, email: string): Promise<str
 export async function handleInvite(request: Request, env: Env, deps: AuthDeps): Promise<Response> {
   const viewer = await currentSessionEmail(request, env, deps.nowSec);
   if (!viewer) return redirect("/login");
-  if (!isMonitoredUser(env, viewer)) {
+  if (!(await isMonitoredUser(env, viewer))) {
     return refusal("Only the Monitored User can invite", "Partners are invited by the person they hold accountable.", 403);
   }
 
@@ -67,6 +67,7 @@ export async function handleInvite(request: Request, env: Env, deps: AuthDeps): 
   const email = normalizeEmail(String(form.get("email") ?? ""));
   const refused = await inviteRefusal(env, name, email);
   if (refused) return refusal("Invitation not sent", refused, 400);
+  const monitored = await monitoredUserEmail(env);
 
   try {
     await sendEmailToRecipients(
@@ -74,7 +75,7 @@ export async function handleInvite(request: Request, env: Env, deps: AuthDeps): 
       deps.mailSender,
       await getActivePartnerEmails(env.DB),
       `Nightloch: ${name} was invited as a Partner`,
-      `${monitoredUserEmail(env)} invited ${name} (${email}) to be a Partner.
+      `${monitored} invited ${name} (${email}) to be a Partner.
 
 ${name} becomes a Partner only by accepting within ${INVITATION_TTL_DAYS} days. You'll get another email if they do. Every Partner gets the same Alerts and Reports, and any Partner can mark an Episode as Talked About.
 
@@ -102,7 +103,7 @@ If you don't know who this is, ask about it.`
     subject: "You're invited to be a Nightloch Partner",
     text: `Hi ${name},
 
-${monitoredUserEmail(env)} has invited you to be one of their accountability Partners in Nightloch.
+${monitored} has invited you to be one of their accountability Partners in Nightloch.
 
 Nightloch watches their Mac for signs that its accountability software was stopped or got around: Tor, content hidden from screen capture, Monitors that stop, and long silences. As a Partner you'd get an email Alert when one of those happens, a weekly Report, and a dashboard showing what needs a conversation. You'd never see their screen.
 
@@ -196,7 +197,7 @@ export async function renderPartners(env: Env, viewer: string, nowSec: number): 
     ),
   ].join("");
 
-  const form = isMonitoredUser(env, viewer)
+  const form = (await isMonitoredUser(env, viewer))
     ? `<form method="post" action="/dashboard/invite">
   <input type="text" name="name" required maxlength="${MAX_NAME_LENGTH}" placeholder="Name">
   <input type="email" name="email" required placeholder="their@email.com">

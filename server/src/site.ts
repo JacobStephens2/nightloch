@@ -1,4 +1,4 @@
-import { isValidEmail, monitoredUserEmail, normalizeEmail } from "./auth";
+import { isValidEmail, normalizeEmail, operatorEmail } from "./auth";
 import { DEFAULT_FROM_EMAIL } from "./email";
 import { escapeHtml, htmlResponse } from "./html";
 import { MAX_NAME_LENGTH } from "./invitations";
@@ -299,7 +299,7 @@ async function handleAccessRequest(request: Request, env: Env, deps: SiteDeps): 
     return retryPage(values, "Please give your name and a valid email address.", 400);
   }
 
-  const owner = monitoredUserEmail(env);
+  const owner = await operatorEmail(env);
   if (!owner) return retryPage(values, "Requests can't be sent right now. Please try again later.", 503);
 
   const counts = await env.DB.prepare(
