@@ -4,11 +4,15 @@ import { Clock, EmailMessage, MailSender } from "./types";
 export const EMAIL_HISTORY_DAYS = 90;
 const EMAIL_HISTORY_LIMIT = 200;
 
-/** Links that sign someone in must never be readable from the history. */
+/**
+ * Links that sign someone in must never be readable from the history. Any 64-hex token
+ * is removed, whatever URL carries it, so a new link format can't slip through.
+ */
 function withoutLinks(text: string): string {
   return text
-    .replace(/https?:\/\/\S+\/auth\?token=[0-9a-f]{64}/g, "[sign-in link removed]")
-    .replace(/https?:\/\/\S+\/invite\?token=[0-9a-f]{64}/g, "[invitation link removed]");
+    .replace(/\S*\/auth\?token=[0-9a-f]{64}\S*/g, "[sign-in link removed]")
+    .replace(/\S*\/invite\?token=[0-9a-f]{64}\S*/g, "[invitation link removed]")
+    .replace(/\S*[0-9a-f]{64}\S*/gi, "[link removed]");
 }
 
 /**
@@ -44,7 +48,7 @@ export class RecordingMailSender implements MailSender {
           JSON.stringify(message.cc),
           message.subject,
           withoutLinks(message.text),
-          error
+          error === null ? null : withoutLinks(error)
         )
         .run();
     } catch (err) {

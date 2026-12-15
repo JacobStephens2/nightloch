@@ -136,4 +136,14 @@ describe("Email history on the dashboard", () => {
     ).text();
     expect(dashboard).toContain('href="/dashboard/emails"');
   });
+
+  it("never shows a usable invitation link", async () => {
+    const { history, mail, signIn, worker } = setup();
+    const { cookie } = await signIn(ME);
+    await worker.fetch(formPost("/dashboard/invite", { name: "Milan", email: "new.partner@example.com" }, cookie), workerEnv());
+    const token = mail.sent[mail.sent.length - 1].text.match(/invite\?token=([0-9a-f]{64})/)![1];
+    const html = await (await history(cookie)).text();
+    expect(html).not.toContain(token);
+    expect(html).toContain("[invitation link removed]");
+  });
 });
