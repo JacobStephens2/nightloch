@@ -1,3 +1,4 @@
+import { monitoredUserEmail, normalizeEmail } from "./accounts";
 import { randomToken, sha256Hex, TOKEN_PATTERN } from "./crypto";
 import { DEFAULT_FROM_EMAIL, getActivePartnerEmails } from "./email";
 import { escapeHtml, htmlPage, redirect } from "./html";
@@ -17,10 +18,6 @@ function sessionCookie(value: string, maxAgeSeconds: number): string {
   return `${SESSION_COOKIE}=${value}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}`;
 }
 
-/** An address as stored and compared: trimmed and lower-cased. */
-export function normalizeEmail(email: string): string {
-  return email.trim().toLowerCase();
-}
 
 const EMAIL_PATTERN = /^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/;
 
@@ -29,16 +26,10 @@ export function isValidEmail(email: string): boolean {
   return EMAIL_PATTERN.test(email);
 }
 
-export function monitoredUserEmail(env: Env): string {
-  return normalizeEmail(env.MONITORED_USER_EMAIL || "");
-}
-
 /** Active Partners and the Monitored User may sign in. */
 async function allowedEmails(env: Env): Promise<string[]> {
   const partners = await getActivePartnerEmails(env.DB);
-  return [...partners, env.MONITORED_USER_EMAIL || ""]
-    .map(normalizeEmail)
-    .filter((e) => e.length > 0);
+  return [...partners.map(normalizeEmail), await monitoredUserEmail(env)].filter((e) => e.length > 0);
 }
 
 function sessionTokenFrom(request: Request): string | null {
@@ -68,7 +59,7 @@ export async function currentSessionEmail(request: Request, env: Env, nowSec: nu
  * a Partner here, even if their address is also registered as one (ADR 0004).
  */
 export async function partnerName(env: Env, email: string): Promise<string | null> {
-  const monitored = monitoredUserEmail(env);
+  const monitored = await monitoredUserEmail(env);
   if (!monitored || email === monitored) return null;
   const row = await env.DB.prepare("SELECT name FROM partners WHERE active = 1 AND LOWER(TRIM(email)) = ?")
     .bind(email)

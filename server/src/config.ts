@@ -1,3 +1,4 @@
+import { monitoredUserEmail, normalizeEmail } from "./accounts";
 import { sha256Hex } from "./crypto";
 import { dashboardOnlySignals } from "./delivery";
 import { getActivePartnerEmails, sendEmailToRecipients } from "./email";
@@ -38,7 +39,7 @@ async function buildConfigSnapshot(db: D1Database, env: Env): Promise<ConfigSnap
   const partnerEmails = (await getActivePartnerEmails(db)).slice().sort();
   return {
     partnerEmails,
-    monitoredUserEmail: env.MONITORED_USER_EMAIL || "",
+    monitoredUserEmail: await monitoredUserEmail(env),
     heartbeatGapThresholdSeconds: HEARTBEAT_GAP_THRESHOLD_SECONDS,
     episodeCloseThresholdSeconds: EPISODE_CLOSE_THRESHOLD_SECONDS,
     dashboardOnlySignals: dashboardOnlySignals(env),
@@ -57,7 +58,8 @@ function diffConfigs(prev: ConfigSnapshot, next: ConfigSnapshot): string[] {
       `Partner recipients changed:\n  old: ${prev.partnerEmails.join(", ") || "(none)"}\n  new: ${next.partnerEmails.join(", ") || "(none)"}`
     );
   }
-  if (prev.monitoredUserEmail !== next.monitoredUserEmail) {
+  // Older baselines stored the secret as typed; compare addresses, not spelling.
+  if (normalizeEmail(prev.monitoredUserEmail) !== normalizeEmail(next.monitoredUserEmail)) {
     changes.push(
       `Monitored User email changed: old="${prev.monitoredUserEmail}" -> new="${next.monitoredUserEmail}"`
     );
