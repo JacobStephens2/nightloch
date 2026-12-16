@@ -1,5 +1,5 @@
 import { FIRST_ACCOUNT_ID, monitoredUserEmail, normalizeEmail } from "./accounts";
-import { ACCESS_REQUESTS_PATH, AuthDeps, isOperator, OPERATOR_LOGIN_PATH, sendSignInLink } from "./auth";
+import { ACCESS_REQUESTS_PATH, AuthDeps, isOperator, OPERATOR_LOGIN_PATH, OPERATOR_MACS_PATH, sendSignInLink } from "./auth";
 import { EMAIL_DELIVERY_LEASE_SECONDS } from "./email";
 import { escapeHtml, htmlPage, redirect } from "./html";
 import { Env } from "./types";
@@ -131,6 +131,7 @@ ${approvalAction(request, nowSec, hasAccount)}
   }).join("\n");
 
   return htmlPage("Access Requests", `<h1>Access Requests</h1>
+<p><a href="${OPERATOR_MACS_PATH}">Mac support</a></p>
 <form action="/operator/logout" method="post"><button type="submit">Sign out</button></form>
 ${message ? `<p class="note" role="alert">${escapeHtml(message)}</p>` : ""}
 ${items || '<p class="muted">No recent Access Requests.</p>'}`, status, {

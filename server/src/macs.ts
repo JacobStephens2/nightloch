@@ -10,6 +10,22 @@ export interface Mac {
   mac_name: string;
 }
 
+interface MacSupportDetails {
+  account_id: number;
+  mac_name: string;
+  last_heartbeat_at: number | null;
+  agent_version: string | null;
+}
+
+export async function macSupportDetails(db: D1Database, accountId?: number): Promise<MacSupportDetails[]> {
+  const where = accountId === undefined ? "" : "WHERE account_id = ?";
+  const query = db.prepare(
+    `SELECT account_id, COALESCE(last_heartbeat_mac_name, id) AS mac_name, last_heartbeat_at, agent_version
+     FROM macs ${where} ORDER BY account_id, mac_name, id`
+  );
+  return (await (accountId === undefined ? query : query.bind(accountId)).all<MacSupportDetails>()).results;
+}
+
 export async function authenticateMac(request: Request, rawBody: string, env: Env, nowSec: number) {
   const claimedId = request.headers.get("X-Nightloch-Mac-Id");
   const macId = claimedId ?? LEGACY_MAC_ID;

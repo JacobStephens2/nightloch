@@ -6,7 +6,7 @@
   "macHeartbeat": {
     "macId": "second-mac",
     "key": "another-synthetic-mac-key",
-    "signatureHex": "556bf5d0e00c6cba9c2121b688a15066b5658ed5bf1f8dc1484c2491f8023608",
+    "signatureHex": "f082299a582e17cddb0f8e3230fcc24886830c05857be14832868a185896605e",
     "timestamp": 1796925600
   }
 }

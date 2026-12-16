@@ -1,0 +1,157 @@
+import { applyD1Migrations, env } from "cloudflare:test";
+import { beforeAll, beforeEach, expect, it } from "vitest";
+import heartbeatContract from "../../contracts/heartbeat.json";
+import { signPayload } from "../src/hmac";
+import { EmailMessage, Env } from "../src/types";
+import { createWorker } from "../src/worker";
+
+const ORIGIN = "https://app.nightloch.com";
+const SUPPORT = "/operator/macs";
+const OPERATOR = "operator@example.com";
+const SECOND_USER = "jamie@example.com";
+const PARTNER = "partner@example.com";
+const SECOND_MAC_KEY = "faux-second-mac-key";
+const START = Date.parse("2026-12-15T18:00:00Z") / 1000;
+const testEnv: Env = { ...env, OPERATOR_EMAIL: OPERATOR };
+
+let now = START;
+let releaseTag = "v1.10.0";
+let releaseStatus = 200;
+const sent: EmailMessage[] = [];
+const overrides = {
+  clock: { now: () => new Date(now * 1000) },
+  mailSender: { async send(message: EmailMessage) { sent.push(message); } },
+  onionooFetcher: async () => '{"relays":[]}',
+  releaseFetcher: async () => Response.json({ tag_name: releaseTag }, { status: releaseStatus }),
+};
+const worker = createWorker(overrides);
+
+function request(path: string, form?: Record<string, string>, cookie?: string) {
+  return worker.fetch(new Request(ORIGIN + path, {
+    method: form ? "POST" : "GET",
+    headers: cookie ? { Cookie: cookie } : {},
+    body: form ? new URLSearchParams(form) : undefined,
+    redirect: "manual",
+  }), testEnv);
+}
+
+async function signIn(email: string, prefix = "") {
+  const start = sent.length;
+  expect((await request(prefix + "/login", { email })).status).toBe(200);
+  expect(sent.slice(start).map(({ to }) => to)).toEqual([[email]]);
+  const token = sent[start].text.match(/\?token=([a-f0-9]{64})/)![1];
+  const response = await request(prefix + "/auth", { token });
+  expect(response.status).toBe(303);
+  return response.headers.get("Set-Cookie")!.split(";")[0];
+}
+
+async function heartbeat(macId: string, name: string, version?: unknown) {
+  const body = JSON.stringify({
+    ...heartbeatContract,
+    macName: name,
+    timestamp: new Date(now * 1000).toISOString(),
+    agentVersion: version,
+  });
+  const key = macId === "legacy" ? env.HMAC_SECRET : SECOND_MAC_KEY;
+  const response = await worker.fetch(new Request(ORIGIN + "/v1/heartbeat", {
+    method: "POST",
+    headers: {
+      "X-Nightloch-Mac-Id": macId,
+      "X-Nightloch-Timestamp": String(now),
+      "X-Nightloch-Signature": await signPayload(key, now, body, macId),
+    },
+    body,
+  }), testEnv);
+  expect(response.status).toBe(200);
+}
+
+beforeAll(async () => {
+  await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO accounts (id, monitored_user_email, created_at) VALUES (2, ?, ?)").bind(SECOND_USER, START),
+    env.DB.prepare("INSERT INTO macs (id, account_id, signing_key) VALUES ('jamie', 2, ?), ('unseen', 2, 'faux-unseen-key')").bind(SECOND_MAC_KEY),
+    env.DB.prepare("INSERT INTO partners (account_id, name, email) VALUES (1, 'Partner', ?)").bind(PARTNER),
+  ]);
+});
+
+beforeEach(() => {
+  now = START;
+  releaseTag = "v1.10.0";
+  releaseStatus = 200;
+  sent.length = 0;
+});
+
+it("gives only the Operator each registered Mac's latest Heartbeat and version", async () => {
+  await heartbeat("legacy", "Alex Mac", "1.0.0");
+  now += 60;
+  await heartbeat("legacy", "Alex Mac", "1.1.0");
+  await heartbeat("jamie", "Jamie <Mac>", "2.0.0");
+  await env.DB.batch([
+    env.DB.prepare(`INSERT INTO episodes (mac_id, account_id, mac_name, signal, subject, started_at, last_seen_at)
+      VALUES ('jamie', 2, 'Jamie Mac', 'tor_process', 'Private Episode', ?, ?)`).bind(now, now),
+    env.DB.prepare(`INSERT INTO sent_emails (account_id, sent_at, to_json, cc_json, subject, text)
+      VALUES (2, ?, '[]', '[]', 'Private Report Subject', 'Private Email Body')`).bind(now),
+  ]);
+
+  const operatorCookie = await signIn(OPERATOR, "/operator");
+  const accessRequests = await request("/operator/access-requests", undefined, operatorCookie);
+  expect(await accessRequests.text()).toContain(`href="${SUPPORT}"`);
+  const response = await request(SUPPORT, undefined, operatorCookie);
+  expect(response.status).toBe(200);
+  const page = await response.text();
+  expect(page).toMatch(/Alex Mac.*Dec 15, 1:01 PM EST.*1\.1\.0/);
+  expect(page).toMatch(/Jamie &lt;Mac&gt;.*Dec 15, 1:01 PM EST.*2\.0\.0/);
+  expect(page).toMatch(/unseen.*No Heartbeats yet.*Unknown/);
+  expect(page).not.toMatch(/1\.0\.0|Private Episode|Private Report Subject|Private Email Body|C02NIGHTLOCH1|jamie@example\.com/);
+
+  for (const email of [null, env.MONITORED_USER_EMAIL, SECOND_USER, PARTNER]) {
+    const cookie = email ? await signIn(email) : undefined;
+    const denied = await request(SUPPORT, undefined, cookie);
+    expect(denied.status).toBe(303);
+    expect(denied.headers.get("Location")).toBe("/operator/login");
+  }
+
+  // The normal hourly prune removes raw Heartbeats after 14 days.
+  now = START + 15 * 86_400;
+  await worker.scheduled({ cron: "* * * * *" } as ScheduledController, testEnv);
+  expect(await request(SUPPORT, undefined, operatorCookie).then((res) => res.text()))
+    .toMatch(/Alex Mac.*Dec 15, 1:01 PM EST.*1\.1\.0/);
+});
+
+it("shows Update available only for older versions on the signed-in Account's Dashboard", async () => {
+  now += 3600;
+  const firstCookie = await signIn(env.MONITORED_USER_EMAIL);
+  const partnerCookie = await signIn(PARTNER);
+  const secondCookie = await signIn(SECOND_USER);
+  const firstDashboard = () => request("/dashboard", undefined, firstCookie).then((res) => res.text());
+  await heartbeat("legacy", "Alex Mac", "1.9.0");
+  await heartbeat("jamie", "Jamie Mac", "1.10.0");
+  expect(await firstDashboard()).not.toContain("Update available");
+
+  await worker.scheduled({ cron: "0 * * * *" } as ScheduledController, testEnv);
+  expect(await firstDashboard()).toMatch(/Alex Mac: Update available/);
+  expect(await request("/dashboard", undefined, partnerCookie).then((res) => res.text()))
+    .toMatch(/Alex Mac: Update available/);
+  expect(await request("/accounts/2/dashboard", undefined, secondCookie).then((res) => res.text()))
+    .not.toMatch(/Update available|Alex Mac/);
+
+  for (const version of ["1.10.0+local.3", "1.11.0", undefined, { malformed: true }]) {
+    now += 60;
+    await heartbeat("legacy", "Alex Mac", version);
+    expect(await firstDashboard()).not.toContain("Update available");
+  }
+  now += 60;
+  await heartbeat("legacy", "Alex Mac", "1.10.0-rc.1");
+  expect(await firstDashboard()).toContain("Update available");
+
+  // A newly published Release changes the comparison without changing the agent.
+  await heartbeat("legacy", "Alex Mac", "1.10.0");
+  expect(await firstDashboard()).not.toContain("Update available");
+  releaseTag = "v1.10.1";
+  await worker.scheduled({ cron: "0 * * * *" } as ScheduledController, testEnv);
+  expect(await firstDashboard()).toContain("Update available");
+
+  releaseStatus = 503;
+  await expect(worker.scheduled({ cron: "0 * * * *" } as ScheduledController, testEnv)).rejects.toThrow("HTTP 503");
+  expect(await firstDashboard()).toContain("Update available");
+});

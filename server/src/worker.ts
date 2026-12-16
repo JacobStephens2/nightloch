@@ -16,9 +16,11 @@ import {
   recordSighting,
 } from "./episodes";
 import { checkHeartbeatGaps, explainGap, recordGap, sendGapAlert, storeOfflinePeriods } from "./gaps";
+import { recordHeartbeat } from "./heartbeats";
 import { Interval } from "./intervals";
 import { authenticateMac, Mac } from "./macs";
 import { defaultOnionooFetcher, getRelayStateForAgent, refreshTorRelays } from "./onionoo";
+import { refreshLatestRelease, RELEASE_REFRESH_CRON } from "./releases";
 import { addCoverage, rollupAndPrune, sendWeeklyReports } from "./report";
 import {
   Clock,
@@ -40,6 +42,7 @@ export interface WorkerOverrides {
   clock?: Clock;
   mailSender?: MailSender;
   onionooFetcher?: OnionooFetcher;
+  releaseFetcher?: typeof fetch;
 }
 
 type CheckIn = HeartbeatPayload | DetectionPayload | NoticePayload | OfflinePayload | WakePayload | UninstallingPayload;
@@ -177,23 +180,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           ? null
           : await unconfirmedSilence(env.DB, mac.mac_id, nowSec);
 
-        await env.DB.prepare(
-          `INSERT INTO heartbeats
-           (mac_id, account_id, mac_name, serial, uptime_seconds, received_at, monitors_json, relay_list_version, active_detections_json)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-          .bind(
-            mac.mac_id,
-            mac.account_id,
-            mac.mac_name,
-            payload.serial,
-            payload.uptimeSeconds,
-            nowSec,
-            JSON.stringify(payload.monitors),
-            payload.relayListVersion ?? null,
-            JSON.stringify(payload.activeDetections ?? [])
-          )
-          .run();
+        await recordHeartbeat(env.DB, mac, payload, nowSec);
 
         await env.DB.prepare("DELETE FROM uninstall_state WHERE mac_id = ?")
           .bind(mac.mac_id)
@@ -414,7 +401,12 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       return jsonResponse({ error: "Not found" }, 404);
     },
 
-    async scheduled(_event: ScheduledController, env: Env): Promise<void> {
+    async scheduled(event: ScheduledController, env: Env): Promise<void> {
+      if (event.cron === RELEASE_REFRESH_CRON) {
+        await refreshLatestRelease(env.DB, overrides.releaseFetcher);
+        return;
+      }
+
       const nowDate = getClock().now();
       const nowSec = Math.floor(nowDate.getTime() / 1000);
       const mailSenderFor = (accountId: number) => getMailSender(env, accountId);
