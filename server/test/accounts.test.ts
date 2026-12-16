@@ -106,6 +106,18 @@ async function seedSingleUserServer(): Promise<void> {
     )
   );
   await env.DB.batch(statements);
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO heartbeats
+         (mac_name, serial, uptime_seconds, received_at, monitors_json, relay_list_version, active_detections_json)
+       SELECT 'Former Mac name', serial, uptime_seconds, ?, monitors_json, relay_list_version, active_detections_json
+       FROM heartbeats WHERE mac_name = ?`
+    ).bind(T0 - 3_600, heartbeatContract.macName),
+    env.DB.prepare(
+      `INSERT INTO gap_state (mac_name, alert_sent_at, gap_started_at)
+       VALUES ('Former Mac name', ?, ?)`
+    ).bind(T0 - 2_900, T0 - 3_600),
+  ]);
 }
 
 describe("Accounts: the single-user server becomes Account #1", () => {

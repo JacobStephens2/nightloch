@@ -45,8 +45,15 @@ CREATE TABLE gap_state (
   gap_started_at INTEGER
 );
 INSERT INTO gap_state (account_id, mac_name, alert_sent_at, gap_started_at)
-SELECT account_id, mac_name, alert_sent_at, gap_started_at FROM old_gap_state
-ORDER BY alert_sent_at DESC, mac_name LIMIT 1;
+SELECT gap.account_id, gap.mac_name, gap.alert_sent_at, gap.gap_started_at
+FROM old_gap_state gap
+-- A Heartbeat under a newer name may have already ended the silence.
+WHERE NOT EXISTS (
+  SELECT 1 FROM heartbeats h
+  WHERE h.mac_id = 'legacy' AND h.account_id = gap.account_id
+    AND h.received_at > COALESCE(gap.gap_started_at, gap.alert_sent_at)
+)
+ORDER BY gap.alert_sent_at DESC, gap.mac_name LIMIT 1;
 DROP TABLE old_gap_state;
 
 ALTER TABLE monitor_states RENAME TO old_monitor_states;

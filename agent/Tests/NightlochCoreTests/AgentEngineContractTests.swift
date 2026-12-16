@@ -77,6 +77,20 @@ final class AgentEngineContractTests: XCTestCase {
         XCTAssertEqual(request.value(forHTTPHeaderField: "X-Nightloch-Mac-Id"), "legacy")
         XCTAssertEqual(request.value(forHTTPHeaderField: "X-Nightloch-Signature"),
                        "4a904fba766952baefe5b322c68c87d6c6f5adff65465f360f284da733101edf")
+
+        let secondEngine = AgentEngine(
+            secretKey: "another-synthetic-mac-key",
+            macID: "second-mac",
+            relayList: engine.relayList,
+            startedAt: ts
+        )
+        let secondHeartbeat = try secondEngine.buildHeartbeat(snapshot: snapshot)
+        let secondRequest = try XCTUnwrap(secondHeartbeat.urlRequest(baseURL: url))
+        XCTAssertEqual(secondRequest.value(forHTTPHeaderField: "X-Nightloch-Mac-Id"), "second-mac")
+        XCTAssertEqual(
+            secondRequest.value(forHTTPHeaderField: "X-Nightloch-Signature"),
+            "556bf5d0e00c6cba9c2121b688a15066b5658ed5bf1f8dc1484c2491f8023608"
+        )
     }
 
     func testDetectionsMatchSharedContracts() throws {

@@ -106,9 +106,9 @@ export async function checkConfigChanges(
   const configHash = await sha256Hex(snapshotJson);
 
   const existing = await db
-    .prepare("SELECT config_hash, snapshot_json FROM config_baseline WHERE account_id = ?")
+    .prepare("SELECT config_hash, snapshot_json, updated_at FROM config_baseline WHERE account_id = ?")
     .bind(accountId)
-    .first<{ config_hash: string; snapshot_json: string }>();
+    .first<{ config_hash: string; snapshot_json: string; updated_at: number }>();
 
   if (!existing) {
     await db
@@ -131,7 +131,7 @@ export async function checkConfigChanges(
     new Set([...prev.partnerEmails, ...snapshot.partnerEmails])
   ).sort();
 
-  // Save the new baseline first, so a failed write can't resend this every minute.
+  // Claim the change before sending so concurrent runs only send it once.
   const updated = await db
     .prepare(
       `UPDATE config_baseline SET config_hash = ?, snapshot_json = ?, updated_at = ?
@@ -147,12 +147,23 @@ export async function checkConfigChanges(
       ...diffLines,
     ].join("\n");
 
-    await sendEmailToRecipients(
-      env,
-      mailSender,
-      unionRecipients,
-      "Accountability check-in needed (server config)",
-      body
-    );
+    try {
+      await sendEmailToRecipients(
+        env,
+        mailSender,
+        unionRecipients,
+        "Accountability check-in needed (server config)",
+        body
+      );
+    } catch (error) {
+      // Let the next scheduled run retry unless a newer run changed this Account's baseline.
+      await db.prepare(
+        `UPDATE config_baseline SET config_hash = ?, snapshot_json = ?, updated_at = ?
+         WHERE account_id = ? AND config_hash = ? AND updated_at = ?`
+      )
+        .bind(existing.config_hash, existing.snapshot_json, existing.updated_at, accountId, configHash, nowSec)
+        .run();
+      throw error;
+    }
   }
 }

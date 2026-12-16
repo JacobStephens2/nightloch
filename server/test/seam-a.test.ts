@@ -214,26 +214,36 @@ describe("Seam A: Nightloch Worker + D1", () => {
     expect(changes[0].text).toContain("old: other-partner@example.com\n  new: new-other@example.com");
   });
 
-  it("keeps sending other Accounts' weekly Reports when one Account's email fails", async () => {
-    const t = Date.parse("2026-12-14T02:05:00Z") / 1000;
+  it("retries a Dashboard-Only Delivery change Alert after a transient send failure", async () => {
+    const clock = new FakeClock(Date.parse("2026-12-15T18:05:00Z") / 1000);
     const sent: EmailMessage[] = [];
+    let failNext = true;
     const worker = createWorker({
-      clock: new FakeClock(t),
+      clock,
       onionooFetcher: async () => '{"relays":[]}',
       mailSender: {
         async send(message) {
-          if (message.to.includes("partner@example.com")) throw new Error("Account #1 delivery failed");
+          if (failNext) {
+            failNext = false;
+            throw new Error("temporary email failure");
+          }
           sent.push(message);
         },
       },
     });
-    await env.DB.batch([
-      env.DB.prepare("INSERT INTO accounts (id, monitored_user_email, created_at) VALUES (2, 'other-user@example.com', 0)"),
-      env.DB.prepare("INSERT INTO partners (account_id, name, email) VALUES (2, 'Other Partner', 'other-partner@example.com')"),
-    ]);
+    const scheduled = {} as ScheduledController;
 
-    await Promise.allSettled([worker.scheduled({} as ScheduledController, makeWorkerEnv())]);
-    expect(sent.map((message) => message.to)).toContainEqual(["other-partner@example.com"]);
+    await worker.scheduled(scheduled, makeWorkerEnv({ DASHBOARD_ONLY_SIGNALS: "" }));
+    clock.advanceSeconds(60);
+    const changed = makeWorkerEnv({ DASHBOARD_ONLY_SIGNALS: "tor_process" });
+    await worker.scheduled(scheduled, changed);
+    expect(failNext).toBe(false);
+    expect(sent).toHaveLength(0);
+
+    clock.advanceSeconds(60);
+    await worker.scheduled(scheduled, changed);
+    expect(sent.map((message) => message.to)).toEqual([["partner@example.com"]]);
+    expect(sent[0].text).toContain("old: (none)\n  new: tor_process");
   });
 
   it.each(["weekly Report", "config-change Alert", "scheduled Heartbeat Gap Alert"])(
@@ -267,6 +277,12 @@ describe("Seam A: Nightloch Worker + D1", () => {
           await run();
           clock.advanceSeconds(60);
         }
+        expect(attempted.map((message) => message.to)).toEqual([
+          ["partner@example.com"], ["other-partner@example.com"], ["partner@example.com"], ["partner@example.com"],
+        ]);
+        expect(attempted.map((message) => message.subject)).toEqual(
+          Array(4).fill("Weekly Accountability Report (2026-12-13)")
+        );
       } else if (kind === "config-change Alert") {
         await run(makeWorkerEnv({ DASHBOARD_ONLY_SIGNALS: "tor_process" }));
       } else {
