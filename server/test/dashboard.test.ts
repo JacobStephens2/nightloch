@@ -594,8 +594,63 @@ describe("Dashboard priorities and Coverage", () => {
     await signedPost(worker, "/v1/detection", { ...detectionCaptureHidden, timestamp: iso(t0) }, t0);
     const html = await view();
     expect(html).toContain("Needs attention now");
-    expect(html).toContain("Window hidden from screen capture: MysteryBrowser, since");
+    expect(html).toContain("Window hidden from screen capture: MysteryBrowser, last seen Dec 16, 10:00 AM EST");
+    expect(html).toContain("Last seen 10:00 AM · over if not seen again by 10:30 AM");
     expect(html).not.toContain("Known false alarms");
+  });
+
+  it("shows when an open sighting-based Episode will count as over in both Dashboard views", async () => {
+    const { clock, view, worker } = setup();
+    const sighting = { ...detectionTorRelay, timestamp: iso(t0) };
+    expect((await signedPost(worker, "/v1/detection", sighting, t0)).status).toBe(200);
+
+    for (const viewer of ["partner@example.com", env.MONITORED_USER_EMAIL]) {
+      const html = await view(viewer);
+      expect(html).toContain("Last seen 10:00 AM · over if not seen again by 10:30 AM");
+      expect(html).toContain("Waiting for the Episode to end");
+      expect(html).not.toContain("Ongoing");
+      expect(html).not.toContain("Still going");
+      expect(html).not.toContain("We talked about this");
+    }
+
+    const seenAgain = t0 + 5 * 60;
+    clock.advanceSeconds(5 * 60);
+    const response = await signedPost(worker, "/v1/detection", { ...sighting, timestamp: iso(seenAgain) }, seenAgain);
+    expect(await response.json()).toMatchObject({ ok: true, opened: false });
+    const updated = await view();
+    expect(updated).toContain("Last seen 10:05 AM · over if not seen again by 10:35 AM");
+    expect(updated).not.toContain("over if not seen again by 10:30 AM");
+  });
+
+  it.each([
+    ["2026-12-17T04:50:00Z", "11:50 PM", "Dec 17, 12:20 AM EST"],
+    ["2026-11-01T05:50:00Z", "1:50 AM", "Nov 1, 1:20 AM EST"],
+  ])("shows the closing date and zone when the 30-minute window from %s crosses either", async (start, lastSeen, deadline) => {
+    const startedAt = at(start);
+    const { view, worker } = setup(startedAt);
+    await signedPost(worker, "/v1/detection", { ...detectionCaptureHidden, timestamp: start }, startedAt);
+    expect(await view()).toContain(`Last seen ${lastSeen} · over if not seen again by ${deadline}`);
+  });
+
+  it("shows Monitor and Nightloch health failures as Ongoing until recovery", async () => {
+    const { beat, clock, view, worker } = setup();
+    const failed = { everAccountableRunning: false, userAgentReachable: false };
+    await beat(t0, failed);
+    clock.advanceSeconds(3600);
+    await beat(t0 + 3600, failed);
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+
+    const ongoing = await view();
+    expect(ongoing.match(/>Ongoing</g)).toHaveLength(2);
+    expect(ongoing).toContain("Still going");
+    expect(ongoing).not.toContain("over if not seen again");
+    expect(ongoing).not.toContain("We talked about this");
+
+    await beat(t0 + 3600);
+    const recovered = await view();
+    expect(recovered).not.toContain("Ongoing");
+    expect(recovered).not.toContain("Still going");
+    expect(recovered).toContain("We talked about this");
   });
 
   it("records an EverAccountable outage, still emails it, and shows checks that aren't made", async () => {

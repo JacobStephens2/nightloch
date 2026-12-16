@@ -1,5 +1,8 @@
 import { Delivery } from "./delivery";
-import { EPISODE_CLOSE_THRESHOLD_SECONDS, MonitorSnapshot } from "./types";
+import { EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, MonitorSnapshot } from "./types";
+
+/** Episodes written on a check transition stay open until recovery. */
+export const RECOVERY_SIGNALS: readonly EpisodeSignal[] = ["nightloch_health", "monitor_down"];
 
 export interface MonitorTransition {
   monitorKey: keyof MonitorSnapshot;
@@ -147,9 +150,9 @@ export async function closeStaleEpisodes(db: D1Database, nowSec: number): Promis
     .prepare(
       `UPDATE episodes
        SET ended_at = last_seen_at
-       WHERE ended_at IS NULL AND last_seen_at < ? AND signal NOT IN ('nightloch_health', 'monitor_down')`
+       WHERE ended_at IS NULL AND last_seen_at < ? AND signal NOT IN (${RECOVERY_SIGNALS.map(() => "?").join(", ")})`
     )
-    .bind(cutoff)
+    .bind(cutoff, ...RECOVERY_SIGNALS)
     .run();
   return result.meta.changes ?? 0;
 }

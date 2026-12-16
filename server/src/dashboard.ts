@@ -1,7 +1,7 @@
 import { authLanding, AuthDeps, currentSessionEmail, handleAuth, handleLoginRequest, handleLogout, loginForm, partnerName } from "./auth";
 import { Delivery, dashboardOnlySignals, SIGNAL_LABELS } from "./delivery";
 import { renderEmailHistory } from "./emailHistory";
-import { MONITOR_LABELS } from "./episodes";
+import { MONITOR_LABELS, RECOVERY_SIGNALS } from "./episodes";
 import { LATEST_HEARTBEATS_CTE } from "./heartbeats";
 import { escapeHtml, htmlPage, redirect } from "./html";
 import { handleAcceptInvitation, handleInvite, invitationLanding, renderPartners } from "./invitations";
@@ -25,9 +25,6 @@ const NEEDS_CONVERSATION_SQL = `(explained = 0 AND signal IN (${CONVERSATION_SIG
 function needsConversation(e: EpisodeRow): boolean {
   return e.explained === 0 && CONVERSATION_SIGNALS.includes(e.signal);
 }
-/** Their current state already shows as a failed check. */
-const CHECK_SIGNALS: EpisodeSignal[] = ["monitor_down", "nightloch_health"];
-
 interface EpisodeRow {
   id: number;
   mac_name: string;
@@ -56,15 +53,28 @@ function formatEastern(epochSec: number, options: Intl.DateTimeFormatOptions): s
 
 const DAY: Intl.DateTimeFormatOptions = { month: "short", day: "numeric" };
 const TIME: Intl.DateTimeFormatOptions = { hour: "numeric", minute: "2-digit", hour12: true };
+const DAY_AND_ZONE: Intl.DateTimeFormatOptions = { ...DAY, timeZoneName: "short" };
 
 function formatEasternDateTime(epochSec: number): string {
-  return formatEastern(epochSec, { ...DAY, ...TIME, timeZoneName: "short" });
+  return formatEastern(epochSec, { ...DAY_AND_ZONE, ...TIME });
+}
+
+function formatSightingStatus(e: EpisodeRow): string {
+  const startDay = formatEastern(e.started_at, DAY_AND_ZONE);
+  const formatTime = (at: number) =>
+    formatEastern(at, DAY_AND_ZONE) === startDay ? formatEastern(at, TIME) : formatEasternDateTime(at);
+  const lastSeen = formatTime(e.last_seen_at);
+  const closesBy = formatTime(e.last_seen_at + EPISODE_CLOSE_THRESHOLD_SECONDS);
+  return `Last seen ${lastSeen} · over if not seen again by ${closesBy}`;
 }
 
 /** "Dec 11, 11:34 AM – 12:25 PM EST (50m)", or a single time for one sighting. */
 function formatWhen(e: EpisodeRow): string {
   if (e.ended_at === null) {
-    return `${escapeHtml(formatEasternDateTime(e.started_at))}<br><span class="bad">Ongoing</span>`;
+    const status = RECOVERY_SIGNALS.includes(e.signal)
+      ? `<span class="bad">Ongoing</span>`
+      : `<span class="muted">${escapeHtml(formatSightingStatus(e))}</span>`;
+    return `${escapeHtml(formatEasternDateTime(e.started_at))}<br>${status}`;
   }
   const end = formatEasternDateTime(e.ended_at);
   if (formatEasternDateTime(e.started_at) === end) return escapeHtml(end);
@@ -150,7 +160,9 @@ function talkedCell(e: EpisodeRow, viewerIsPartner: boolean): string {
     const by = `${escapeHtml(e.talked_by ?? "A Partner")}, ${escapeHtml(formatEasternDateTime(e.talked_at))}`;
     return viewerIsPartner ? `${by}<br>${talkedForm(e, true)}` : by;
   }
-  if (e.ended_at === null) return `<span class="muted">Still going</span>`;
+  if (e.ended_at === null) {
+    return `<span class="muted">${RECOVERY_SIGNALS.includes(e.signal) ? "Still going" : "Waiting for the Episode to end"}</span>`;
+  }
   return viewerIsPartner ? talkedForm(e, false) : `<span class="muted">Waiting for a Partner to confirm you talked</span>`;
 }
 
@@ -255,8 +267,8 @@ async function renderDashboard(env: Env, email: string, nowSec: number): Promise
       );
     }),
     ...open
-      .filter((e) => e.ended_at === null && !CHECK_SIGNALS.includes(e.signal))
-      .map((e) => `${signalLabel(e.signal)}: ${e.subject}, since ${formatEasternDateTime(e.started_at)}`),
+      .filter((e) => e.ended_at === null && !RECOVERY_SIGNALS.includes(e.signal))
+      .map((e) => `${signalLabel(e.signal)}: ${e.subject}, last seen ${formatEasternDateTime(e.last_seen_at)}`),
   ];
   const past = conversation.filter((e) => e.ended_at !== null).length;
   const pastNote =
@@ -298,7 +310,7 @@ ${other.length > 0 ? `<h2>Other detections</h2>\n${renderEpisodes(other, showMac
 ${await renderPartners(env, email, nowSec)}
 ${renderFalseAlarms(falseAlarms, showMac)}
 ${deliveryNote(env)}
-<p class="muted">Times are Eastern. An entry closes after ${EPISODE_CLOSE_MINUTES} minutes without a new sighting.${episodes.length === EPISODE_LIMIT ? ` Only ${EPISODE_LIMIT} entries are shown; older false alarms are left out first.` : ""}</p>`
+<p class="muted">Times are Eastern. Episodes based on sightings close after ${EPISODE_CLOSE_MINUTES} minutes without a new sighting.${episodes.length === EPISODE_LIMIT ? ` Only ${EPISODE_LIMIT} entries are shown; older false alarms are left out first.` : ""}</p>`
   );
 }
 
