@@ -83,13 +83,15 @@ export async function coverageBetween(db: D1Database, accountId: number, startSe
 
 /** Far enough back to catch up if the hourly run was missed for a day. */
 const ROLLUP_WINDOW_SECONDS = 48 * 3600;
+export const HEARTBEAT_RETENTION_DAYS = 14;
+export const REPORT_HISTORY_DAYS = 365;
 
 /**
  * Rolls recent Heartbeats into hourly Coverage, and deletes what's past retention.
  * Runs hourly, and reads only recent and expiring rows: D1 bills every row read.
  */
 export async function rollupAndPrune(db: D1Database, nowSec: number): Promise<void> {
-  const fourteenDaysAgo = nowSec - 14 * 86_400;
+  const heartbeatCutoff = nowSec - HEARTBEAT_RETENTION_DAYS * 86_400;
   const windowStart = Math.floor((nowSec - ROLLUP_WINDOW_SECONDS) / 3600) * 3600;
   await db
     .prepare(
@@ -104,19 +106,19 @@ export async function rollupAndPrune(db: D1Database, nowSec: number): Promise<vo
          awake_minutes = excluded.awake_minutes
        WHERE excluded.awake_minutes > coverage_rollups.awake_minutes`
     )
-    .bind(windowStart, fourteenDaysAgo)
+    .bind(windowStart, heartbeatCutoff)
     .run();
 
-  await db.prepare("DELETE FROM heartbeats WHERE received_at < ?").bind(fourteenDaysAgo).run();
-  await db.prepare("DELETE FROM offline_periods WHERE ended_at < ?").bind(fourteenDaysAgo).run();
+  await db.prepare("DELETE FROM heartbeats WHERE received_at < ?").bind(heartbeatCutoff).run();
+  await db.prepare("DELETE FROM offline_periods WHERE ended_at < ?").bind(heartbeatCutoff).run();
 
-  const oneYearAgo = nowSec - 365 * 86_400;
-  await db.prepare("DELETE FROM coverage_rollups WHERE hour_start < ?").bind(oneYearAgo).run();
+  const historyCutoff = nowSec - REPORT_HISTORY_DAYS * 86_400;
+  await db.prepare("DELETE FROM coverage_rollups WHERE hour_start < ?").bind(historyCutoff).run();
   await db
     .prepare("DELETE FROM episodes WHERE ended_at IS NOT NULL AND ended_at < ?")
-    .bind(oneYearAgo)
+    .bind(historyCutoff)
     .run();
-  await db.prepare("DELETE FROM monitor_states WHERE changed_at < ?").bind(oneYearAgo).run();
+  await db.prepare("DELETE FROM monitor_states WHERE changed_at < ?").bind(historyCutoff).run();
 }
 
 export function getNewYorkTimeParts(date: Date): {

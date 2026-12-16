@@ -1,8 +1,10 @@
 import { normalizeEmail, operatorEmail } from "./accounts";
 import { isValidEmail } from "./auth";
 import { DEFAULT_FROM_EMAIL } from "./email";
+import { EMAIL_HISTORY_DAYS } from "./emailHistory";
 import { escapeHtml, htmlResponse } from "./html";
 import { MAX_NAME_LENGTH } from "./invitations";
+import { HEARTBEAT_RETENTION_DAYS, REPORT_HISTORY_DAYS } from "./report";
 import { Env, MailSender } from "./types";
 
 /** The public site at nightloch.com: what Nightloch is, and a way to ask for access. */
@@ -11,6 +13,7 @@ export const SITE_HOST = "nightloch.com";
 export const SITE_WWW_HOST = "www.nightloch.com";
 const APP_LOGIN_URL = "https://app.nightloch.com/login";
 const CODE_URL = "https://github.com/JacobStephens2/nightloch";
+const PRIVACY_PATH = "/privacy";
 
 const MAX_NOTE = 2000;
 /** Caps on what a public form can make Nightloch email the Operator. */
@@ -90,6 +93,8 @@ const STYLE = `
   .dg .head { fill: var(--muted); }
   .dg .head.hot { fill: var(--accent); }
   section.first { border-top: 0; }
+  .privacy h2 { font-size: 22px; margin-top: 28px; }
+  .privacy p { max-width: 680px; }
   .message { padding: 120px 0; }
   footer { border-top: 1px solid var(--line); padding: 28px 0 48px; color: var(--muted); font-size: 14px; }
   footer .wrap { display: flex; gap: 20px; flex-wrap: wrap; justify-content: space-between; }
@@ -117,7 +122,7 @@ ${main}
 </main>
 <footer><div class="wrap">
   <span>Nightloch · accountability for the Mac</span>
-  <span><a href="${CODE_URL}">Source code</a> · <a href="${APP_LOGIN_URL}">Partner and member sign-in</a></span>
+  <span><a href="${PRIVACY_PATH}">Privacy</a> · <a href="${CODE_URL}">Source code</a> · <a href="${APP_LOGIN_URL}">Partner and member sign-in</a></span>
 </div></footer>
 </body>
 </html>`,
@@ -136,7 +141,7 @@ function requestForm(values: { name?: string; email?: string; note?: string } = 
   <textarea id="note" name="note" maxlength="${MAX_NOTE}" placeholder="Which Mac, which accountability tools you use now, who your partners are.">${escapeHtml(values.note ?? "")}</textarea>
   <div class="trap" aria-hidden="true"><label for="website">Leave this empty</label><input id="website" name="website" tabindex="-1" autocomplete="off"></div>
   <button class="button" type="submit">Request access</button>
-  <p class="fine">Your request is emailed to the person who runs Nightloch, who will reply personally. It's kept for ${ACCESS_REQUEST_DAYS} days to limit spam, then deleted, and it's never shared.</p>
+  <p class="fine">Your request is emailed to the person who runs Nightloch, who will reply personally. It's kept for ${ACCESS_REQUEST_DAYS} days to limit spam, then deleted, and it's never shared. <a href="${PRIVACY_PATH}">Privacy</a></p>
 </form>`;
 }
 
@@ -262,6 +267,22 @@ function homePage(): Response {
   );
 }
 
+function privacyPage(): Response {
+  return sitePage(
+    "Privacy · Nightloch",
+    `<section class="first privacy"><div class="wrap">
+  <h1>Privacy</h1>
+  <h2>What Nightloch collects</h2>
+  <p>Your Mac sends Heartbeats and event facts, such as what happened, when it happened, and which app was involved. The server never receives screen contents. Your Partners receive Alerts and Reports and can see Episodes on your Dashboard.</p>
+  <h2>Who can see it</h2>
+  <p>The Operator runs the hosted Nightloch server on Cloudflare and receives Access Requests by email. For other Accounts, the Operator's support view shows each Mac's last Heartbeat and Nightloch version. The Operator could read the database directly and has chosen not to build a way to view other Accounts' Episodes, Reports, or Email History through Nightloch.</p>
+  <h2>Retention and deletion</h2>
+  <p>The server keeps Access Requests for ${ACCESS_REQUEST_DAYS} days, Email History for ${EMAIL_HISTORY_DAYS} days, raw Heartbeats for ${HEARTBEAT_RETENTION_DAYS} days, and hourly Coverage and finished Episodes for ${REPORT_HISTORY_DAYS} days.</p>
+  <p>Asking to remove a Mac or delete your Account starts a 7-day Departure. Nightloch emails your Partners right away, the Mac keeps reporting, and you can cancel during those 7 days. When the Departure completes, Nightloch removes the Mac or deletes your Account's data from the service.</p>
+</div></section>`
+  );
+}
+
 function thanksPage(): Response {
   return sitePage(
     "Thanks · Nightloch",
@@ -352,6 +373,7 @@ export async function pruneAccessRequests(db: D1Database, nowSec: number): Promi
 export async function handleSiteRequest(request: Request, env: Env, deps: SiteDeps): Promise<Response> {
   const url = new URL(request.url);
   if (url.pathname === "/" && request.method === "GET") return homePage();
+  if (url.pathname === PRIVACY_PATH && request.method === "GET") return privacyPage();
   if (url.pathname === "/request-access" && request.method === "POST") return handleAccessRequest(request, env, deps);
   return sitePage("Not found · Nightloch", `<div class="message"><div class="wrap"><h1>Page not found</h1><p class="lead"><a href="/">Back to Nightloch</a></p></div></div>`, 404);
 }
