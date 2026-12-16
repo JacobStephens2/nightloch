@@ -6,7 +6,7 @@ import { pruneEmailHistory } from "./emailHistory";
 import { handleSiteRequest, SITE_HOST, SITE_WWW_HOST } from "./site";
 import { handleDashboardRequest } from "./dashboard";
 import { deliveryFor } from "./delivery";
-import { completeMacDepartures, deliverDepartureNotices } from "./departures";
+import { ACCOUNT_DEPARTURE_NOTICE_DUE, completeMacDepartures, deliverDepartureNotices } from "./departures";
 import { accountMailSender, AccountMailSender, formatDetectionBody, lateNote, ResendMailSender, sendAlertEmail } from "./email";
 import { handleEnrollment, pruneEnrollmentCodes } from "./enrollment";
 import {
@@ -434,14 +434,15 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       // 3. Check Heartbeat Gaps, and check for due Departures in the same D1 call.
       const hourly = nowDate.getUTCMinutes() === 0;
       const [, { results: [departureWork] }] = await env.DB.batch<{
-        completion_due: number; notice_due: number; gap_alert_due: number;
+        completion_due: number; notice_due: number; gap_alert_due: number; account_notice_due: number;
       }>([
         prepareOpenHeartbeatGaps(env, nowSec),
         env.DB.prepare(`SELECT
           EXISTS (SELECT 1 FROM mac_departures WHERE outcome IS NULL AND start_notified = 1 AND ends_at <= ?1) AS completion_due,
           EXISTS (SELECT 1 FROM mac_departures WHERE notice_retry_at <= ?1) AS notice_due,
+          EXISTS (SELECT 1 FROM account_departures WHERE ${ACCOUNT_DEPARTURE_NOTICE_DUE}) AS account_notice_due,
           EXISTS (SELECT 1 FROM gap_state WHERE departure_ended_at IS NOT NULL AND email_retry_at <= ?1) AS gap_alert_due`
-        ).bind(nowSec),
+        ).bind(nowSec, nowSec),
         ...(hourly ? [env.DB.prepare("DELETE FROM gap_state WHERE departure_ended_at < ? AND email_retry_at IS NULL")
           .bind(nowSec - REPORT_HISTORY_DAYS * 86_400)] : []),
       ]);
@@ -478,9 +479,16 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       }
       if (departureWork.completion_due || departureWork.notice_due) {
         try {
-          await deliverDepartureNotices(env.DB, mailSenderFor, nowSec);
+          await deliverDepartureNotices(env.DB, mailSenderFor, nowSec, "mac");
         } catch (err) {
           console.error("could not process Mac Departure notices", err);
+        }
+      }
+      if (departureWork.account_notice_due) {
+        try {
+          await deliverDepartureNotices(env.DB, mailSenderFor, nowSec, "account");
+        } catch (err) {
+          console.error("could not process Account Departure notices", err);
         }
       }
     },

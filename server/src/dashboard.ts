@@ -3,7 +3,7 @@ import { accountPath, FIRST_ACCOUNT_ID } from "./accounts";
 import { ACCESS_REQUESTS_PATH, authLanding, AuthDeps, currentViewer, DashboardViewer, handleAuth, handleLoginRequest, handleLogout, isOperator, loginForm, OPERATOR_AUTH_PATH, OPERATOR_LOGIN_PATH, OPERATOR_MACS_PATH, SIGN_IN_FORM_PATH, signInPath } from "./auth";
 import { handleOperatorAccessRequests } from "./accessRequests";
 import { Delivery, dashboardOnlySignals, SIGNAL_LABELS } from "./delivery";
-import { cancelMacDeparture, deliverDepartureNotices, departureEndTime, startMacDeparture } from "./departures";
+import { activeAccountDeparture, cancelAccountDeparture, cancelMacDeparture, deliverDepartureNotices, departureEndTime, startAccountDeparture, startMacDeparture } from "./departures";
 import { renderEmailHistory } from "./emailHistory";
 import { createEnrollmentCode } from "./enrollment";
 import { MONITOR_LABELS } from "./episodes";
@@ -216,6 +216,67 @@ ${sections}`;
 }
 
 const DEPARTURE_PATH = "/dashboard/departure";
+const ACCOUNT_DEPARTURE_PATH = "/dashboard/account-departure";
+const SAME_ORIGIN_FORMS = { "Referrer-Policy": "same-origin" };
+
+function departureTime(endsAt: number): string {
+  return `<time datetime="${new Date(endsAt * 1000).toISOString()}">${escapeHtml(departureEndTime(endsAt))}</time>`;
+}
+
+function accountDepartureForm(accountId: number, action: "confirm" | "start" | "cancel", departureId?: string): string {
+  const label = { confirm: "Delete Account", start: "Start Departure", cancel: "Cancel Departure" }[action];
+  return `<form method="post" action="${accountPath(accountId, ACCOUNT_DEPARTURE_PATH)}">
+${departureId ? `<input type="hidden" name="departureId" value="${escapeHtml(departureId)}">` : ""}
+<button type="submit" name="action" value="${action}">${label}</button></form>`;
+}
+
+async function handleAccountDeparture(request: Request, env: Env, viewer: DashboardViewer, deps: AuthDeps): Promise<Response> {
+  const { accountId } = viewer;
+  const dashboardPath = accountPath(accountId, "/dashboard");
+  const back = `<p><a href="${dashboardPath}">Back to the Dashboard</a></p>`;
+  const origin = request.headers.get("Origin");
+  if (!viewer.isMonitoredUser || (origin !== null && origin !== new URL(request.url).origin)) {
+    return htmlPage("Account Departure", `<h1>Only the Monitored User can manage an Account Departure</h1>${back}`, 403);
+  }
+  const form = await request.formData();
+  const action = form.get("action");
+  if (action === "confirm") {
+    if (await activeAccountDeparture(env.DB, accountId)) return redirect(dashboardPath);
+    return htmlPage("Delete Account", `<h1>Delete your Account?</h1>
+<p>This starts a 7-day Departure and emails your Partners. Your Macs keep reporting and Alerts continue. You can cancel from the Dashboard before the 7 days end.</p>
+<p>After the Departure, Nightloch will email your Partners a final notice and permanently delete your Account and its data. Your Macs will stop being able to report.</p>
+${accountDepartureForm(accountId, "start")}${back}`, 200, SAME_ORIGIN_FORMS);
+  }
+  if (action !== "start" && action !== "cancel") {
+    return htmlPage("Account Departure", `<h1>Invalid Departure request</h1>${back}`, 400);
+  }
+  if (action === "start") {
+    const id = await startAccountDeparture(env.DB, accountId, deps.nowSec);
+    if (id) await deliverDepartureNotices(env.DB, deps.mailSenderFor, deps.nowSec, "account", id);
+  } else {
+    const id = form.get("departureId");
+    if (typeof id === "string" && await cancelAccountDeparture(env.DB, accountId, id, deps.nowSec)) {
+      await deliverDepartureNotices(env.DB, deps.mailSenderFor, deps.nowSec, "account", id);
+    }
+  }
+  return redirect(dashboardPath);
+}
+
+async function renderAccountDeparture(db: D1Database, viewer: DashboardViewer, nowSec: number): Promise<string> {
+  const { accountId, isMonitoredUser } = viewer;
+  const departure = await activeAccountDeparture(db, accountId);
+  if (!departure) return isMonitoredUser ? accountDepartureForm(accountId, "confirm") : "";
+  const { id, endsAt } = departure;
+  const status = endsAt === null
+    ? "Departure requested. Waiting to email Partners."
+    : `Account Departure ends ${departureTime(endsAt)}.${endsAt <= nowSec ? " Waiting to send the final notice." : ""}`;
+  const canCancel = isMonitoredUser && (endsAt === null || endsAt > nowSec);
+  return `<section class="note" aria-labelledby="account-departure-heading">
+<h2 id="account-departure-heading">Account Departure</h2>
+<p>${status}</p>
+${canCancel ? accountDepartureForm(accountId, "cancel", id) : ""}
+</section>`;
+}
 
 function departureForm(mac: MacSupportDetails, action: "confirm" | "start" | "cancel"): string {
   const label = { confirm: "Remove Mac", start: "Start Departure", cancel: "Cancel Departure" }[action];
@@ -243,7 +304,7 @@ async function handleMacDeparture(request: Request, env: Env, viewer: DashboardV
   if (action === "cancel") {
     const id = form.get("departureId");
     if (typeof id === "string" && await cancelMacDeparture(env.DB, accountId, macId, id, deps.nowSec)) {
-      await deliverDepartureNotices(env.DB, deps.mailSenderFor, deps.nowSec, id);
+      await deliverDepartureNotices(env.DB, deps.mailSenderFor, deps.nowSec, "mac", id);
     }
     return redirect(dashboardPath);
   }
@@ -258,7 +319,7 @@ ${departureForm(mac, "start")}${back}`);
   }
 
   const id = await startMacDeparture(env.DB, accountId, macId, mac.mac_label, deps.nowSec);
-  if (id) await deliverDepartureNotices(env.DB, deps.mailSenderFor, deps.nowSec, id);
+  if (id) await deliverDepartureNotices(env.DB, deps.mailSenderFor, deps.nowSec, "mac", id);
   return redirect(dashboardPath);
 }
 
@@ -278,7 +339,7 @@ function renderMacs(viewer: DashboardViewer, macs: MacSupportDetails[], nowSec: 
       const { endsAt } = departure;
       status = endsAt === null
         ? "<br>Departure requested. Waiting to email Partners."
-        : `<br>Departure ends <time datetime="${new Date(endsAt * 1000).toISOString()}">${escapeHtml(departureEndTime(endsAt))}</time>`;
+        : `<br>Departure ends ${departureTime(endsAt)}`;
     }
     let action = "";
     if (viewer.isMonitoredUser) {
@@ -412,9 +473,12 @@ ${other.length > 0 ? `<h2>Other detections</h2>\n${renderEpisodes(other, showMac
 <table><tr><th>Mac</th><th>Last Heartbeat</th><th>Last ${COVERAGE_WINDOW_DAYS} days</th><th>Checks</th></tr>${macRows || `<tr><td colspan="4" class="muted">No Heartbeats yet.</td></tr>`}</table>
 ${renderMacs(viewer, supportMacs, nowSec, enrollmentCode)}
 ${await renderPartners(env, viewer, nowSec)}
+${await renderAccountDeparture(env.DB, viewer, nowSec)}
 ${renderFalseAlarms(falseAlarms, showMac)}
 ${deliveryNote(env)}
-<p class="muted">Times are Eastern. An entry closes after ${EPISODE_CLOSE_MINUTES} minutes without a new sighting.${episodes.length === EPISODE_LIMIT ? ` Only ${EPISODE_LIMIT} entries are shown; older false alarms are left out first.` : ""}</p>`
+<p class="muted">Times are Eastern. An entry closes after ${EPISODE_CLOSE_MINUTES} minutes without a new sighting.${episodes.length === EPISODE_LIMIT ? ` Only ${EPISODE_LIMIT} entries are shown; older false alarms are left out first.` : ""}</p>`,
+    200,
+    SAME_ORIGIN_FORMS
   );
 }
 
@@ -474,6 +538,7 @@ async function routeDashboardRequest(request: Request, env: Env, deps: AuthDeps)
     case "/dashboard/emails":
     case "/dashboard/talked":
     case DEPARTURE_PATH:
+    case ACCOUNT_DEPARTURE_PATH:
     case "/dashboard/enrollment-code":
     case "/dashboard/invite": {
       const read = path === "/dashboard" || path === "/dashboard/emails";
@@ -484,6 +549,7 @@ async function routeDashboardRequest(request: Request, env: Env, deps: AuthDeps)
       if (path === "/dashboard/emails") return renderEmailHistory(env.DB, accountId, formatEasternDateTime);
       if (path === "/dashboard/talked") return markTalked(request, env, viewer, deps.nowSec);
       if (path === DEPARTURE_PATH) return handleMacDeparture(request, env, viewer, deps);
+      if (path === ACCOUNT_DEPARTURE_PATH) return handleAccountDeparture(request, env, viewer, deps);
       if (path === "/dashboard/enrollment-code") {
         const back = `<a href="${accountPath(accountId, "/dashboard")}">Back to the dashboard</a>.`;
         if (!viewer.isMonitoredUser) {
