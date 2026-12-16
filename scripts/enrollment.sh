@@ -5,7 +5,7 @@ prepare_credentials() (
   set +x
   umask 077
   local secret_file="$1" server_url="$2" secret_dir="${1%/*}"
-  local code mac_name response status
+  local server_origin code mac_name response status
 
   mkdir -p "$secret_dir" && chown root:wheel "$secret_dir" && chmod 0700 "$secret_dir" || return 1
   # Keep the lock on this file descriptor until setup exits, even on interruption.
@@ -17,11 +17,26 @@ prepare_credentials() (
 
   if [[ -f "$secret_file" ]]; then
     chown root:wheel "$secret_file" && chmod 0600 "$secret_file" || return 1
-    echo "==> Reusing existing HMAC key at ${secret_file}"
-    return 0
+    if grep -q '[^[:space:]]' "$secret_file"; then
+      echo "==> Reusing existing HMAC key at ${secret_file}"
+      return 0
+    elif [[ $? -ne 1 ]]; then
+      return 1
+    fi
+  elif [[ -e "$secret_file" || -L "$secret_file" ]]; then
+    printf 'Cannot store Nightloch credentials at %s. The path must be a regular file.\n' "$secret_file" >&2
+    return 1
   fi
 
-  echo "Get an Enrollment Code from your Nightloch Dashboard at ${server_url%/}."
+  # As with daemon reports, /v1/enroll is rooted at the server origin.
+  if [[ "$server_url" =~ ^([Hh][Tt][Tt][Pp][Ss]://[^/?#]+) ]]; then
+    server_origin="${BASH_REMATCH[1]}"
+  else
+    echo 'NIGHTLOCH_SERVER_URL must be an HTTPS URL to enroll this Mac.' >&2
+    return 1
+  fi
+
+  echo "Get an Enrollment Code from your Nightloch Dashboard at ${server_origin}."
   if ! IFS= read -r -s -p 'Enrollment Code: ' code || [[ -z "$code" ]]; then
     printf '\nAn Enrollment Code is required to install Nightloch on this Mac.\n' >&2
     return 1
@@ -35,7 +50,7 @@ prepare_credentials() (
     print encode_json({ code => decode("UTF-8", <STDIN>, FB_CROAK), macName => decode("UTF-8", $ARGV[0], FB_CROAK) });
   ' -- "$mac_name" | curl --disable --silent --show-error --proto '=https' --connect-timeout 10 --max-time 60 \
     --header 'Content-Type: application/json' --data-binary @- --output "$response" --write-out '%{http_code}' \
-    "${server_url%/}/v1/enroll")"; then
+    "${server_origin}/v1/enroll")"; then
     echo 'Could not confirm enrollment for this Mac. Check the Dashboard before trying again.' >&2
     return 1
   fi
@@ -58,6 +73,11 @@ prepare_credentials() (
     exit 1;
   ' "$status" < "$response" || return 1
 
-  chown root:wheel "$response" && chmod 0600 "$response" && mv -f "$response" "$secret_file" || return 1
+  # Rename to the exact key path so a directory can never receive the credentials.
+  if ! chown root:wheel "$response" || ! chmod 0600 "$response" ||
+    ! perl -e 'exit !rename($ARGV[0], $ARGV[1])' -- "$response" "$secret_file"; then
+    echo 'Could not save enrollment credentials for this Mac. Check the Dashboard before trying again.' >&2
+    return 1
+  fi
   echo '==> Enrolled this Mac with Nightloch.'
 )

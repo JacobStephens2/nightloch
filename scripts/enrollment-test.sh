@@ -8,6 +8,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 key="$work/nightloch/hmac.key"
 server_url="https://nightloch.example"
+expected_enrollment_url="$server_url/v1/enroll"
 mac_id="0739c70d-c0aa-47b6-883c-1902699c0832"
 signing_key="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 rejection='Enrollment Code unavailable. Check the code and make sure your Account has an active Partner.'
@@ -20,7 +21,7 @@ curl() {
   printf 'enrollment\n' >> "$work/requests"
   while [[ "$1" != --output ]]; do shift; done
   response_file="$2"
-  [[ "${!#}" == "$server_url/v1/enroll" ]] || return 1
+  [[ "${!#}" == "$expected_enrollment_url" ]] || return 1
   code="$(perl -MJSON::PP -0777 -ne '
     my $request = decode_json($_);
     die "Unexpected Mac name" unless $request->{macName} eq $ENV{EXPECTED_MAC_NAME};
@@ -88,3 +89,31 @@ printf '%s\n' 'existing-operator-key' > "$key"
 prepare_credentials "$key" "$server_url" < /dev/null > /dev/null
 [[ "$(<"$key")" == 'existing-operator-key' && "$(<"$work/requests")" == "$requests" ]]
 echo 'ok: reinstall keeps the Operator key without a code'
+
+for partial_key in '' $' \t\n'; do
+  printf '%s' "$partial_key" > "$key"
+  printf 'accepted\n' | prepare_credentials "$key" "$server_url" > /dev/null
+  if [[ "$(<"$key")" != "$expected" ]]; then
+    echo 'FAIL: installer reported success but did not replace the empty signing key' >&2
+    exit 1
+  fi
+done
+echo 'ok: an empty or whitespace-only key file needs enrollment'
+
+rm -f "$key"
+mkdir "$key"
+requests="$(<"$work/requests")"
+if output="$(printf 'accepted\n' | prepare_credentials "$key" "$server_url" 2>&1)"; then
+  echo 'FAIL: a directory at the key path let setup continue' >&2
+  exit 1
+fi
+[[ "$output" == *'must be a regular file'* && "$(<"$work/requests")" == "$requests" ]]
+echo 'ok: an occupied key path stops setup before the exchange'
+
+key="$work/prefixed/hmac.key"
+if ! printf 'accepted\n' | prepare_credentials "$key" "$server_url/prefix/?source=setup#mac" > /dev/null; then
+  echo 'FAIL: enrollment did not reach /v1/enroll at the server origin' >&2
+  exit 1
+fi
+[[ "$(<"$key")" == "$expected" ]]
+echo 'ok: enrollment resolves /v1/enroll from the server origin'
