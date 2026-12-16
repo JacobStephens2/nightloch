@@ -1,7 +1,7 @@
 import { authLanding, AuthDeps, currentSessionEmail, handleAuth, handleLoginRequest, handleLogout, loginForm, partnerName } from "./auth";
 import { Delivery, dashboardOnlySignals, SIGNAL_LABELS } from "./delivery";
 import { renderEmailHistory } from "./emailHistory";
-import { MONITOR_LABELS } from "./episodes";
+import { endsOnRecovery, MONITOR_LABELS } from "./episodes";
 import { LATEST_HEARTBEATS_CTE } from "./heartbeats";
 import { escapeHtml, htmlPage, redirect } from "./html";
 import { handleAcceptInvitation, handleInvite, invitationLanding, renderPartners } from "./invitations";
@@ -25,9 +25,6 @@ const NEEDS_CONVERSATION_SQL = `(explained = 0 AND signal IN (${CONVERSATION_SIG
 function needsConversation(e: EpisodeRow): boolean {
   return e.explained === 0 && CONVERSATION_SIGNALS.includes(e.signal);
 }
-/** Their current state already shows as a failed check. */
-const CHECK_SIGNALS: EpisodeSignal[] = ["monitor_down", "nightloch_health"];
-
 interface EpisodeRow {
   id: number;
   mac_name: string;
@@ -56,15 +53,33 @@ function formatEastern(epochSec: number, options: Intl.DateTimeFormatOptions): s
 
 const DAY: Intl.DateTimeFormatOptions = { month: "short", day: "numeric" };
 const TIME: Intl.DateTimeFormatOptions = { hour: "numeric", minute: "2-digit", hour12: true };
+const DAY_AND_ZONE: Intl.DateTimeFormatOptions = { ...DAY, timeZoneName: "short" };
 
 function formatEasternDateTime(epochSec: number): string {
-  return formatEastern(epochSec, { ...DAY, ...TIME, timeZoneName: "short" });
+  return formatEastern(epochSec, { ...DAY_AND_ZONE, ...TIME });
+}
+
+function sightingDeadline(e: EpisodeRow): number {
+  return e.last_seen_at + EPISODE_CLOSE_THRESHOLD_SECONDS;
+}
+
+function formatSightingStatus(e: EpisodeRow, nowSec: number): string {
+  const startDay = formatEastern(e.started_at, DAY_AND_ZONE);
+  const formatTime = (at: number) =>
+    formatEastern(at, DAY_AND_ZONE) === startDay ? formatEastern(at, TIME) : formatEasternDateTime(at);
+  const lastSeen = formatTime(e.last_seen_at);
+  const deadline = sightingDeadline(e);
+  const status = nowSec > deadline ? "no new sighting by" : "over if not seen again by";
+  return `Last seen ${lastSeen} · ${status} ${formatTime(deadline)}`;
 }
 
 /** "Dec 11, 11:34 AM – 12:25 PM EST (50m)", or a single time for one sighting. */
-function formatWhen(e: EpisodeRow): string {
+function formatWhen(e: EpisodeRow, nowSec: number): string {
   if (e.ended_at === null) {
-    return `${escapeHtml(formatEasternDateTime(e.started_at))}<br><span class="bad">Ongoing</span>`;
+    const status = endsOnRecovery(e.signal)
+      ? `<span class="bad">Ongoing</span>`
+      : `<span class="muted">${escapeHtml(formatSightingStatus(e, nowSec))}</span>`;
+    return `${escapeHtml(formatEasternDateTime(e.started_at))}<br>${status}`;
   }
   const end = formatEasternDateTime(e.ended_at);
   if (formatEasternDateTime(e.started_at) === end) return escapeHtml(end);
@@ -145,20 +160,24 @@ function talkedForm(e: EpisodeRow, undo: boolean): string {
 }
 
 /** The last column for Episodes that need, or had, a conversation. */
-function talkedCell(e: EpisodeRow, viewerIsPartner: boolean): string {
+function talkedCell(e: EpisodeRow, viewerIsPartner: boolean, nowSec: number): string {
   if (e.talked_at !== null) {
     const by = `${escapeHtml(e.talked_by ?? "A Partner")}, ${escapeHtml(formatEasternDateTime(e.talked_at))}`;
     return viewerIsPartner ? `${by}<br>${talkedForm(e, true)}` : by;
   }
-  if (e.ended_at === null) return `<span class="muted">Still going</span>`;
+  if (e.ended_at === null) {
+    if (endsOnRecovery(e.signal)) return `<span class="muted">Still going</span>`;
+    const status = nowSec > sightingDeadline(e) ? "Waiting for Nightloch to record the end" : "Waiting for the Episode to end";
+    return `<span class="muted">${status}</span>`;
+  }
   return viewerIsPartner ? talkedForm(e, false) : `<span class="muted">Waiting for a Partner to confirm you talked</span>`;
 }
 
-function renderEpisodes(episodes: EpisodeRow[], showMac: boolean, lastCell?: (e: EpisodeRow) => string): string {
+function renderEpisodes(episodes: EpisodeRow[], showMac: boolean, nowSec: number, lastCell?: (e: EpisodeRow) => string): string {
   const rows = episodes
     .map(
       (e) => `<tr>
-<td>${formatWhen(e)}</td>
+<td>${formatWhen(e, nowSec)}</td>
 <td>${escapeHtml(e.explained ? "Mac was offline" : signalLabel(e.signal))}<br><span class="muted">${escapeHtml(e.detail ?? "")}</span></td>
 <td>${escapeHtml(e.subject)}</td>${showMac ? `\n<td>${escapeHtml(e.mac_name)}</td>` : ""}
 <td><span class="tag">${e.delivery === "dashboard" ? "Dashboard only" : "Emailed"}</span></td>${lastCell ? `\n<td>${lastCell(e)}</td>` : ""}
@@ -168,7 +187,7 @@ function renderEpisodes(episodes: EpisodeRow[], showMac: boolean, lastCell?: (e:
   return `<table><tr><th>When</th><th>What</th><th>App / check</th>${showMac ? "<th>Mac</th>" : ""}<th>Delivery</th>${lastCell ? "<th>Conversation</th>" : ""}</tr>${rows}</table>`;
 }
 
-function renderFalseAlarms(episodes: EpisodeRow[], showMac: boolean): string {
+function renderFalseAlarms(episodes: EpisodeRow[], showMac: boolean, nowSec: number): string {
   if (episodes.length === 0) return "";
   const groups = new Map<string, EpisodeRow[]>();
   for (const e of episodes) {
@@ -178,7 +197,7 @@ function renderFalseAlarms(episodes: EpisodeRow[], showMac: boolean): string {
   const sections = [...groups]
     .map(
       ([reason, rows]) =>
-        `<details><summary>${escapeHtml(reason)} <span class="tag">${rows.length}</span></summary>${renderEpisodes(rows, showMac)}</details>`
+        `<details><summary>${escapeHtml(reason)} <span class="tag">${rows.length}</span></summary>${renderEpisodes(rows, showMac, nowSec)}</details>`
     )
     .join("");
   return `<h2>Known false alarms (${episodes.length})</h2>
@@ -235,7 +254,7 @@ async function renderDashboard(env: Env, email: string, nowSec: number): Promise
   const conversation = serious.filter((e) => e.talked_at === null);
   const talked = serious.filter((e) => e.talked_at !== null);
   const viewerIsPartner = (await partnerName(env, email)) !== null;
-  const lastCell = (e: EpisodeRow) => talkedCell(e, viewerIsPartner);
+  const lastCell = (e: EpisodeRow) => talkedCell(e, viewerIsPartner, nowSec);
   const other = open.filter((e) => !needsConversation(e));
   const falseAlarms = episodes.filter((e) => e.false_alarm !== null);
   const showMac = new Set([...macs, ...episodes].map((r) => r.mac_name)).size > 1;
@@ -255,8 +274,8 @@ async function renderDashboard(env: Env, email: string, nowSec: number): Promise
       );
     }),
     ...open
-      .filter((e) => e.ended_at === null && !CHECK_SIGNALS.includes(e.signal))
-      .map((e) => `${signalLabel(e.signal)}: ${e.subject}, since ${formatEasternDateTime(e.started_at)}`),
+      .filter((e) => e.ended_at === null && !endsOnRecovery(e.signal) && nowSec <= sightingDeadline(e))
+      .map((e) => `${signalLabel(e.signal)}: ${e.subject}, last seen ${formatEasternDateTime(e.last_seen_at)}`),
   ];
   const past = conversation.filter((e) => e.ended_at !== null).length;
   const pastNote =
@@ -290,15 +309,15 @@ async function renderDashboard(env: Env, email: string, nowSec: number): Promise
 <form method="post" action="/logout" class="muted">Signed in as ${escapeHtml(email)} · <a href="/dashboard/emails">Emails sent</a> · <button type="submit">Sign out</button></form>
 <div class="note">${headline}</div>
 <h2>Needs a conversation (last ${EPISODE_WINDOW_DAYS} days)</h2>
-${conversation.length > 0 ? renderEpisodes(conversation, showMac, lastCell) : `<p class="muted">${talked.length > 0 ? "Nothing waiting." : "Nothing recorded."}</p>`}
-${talked.length > 0 ? `<details><summary>Talked about <span class="tag">${talked.length}</span></summary>${renderEpisodes(talked, showMac, lastCell)}</details>` : ""}
-${other.length > 0 ? `<h2>Other detections</h2>\n${renderEpisodes(other, showMac)}` : ""}
+${conversation.length > 0 ? renderEpisodes(conversation, showMac, nowSec, lastCell) : `<p class="muted">${talked.length > 0 ? "Nothing waiting." : "Nothing recorded."}</p>`}
+${talked.length > 0 ? `<details><summary>Talked about <span class="tag">${talked.length}</span></summary>${renderEpisodes(talked, showMac, nowSec, lastCell)}</details>` : ""}
+${other.length > 0 ? `<h2>Other detections</h2>\n${renderEpisodes(other, showMac, nowSec)}` : ""}
 <h2>Coverage</h2>
 <table><tr><th>Mac</th><th>Last Heartbeat</th><th>Last ${COVERAGE_WINDOW_DAYS} days</th><th>Checks</th></tr>${macRows || `<tr><td colspan="4" class="muted">No Heartbeats yet.</td></tr>`}</table>
 ${await renderPartners(env, email, nowSec)}
-${renderFalseAlarms(falseAlarms, showMac)}
+${renderFalseAlarms(falseAlarms, showMac, nowSec)}
 ${deliveryNote(env)}
-<p class="muted">Times are Eastern. An entry closes after ${EPISODE_CLOSE_MINUTES} minutes without a new sighting.${episodes.length === EPISODE_LIMIT ? ` Only ${EPISODE_LIMIT} entries are shown; older false alarms are left out first.` : ""}</p>`
+<p class="muted">Times are Eastern. Episodes based on sightings close after ${EPISODE_CLOSE_MINUTES} minutes without a new sighting.${episodes.length === EPISODE_LIMIT ? ` Only ${EPISODE_LIMIT} entries are shown; older false alarms are left out first.` : ""}</p>`
   );
 }
 
