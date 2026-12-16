@@ -110,8 +110,9 @@ async function unconfirmedSilence(db: D1Database, macId: string, nowSec: number)
 
 export function createWorker(overrides: WorkerOverrides = {}) {
   const getClock = (): Clock => overrides.clock ?? { now: () => new Date() };
+  const getMailTransport = (env: Env): MailSender => overrides.mailSender ?? new ResendMailSender(env.RESEND_API_KEY);
   const getMailSender = (env: Env, accountId: number): AccountMailSender =>
-    accountMailSender(env, accountId, overrides.mailSender ?? new ResendMailSender(env.RESEND_API_KEY), getClock());
+    accountMailSender(env, accountId, getMailTransport(env), getClock());
   const getFetcher = (): OnionooFetcher => overrides.onionooFetcher ?? defaultOnionooFetcher;
 
   return {
@@ -133,6 +134,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       const dashboardResponse = await handleDashboardRequest(request, env, {
         nowSec: Math.floor(getClock().now().getTime() / 1000),
         mailSenderFor: (accountId) => getMailSender(env, accountId),
+        operatorMailSender: getMailTransport(env),
       });
       if (dashboardResponse) {
         return dashboardResponse;

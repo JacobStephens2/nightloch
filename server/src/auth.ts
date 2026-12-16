@@ -2,7 +2,7 @@ import { accountPath, FIRST_ACCOUNT_ID, monitoredUserEmail, normalizeEmail, oper
 import { randomToken, sha256Hex, TOKEN_PATTERN } from "./crypto";
 import { DEFAULT_FROM_EMAIL, MailSenderForAccount } from "./email";
 import { escapeHtml, htmlPage, redirect } from "./html";
-import { Env } from "./types";
+import { Env, MailSender } from "./types";
 
 export const LOGIN_TOKEN_TTL_SECONDS = 15 * 60;
 export const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60;
@@ -15,6 +15,7 @@ const LOGIN_TOKEN_TTL_MINUTES = LOGIN_TOKEN_TTL_SECONDS / 60;
 export interface AuthDeps {
   nowSec: number;
   mailSenderFor: MailSenderForAccount;
+  operatorMailSender: MailSender;
 }
 
 export function signInPath(accountId: number): string {
@@ -29,6 +30,10 @@ function sessionCookieName(accountId: number | null): string {
 function sessionCookie(accountId: number | null, value: string, maxAgeSeconds: number): string {
   const path = accountId === null ? "/operator/" : accountPath(accountId, "/");
   return `${sessionCookieName(accountId)}=${value}; HttpOnly; Secure; SameSite=Lax; Path=${path}; Max-Age=${maxAgeSeconds}`;
+}
+
+function storedAuthScope(accountId: number | null): [accountId: number, isOperator: number] {
+  return [accountId ?? FIRST_ACCOUNT_ID, Number(accountId === null)];
 }
 
 const EMAIL_PATTERN = /^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/;
@@ -124,7 +129,7 @@ async function sessionEmail(request: Request, env: Env, accountId: number | null
   const row = await env.DB.prepare(
     "SELECT email FROM sessions WHERE session_hash = ? AND account_id = ? AND is_operator = ? AND expires_at > ?"
   )
-    .bind(await sha256Hex(token), accountId ?? FIRST_ACCOUNT_ID, Number(accountId === null), nowSec)
+    .bind(await sha256Hex(token), ...storedAuthScope(accountId), nowSec)
     .first<{ email: string }>();
   return row?.email ?? null;
 }
@@ -147,14 +152,14 @@ export async function sendSignInLink(
 ): Promise<void> {
   const token = randomToken();
   await env.DB.prepare(
-    "INSERT INTO login_tokens (token_hash, account_id, email, created_at, expires_at, is_operator) VALUES (?, ?, ?, ?, ?, ?)"
+    "INSERT INTO login_tokens (token_hash, account_id, is_operator, email, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)"
   )
-    .bind(await sha256Hex(token), accountId ?? FIRST_ACCOUNT_ID, email, deps.nowSec,
-      deps.nowSec + LOGIN_TOKEN_TTL_SECONDS, Number(accountId === null))
+    .bind(await sha256Hex(token), ...storedAuthScope(accountId), email, deps.nowSec, deps.nowSec + LOGIN_TOKEN_TTL_SECONDS)
     .run();
 
   const authPath = accountId === null ? OPERATOR_AUTH_PATH : "/auth";
-  await deps.mailSenderFor(accountId ?? FIRST_ACCOUNT_ID).send({
+  const sender = accountId === null ? deps.operatorMailSender : deps.mailSenderFor(accountId);
+  await sender.send({
     from: env.FROM_EMAIL || DEFAULT_FROM_EMAIL,
     to: [email],
     cc: [],
@@ -243,8 +248,8 @@ export async function handleAuth(request: Request, env: Env, deps: AuthDeps, for
 /** Signs the address in. A null Account ID is an Operator session. */
 export async function startSession(env: Env, accountId: number | null, email: string, nowSec: number): Promise<Response> {
   const session = randomToken();
-  await env.DB.prepare("INSERT INTO sessions (session_hash, account_id, email, created_at, expires_at, is_operator) VALUES (?, ?, ?, ?, ?, ?)")
-    .bind(await sha256Hex(session), accountId ?? FIRST_ACCOUNT_ID, email, nowSec, nowSec + SESSION_TTL_SECONDS, Number(accountId === null))
+  await env.DB.prepare("INSERT INTO sessions (session_hash, account_id, is_operator, email, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)")
+    .bind(await sha256Hex(session), ...storedAuthScope(accountId), email, nowSec, nowSec + SESSION_TTL_SECONDS)
     .run();
 
   const location = accountId === null ? ACCESS_REQUESTS_PATH : accountPath(accountId, "/dashboard");
@@ -255,7 +260,7 @@ export async function handleLogout(request: Request, env: Env, accountId: number
   const token = sessionTokenFrom(request, accountId);
   if (token) {
     await env.DB.prepare("DELETE FROM sessions WHERE session_hash = ? AND account_id = ? AND is_operator = ?")
-      .bind(await sha256Hex(token), accountId ?? FIRST_ACCOUNT_ID, Number(accountId === null)).run();
+      .bind(await sha256Hex(token), ...storedAuthScope(accountId)).run();
   }
   return redirect(accountId === null ? OPERATOR_LOGIN_PATH : signInPath(accountId), { "Set-Cookie": sessionCookie(accountId, "", 0) });
 }

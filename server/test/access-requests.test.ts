@@ -63,6 +63,7 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   await env.DB.exec("DELETE FROM access_requests; DELETE FROM sent_emails; DELETE FROM sessions; DELETE FROM login_tokens; DELETE FROM partners; DELETE FROM accounts WHERE id > 1;");
+  await env.DB.prepare("UPDATE accounts SET monitored_user_email = ? WHERE id = 1").bind(MONITORED_USER).run();
   await env.DB.prepare("INSERT INTO partners (name, email) VALUES ('Partner', ?)").bind(PARTNER).run();
 });
 
@@ -159,6 +160,46 @@ it("uses Account #1's Monitored User as the Operator when no separate address is
   expect(await repeated.text()).toContain('href="/operator/login"');
   expect((await fetch("/operator/logout", {}, operator)).headers.get("Location")).toBe("/operator/login");
   expect((await fetch(REQUESTS, undefined, operator)).headers.get("Location")).toBe("/operator/login");
+});
+
+it.each([
+  { stored: "\tRobin@Example.org\t", firstAccount: true, email: "robin@example.org" },
+  { stored: "\tRobin@Example.org\n", firstAccount: false, email: "robin@example.org" },
+  { stored: "Élodie@example.org", firstAccount: false, email: "élodie@example.org" },
+])("recognizes the legacy Monitored User address $stored during approval", async ({ stored, firstAccount, email }) => {
+  if (firstAccount) {
+    await env.DB.prepare("UPDATE accounts SET monitored_user_email = ? WHERE id = 1").bind(stored).run();
+  } else {
+    await env.DB.prepare("INSERT INTO accounts (monitored_user_email, created_at) VALUES (?, 1)").bind(stored).run();
+  }
+  const { fetch, sent, signIn } = setup();
+  await signIn(email);
+  expect(sent.filter((message) => message.to.includes(email))).toHaveLength(1);
+
+  expect((await fetch("https://nightloch.com/request-access", { name: "Robin", email })).status).toBe(200);
+  const operator = await signIn(OPERATOR, "/operator/login");
+  const page = await (await fetch(REQUESTS, undefined, operator)).text();
+  expect(page).toContain("Already has an Account");
+  expect(page).not.toContain('name="id"');
+
+  const id = await env.DB.prepare("SELECT id FROM access_requests WHERE email = ?").bind(email).first<number>("id");
+  const before = sent.length;
+  expect((await fetch(REQUESTS, { id: String(id) }, operator)).status).toBe(303);
+  expect(sent).toHaveLength(before);
+  await fetch("/login", { email });
+  expect(sent.slice(before)).toHaveLength(1);
+});
+
+it("keeps a separate Operator's sign-in email out of Account #1 Email History", async () => {
+  const { fetch, signIn } = setup();
+  const partner = await signIn(PARTNER);
+  await signIn(OPERATOR, "/operator/login");
+  const history = await fetch("/dashboard/emails", undefined, partner);
+  expect(history.status).toBe(200);
+  const page = await history.text();
+  expect(page).toContain(PARTNER);
+  expect(page).not.toContain("Nightloch&#39;s Access Requests");
+  expect(page).not.toContain(OPERATOR);
 });
 
 it("keeps Access Request details out of a Partner's Email History even when the provider echoes them", async () => {
