@@ -117,3 +117,27 @@ if ! printf 'accepted\n' | prepare_credentials "$key" "$server_url/prefix/?sourc
 fi
 [[ "$(<"$key")" == "$expected" ]]
 echo 'ok: enrollment resolves /v1/enroll from the server origin'
+
+# These URLs still name app.nightloch.com in the text, but curl would deliver
+# the Enrollment Code to attacker.example (userinfo, a backslash before "@",
+# percent-encoding) or to every host in a brace glob.
+requests="$(<"$work/requests")"
+for hostile_url in \
+  'https://app.nightloch.com@attacker.example/v1/enroll' \
+  'https://{app.nightloch.com,attacker.example}' \
+  'https://app.nightloch.com\@attacker.example/v1/enroll' \
+  'https://app.nightloch.com%2f@attacker.example/v1/enroll'
+do
+  rm -rf "$work/hostile"
+  if output="$(printf 'accepted\n' | prepare_credentials "$work/hostile/hmac.key" "$hostile_url" 2>&1)"; then
+    echo "FAIL: a retargeted server URL enrolled this Mac: $hostile_url" >&2
+    exit 1
+  fi
+  [[ "$output" == *'HTTPS URL'* && ! -e "$work/hostile/hmac.key" ]] || {
+    echo "FAIL: retargeted server URL was not refused: $hostile_url" >&2
+    printf '%s\n' "$output" >&2
+    exit 1
+  }
+done
+[[ "$(<"$work/requests")" == "$requests" ]]
+echo 'ok: a server URL curl would retarget does not receive the Enrollment Code'

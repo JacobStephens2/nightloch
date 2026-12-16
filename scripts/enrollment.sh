@@ -5,7 +5,11 @@ prepare_credentials() (
   set +x
   umask 077
   local secret_file="$1" server_url="$2" secret_dir="${1%/*}"
-  local server_origin code mac_name response status
+  local server_origin code mac_name response status scheme host port
+  # Curl's own parser, not the characters on screen, chooses the host. Userinfo
+  # ("@"), a backslash before "@", and a brace glob send the Enrollment Code to
+  # another host, or to every host in the set. Allow one literal https host.
+  local origin_re='^([Hh][Tt][Tt][Pp][Ss])://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:([0-9]{1,5}))?(/[^?#]*)?(\?[^#]*)?(#.*)?$'
 
   mkdir -p "$secret_dir" && chown root:wheel "$secret_dir" && chmod 0700 "$secret_dir" || return 1
   # Keep the lock on this file descriptor until setup exits, even on interruption.
@@ -29,11 +33,20 @@ prepare_credentials() (
   fi
 
   # As with daemon reports, /v1/enroll is rooted at the server origin.
-  if [[ "$server_url" =~ ^([Hh][Tt][Tt][Pp][Ss]://[^/?#]+) ]]; then
-    server_origin="${BASH_REMATCH[1]}"
-  else
+  if [[ ! "$server_url" =~ $origin_re ]]; then
     echo 'NIGHTLOCH_SERVER_URL must be an HTTPS URL to enroll this Mac.' >&2
     return 1
+  fi
+  scheme="${BASH_REMATCH[1]}"
+  host="${BASH_REMATCH[2]}"
+  port="${BASH_REMATCH[4]}"
+  if [[ -n "$port" ]] && (( 10#$port < 1 || 10#$port > 65535 )); then
+    echo 'NIGHTLOCH_SERVER_URL must be an HTTPS URL to enroll this Mac.' >&2
+    return 1
+  fi
+  server_origin="${scheme}://${host}"
+  if [[ -n "$port" ]]; then
+    server_origin="${server_origin}:${port}"
   fi
 
   echo "Get an Enrollment Code from your Nightloch Dashboard at ${server_origin}."
@@ -49,7 +62,7 @@ prepare_credentials() (
   if ! status="$(printf '%s' "$code" | perl -MJSON::PP -MEncode=decode,FB_CROAK -0777 -e '
     print encode_json({ code => decode("UTF-8", <STDIN>, FB_CROAK), macName => decode("UTF-8", $ARGV[0], FB_CROAK) });
   ' -- "$mac_name" | curl --disable --silent --show-error --proto '=https' --connect-timeout 10 --max-time 60 \
-    --header 'Content-Type: application/json' --data-binary @- --output "$response" --write-out '%{http_code}' \
+    --globoff --header 'Content-Type: application/json' --data-binary @- --output "$response" --write-out '%{http_code}' \
     "${server_origin}/v1/enroll")"; then
     echo 'Could not confirm enrollment for this Mac. Check the Dashboard before trying again.' >&2
     return 1
