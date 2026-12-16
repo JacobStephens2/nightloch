@@ -632,6 +632,53 @@ describe("Dashboard priorities and Coverage", () => {
     expect(await view()).toContain(`Last seen ${lastSeen} · over if not seen again by ${deadline}`);
   });
 
+  it("does not present a past sighting deadline as an upcoming closure", async () => {
+    const { beat, clock, view, worker } = setup();
+    await beat(t0);
+    const detection = { ...detectionTorRelay, timestamp: iso(t0) };
+    expect((await signedPost(worker, "/v1/detection", detection, t0)).status).toBe(200);
+    expect(await view()).toContain("over if not seen again by 10:30 AM");
+
+    clock.advanceSeconds(30 * 60);
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    clock.advanceSeconds(30);
+
+    const pendingClosure = await view();
+    expect(pendingClosure).not.toContain("over if not seen again by 10:30 AM");
+    expect(pendingClosure).toContain("Last seen 10:00 AM · no new sighting by 10:30 AM");
+    expect(pendingClosure).toContain("Waiting for Nightloch to record the end");
+    expect(pendingClosure).not.toContain("custom-browser, last seen");
+    expect(pendingClosure).not.toContain("We talked about this");
+  });
+
+  it("updates times when a new sighting arrives five seconds into the next minute", async () => {
+    const first = t0 + 55;
+    const second = first + 5;
+    const { clock, view, worker } = setup(first);
+    const sighting = { ...detectionCaptureHidden, timestamp: iso(first) };
+
+    expect((await signedPost(worker, "/v1/detection", sighting, first)).status).toBe(200);
+    expect(await view()).toContain("Last seen 10:00 AM · over if not seen again by 10:30 AM");
+
+    clock.advanceSeconds(5);
+    const result = await signedPost(worker, "/v1/detection", { ...sighting, timestamp: iso(second) }, second);
+    expect(await result.json()).toMatchObject({ ok: true, opened: false });
+    expect(await view()).toContain("Last seen 10:01 AM · over if not seen again by 10:31 AM");
+  });
+
+  it("shows a status consistent with a closure deadline that has passed", async () => {
+    const { clock, view, worker } = setup(t0);
+    const sighting = { ...detectionTorRelay, timestamp: iso(t0) };
+
+    expect((await signedPost(worker, "/v1/detection", sighting, t0)).status).toBe(200);
+    expect(await view()).toContain("Last seen 10:00 AM · over if not seen again by 10:30 AM");
+
+    clock.advanceSeconds(30 * 60);
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    clock.advanceSeconds(1);
+    expect(await view()).not.toContain("over if not seen again by 10:30 AM");
+  });
+
   it("shows Monitor and Nightloch health failures as Ongoing until recovery", async () => {
     const { beat, clock, view, worker } = setup();
     const failed = { everAccountableRunning: false, userAgentReachable: false };
