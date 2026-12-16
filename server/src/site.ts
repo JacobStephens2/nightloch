@@ -1,5 +1,6 @@
 import { normalizeEmail, operatorEmail } from "./accounts";
-import { isValidEmail } from "./auth";
+import { ACCESS_REQUEST_DAYS } from "./accessRequests";
+import { ACCESS_REQUESTS_PATH, isValidEmail } from "./auth";
 import { DEFAULT_FROM_EMAIL } from "./email";
 import { EMAIL_HISTORY_DAYS } from "./emailHistory";
 import { escapeHtml, htmlResponse } from "./html";
@@ -19,7 +20,6 @@ const MAX_NOTE = 2000;
 /** Caps on what a public form can make Nightloch email the Operator. */
 const DAILY_EMAIL_LIMIT = 20;
 const DAY_SECONDS = 86_400;
-export const ACCESS_REQUEST_DAYS = 90;
 
 export interface SiteDeps {
   nowSec: number;
@@ -346,7 +346,7 @@ async function handleAccessRequest(request: Request, env: Env, deps: SiteDeps): 
       cc: [],
       reply_to: [email],
       subject: `Nightloch access request from ${name}`,
-      text: `${name} (${email}) asked for access to Nightloch on nightloch.com.\n\n${note ? `They wrote:\n\n${note}\n\n` : ""}Reply to this email to answer them.`,
+      text: `${name} (${email}) asked for access to Nightloch on nightloch.com.\n\n${note ? `They wrote:\n\n${note}\n\n` : ""}Review the request at https://app.nightloch.com${ACCESS_REQUESTS_PATH} or reply to answer them.`,
       // The requester is a stranger to the Partners who read the Email History.
       history: {
         subject: "Nightloch access request",
@@ -363,10 +363,6 @@ async function handleAccessRequest(request: Request, env: Env, deps: SiteDeps): 
     .bind(deps.nowSec, name, email, note)
     .run();
   return thanksPage();
-}
-
-export async function pruneAccessRequests(db: D1Database, nowSec: number): Promise<void> {
-  await db.prepare("DELETE FROM access_requests WHERE created_at < ?").bind(nowSec - ACCESS_REQUEST_DAYS * 86_400).run();
 }
 
 /** Every request to nightloch.com. The app's pages and API are never served here. */
