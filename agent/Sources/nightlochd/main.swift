@@ -101,10 +101,10 @@ guard let baseURL = URL(string: baseURLString) else {
     exit(1)
 }
 
-let secretKey: String
-var macID = env["NIGHTLOCH_MAC_ID"]
+let identity: (signingKey: String, macID: String?)
+let configuredMacID = env["NIGHTLOCH_MAC_ID"]
 if let envSecret = env["NIGHTLOCH_HMAC_SECRET"], !envSecret.isEmpty {
-    secretKey = envSecret
+    identity = (envSecret, configuredMacID)
 } else if let fileSecret = try? String(contentsOfFile: secretPath, encoding: .utf8) {
     let credentials = fileSecret.trimmingCharacters(in: .whitespacesAndNewlines)
     if credentials.hasPrefix("{") {
@@ -116,17 +116,16 @@ if let envSecret = env["NIGHTLOCH_HMAC_SECRET"], !envSecret.isEmpty {
             fputs("Invalid Nightloch enrollment credentials at \(secretPath)\n", stderr)
             exit(1)
         }
-        secretKey = enrollment.signingKey
-        macID = enrollment.macId
+        identity = (enrollment.signingKey, enrollment.macId)
     } else {
-        secretKey = credentials
+        identity = (credentials, configuredMacID)
     }
 } else {
     fputs("Missing HMAC secret (set NIGHTLOCH_HMAC_SECRET or \(secretPath))\n", stderr)
     exit(1)
 }
 
-let engine = AgentEngine(secretKey: secretKey, macID: macID)
+let engine = AgentEngine(secretKey: identity.signingKey, macID: identity.macID)
 let macName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
 let hardwareSerial = MacOSProbe.readHardwareSerial()
 

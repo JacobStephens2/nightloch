@@ -36,7 +36,7 @@ prepare_credentials() (
   ' -- "$mac_name" | curl --disable --silent --show-error --proto '=https' --connect-timeout 10 --max-time 60 \
     --header 'Content-Type: application/json' --data-binary @- --output "$response" --write-out '%{http_code}' \
     "${server_url%/}/v1/enroll")"; then
-    echo 'Could not reach Nightloch to enroll this Mac. Check the connection and try again.' >&2
+    echo 'Could not confirm enrollment for this Mac. Check the Dashboard before trying again.' >&2
     return 1
   fi
 

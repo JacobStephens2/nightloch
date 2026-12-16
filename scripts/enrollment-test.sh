@@ -36,6 +36,13 @@ curl() {
     incomplete)
       printf '{"signingKey":"%s"}\n' "$signing_key" > "$response_file"
       printf 201 ;;
+    interrupted)
+      if [[ ! -e "$work/code-consumed" ]]; then
+        touch "$work/code-consumed"
+        return 28
+      fi
+      printf '{"error":"%s"}\n' "$rejection" > "$response_file"
+      printf 400 ;;
     *) return 1 ;;
   esac
 }
@@ -53,6 +60,18 @@ if output="$(printf 'incomplete\n' | prepare_credentials "$key" "$server_url" 2>
 fi
 [[ "$output" == *'invalid credentials'* && ! -e "$key" ]]
 echo 'ok: an incomplete reply leaves no installed key'
+
+if output="$(printf 'interrupted\n' | prepare_credentials "$key" "$server_url" 2>&1)"; then
+  echo 'FAIL: an interrupted exchange let setup continue' >&2
+  exit 1
+fi
+[[ -e "$work/code-consumed" && ! -e "$key" && "$output" == *'Check the Dashboard'* ]]
+if output="$(printf 'interrupted\n' | prepare_credentials "$key" "$server_url" 2>&1)"; then
+  echo 'FAIL: a consumed Enrollment Code let setup continue' >&2
+  exit 1
+fi
+[[ "$output" == *"$rejection"* && ! -e "$key" ]]
+echo 'ok: an interrupted exchange points to the Dashboard before a retry'
 
 printf 'accepted\n' | prepare_credentials "$key" "$server_url" > /dev/null
 expected="$(printf '{"macId":"%s","signingKey":"%s"}' "$mac_id" "$signing_key")"
