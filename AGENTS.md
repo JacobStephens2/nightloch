@@ -16,7 +16,9 @@ Tickets labelled only `ready-for-agent` can be completed headless on a Mac: code
 
 ### Cloudflare
 
-Run Wrangler through `scripts/wrangler`, never bare `wrangler`. It unsets the shell's `CLOUDFLARE_API_TOKEN`, which belongs to other tools and can't reach Workers or D1, so the `wrangler login` OAuth session is used. `server/package.json` scripts should call it too.
+Run Wrangler through `scripts/wrangler`, never bare `wrangler`. It unsets the shell's `CLOUDFLARE_API_TOKEN`, which belongs to other tools and can't reach Workers or D1, so the `wrangler login` OAuth session is used. `server/package.json` scripts should call it too. The one exception is the Deploy workflow (`.github/workflows/deploy.yml`), which runs on GitHub with its own scoped token from the `CLOUDFLARE_DEPLOY_TOKEN` secret.
+
+Merges to `main` that touch `server/` deploy automatically: the workflow runs the tests, applies D1 migrations, then deploys. Don't deploy by hand after a merge unless that workflow failed.
 
 The Resend sending key lives in vaulted-agent as `RESEND_NIGHTLOCH_WORKER_API_KEY`, never in the repo. Set it as a Worker secret without printing it: `va bash -c './scripts/wrangler secret put RESEND_API_KEY <<< "$RESEND_NIGHTLOCH_WORKER_API_KEY"'`.
 
