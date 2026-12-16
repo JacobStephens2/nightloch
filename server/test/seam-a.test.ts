@@ -94,7 +94,10 @@ describe("Seam A: Nightloch Worker + D1", () => {
         "DELETE FROM coverage_rollups;",
         "DELETE FROM report_state;",
         "DELETE FROM mac_departures;",
+        "DELETE FROM account_departures;",
+        "DELETE FROM operator_fallback;",
         "DELETE FROM macs WHERE id <> 'legacy';",
+        "INSERT OR IGNORE INTO accounts (id, monitored_user_email, created_at) VALUES (1, '', 0);",
         "INSERT OR IGNORE INTO macs (id, account_id) VALUES ('legacy', 1);",
         "DELETE FROM accounts WHERE id <> 1;",
       ].join(" ")
@@ -832,6 +835,9 @@ describe("Seam A: Nightloch Worker + D1", () => {
        INSERT INTO gap_state (mac_id, account_id, mac_name, alert_sent_at, gap_started_at, email_retry_at, departure_ended_at)
        SELECT 'departed-' || i, 2, 'Departed Mac ' || i, ?, ?, ?, ? FROM n`
     ).bind(sunday - 1200, sunday - 1800, sunday, sunday - 300).run();
+    await env.DB.prepare(`INSERT INTO account_departures (id, account_id, ends_at, start_notified)
+      VALUES ('first-account-departure', 1, ?, 1), ('second-account-departure', 2, ?, 1)`)
+      .bind(sunday, sunday).run();
     let queries = 0;
     const counted = async <T>(call: () => T) => {
       if (++queries > 50) throw new Error("D1 Free query limit exceeded");
@@ -865,6 +871,8 @@ describe("Seam A: Nightloch Worker + D1", () => {
     });
     await expect(worker.scheduled({} as ScheduledController, makeWorkerEnv({ DB: db }))).resolves.toBeUndefined();
     expect(mail.sent.filter((message) => message.subject === "Nightloch: Mac Departure")).toHaveLength(2);
+    expect(mail.sent.filter((message) => message.subject === "Nightloch: Account Departure")).toHaveLength(2);
+    expect(await env.DB.prepare("SELECT COUNT(*) AS count FROM accounts").first("count")).toBe(0);
     expect(mail.sent.filter((message) => message.text.includes("before the Mac completed its Departure"))).toHaveLength(1);
     expect(queries).toBeLessThanOrEqual(50);
     expect(mail.sent.filter((message) => message.subject.startsWith("Weekly Accountability Report")).map(({ to, cc }) => [to, cc])).toEqual([

@@ -9,6 +9,7 @@ const NOW = new Date("2026-12-14T01:00:00Z");
 const NOW_SEC = NOW.getTime() / 1000;
 const legacySession = "a".repeat(64);
 const legacyEmail = "legacy@example.com";
+const redactedAccessRequest = "Someone asked for access on nightloch.com. Their details went only to this email's recipient.";
 const mail: EmailMessage[] = [];
 const worker = createWorker({
   clock: { now: () => NOW },
@@ -30,6 +31,11 @@ beforeAll(async () => {
     env.DB.prepare("INSERT INTO coverage_rollups (mac_name, hour_start, awake_minutes) VALUES ('Legacy Mac', ?, 12)")
       .bind(NOW_SEC - 3600),
     env.DB.prepare("INSERT INTO report_state (id, last_sent_week_key, sent_at) VALUES (1, '2026-12-13', ?)").bind(NOW_SEC),
+    env.DB.prepare(
+      `INSERT INTO sent_emails (sent_at, to_json, cc_json, subject, text)
+       VALUES (?, '["legacy@example.com"]', '[]', 'Nightloch access request', ?),
+              (?, '["legacy@example.com"]', '[]', 'Nightloch access request', 'Account-owned message')`
+    ).bind(NOW_SEC, redactedAccessRequest, NOW_SEC),
   ]);
   await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
 });
@@ -75,4 +81,12 @@ it("does not resend Account #1's weekly Report after migration", async () => {
   const start = mail.length;
   await worker.scheduled({} as ScheduledController, env);
   expect(mail.slice(start).map(({ subject }) => subject)).not.toContain("Weekly Accountability Report (2026-12-13)");
+});
+
+it("preserves pre-upgrade Access Request Email History when Account #1 departs", async () => {
+  await env.DB.prepare("DELETE FROM accounts WHERE id = 1").run();
+  const { results } = await env.DB.prepare(
+    "SELECT account_id, text FROM sent_emails WHERE subject = 'Nightloch access request'"
+  ).all();
+  expect(results).toEqual([{ account_id: 0, text: redactedAccessRequest }]);
 });

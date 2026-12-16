@@ -37,6 +37,10 @@ export async function monitoredUserEmail(env: Env, accountId: number): Promise<s
 
 /** Who runs the service and receives Access Requests: the Operator, or until one is set, Account #1's Monitored User. */
 export async function operatorEmail(env: Env): Promise<string> {
-  return normalizeEmail(env.OPERATOR_EMAIL || "") || (await monitoredUserEmail(env, FIRST_ACCOUNT_ID));
+  const current = normalizeEmail(env.OPERATOR_EMAIL || "") || (await monitoredUserEmail(env, FIRST_ACCOUNT_ID));
+  if (current) return current;
+  // Account #1 may have left while its address was serving as the Operator's identity.
+  const retained = await env.DB.prepare("SELECT email FROM operator_fallback WHERE id = 1").first<string>("email");
+  return normalizeEmail(retained ?? "");
 }
 

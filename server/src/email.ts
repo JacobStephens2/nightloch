@@ -1,4 +1,4 @@
-import { monitoredUserEmail } from "./accounts";
+import { FIRST_ACCOUNT_ID, monitoredUserEmail, normalizeEmail } from "./accounts";
 import { sha256Hex } from "./crypto";
 import { RecordingMailSender } from "./emailHistory";
 import { Clock, DetectionPayload, EmailMessage, Env, MailSender } from "./types";
@@ -31,12 +31,15 @@ export class ResendMailSender implements MailSender {
   }
 }
 
-export async function getActivePartnerEmails(db: D1Database, accountId: number): Promise<string[]> {
-  const { results } = await db
-    .prepare("SELECT email FROM partners WHERE account_id = ? AND active = 1 ORDER BY is_primary DESC, id ASC")
-    .bind(accountId)
-    .all<{ email: string }>();
-  return results.map((r) => r.email);
+interface PartnerAudience {
+  partner_emails: string;
+  monitored_user_email: string | null;
+}
+
+export function partnerAudienceColumns(accountId: string): string {
+  return `(SELECT monitored_user_email FROM accounts WHERE id = ${accountId}) AS monitored_user_email,
+    (SELECT json_group_array(email ORDER BY is_primary DESC, id)
+     FROM partners WHERE account_id = ${accountId} AND active = 1) AS partner_emails`;
 }
 
 export interface AccountMailSender extends MailSender {
@@ -44,6 +47,7 @@ export interface AccountMailSender extends MailSender {
     additionalRecipients?: string[];
     alreadyNotified?: ReadonlySet<string>;
     idempotencyScope?: string;
+    audience?: PartnerAudience;
   }): Promise<EmailMessage | null>;
 }
 
@@ -59,11 +63,16 @@ export function accountMailSender(
   const sender = new RecordingMailSender(env.DB, inner, clock, accountId);
   return {
     send: (message, idempotencyKey) => sender.send(message, idempotencyKey),
-    async notifyPartners(subject, text, { additionalRecipients = [], alreadyNotified, idempotencyScope } = {}) {
-      const recipients = [...(await getActivePartnerEmails(env.DB, accountId)), ...additionalRecipients]
+    async notifyPartners(subject, text, { additionalRecipients = [], alreadyNotified, idempotencyScope, audience } = {}) {
+      const { partner_emails, monitored_user_email } = audience ?? (await env.DB
+        .prepare(`SELECT ${partnerAudienceColumns("?1")}`).bind(accountId).first<PartnerAudience>())!;
+      const recipients = [...(JSON.parse(partner_emails) as string[]), ...additionalRecipients]
         .filter((email) => !alreadyNotified?.has(email));
       if (recipients.length === 0) return null;
-      const monitored = await monitoredUserEmail(env, accountId);
+      let monitored = normalizeEmail(monitored_user_email ?? "");
+      if (!monitored && accountId === FIRST_ACCOUNT_ID && env.MONITORED_USER_EMAIL) {
+        monitored = await monitoredUserEmail(env, accountId);
+      }
       const message = {
         from: env.FROM_EMAIL || DEFAULT_FROM_EMAIL,
         to: recipients,
