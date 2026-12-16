@@ -1,5 +1,6 @@
 import { applyD1Migrations, env } from "cloudflare:test";
 import { expect, it } from "vitest";
+import { rollupAndPrune } from "../src/report";
 import { EmailMessage, Env } from "../src/types";
 import { createWorker } from "../src/worker";
 
@@ -38,7 +39,8 @@ async function signIn(email: string, prefix = "") {
 it("does not say a migrated Mac has never sent a previously pruned Heartbeat", async () => {
   await applyD1Migrations(env.DB, env.TEST_MIGRATIONS.slice(0, PRE_SUPPORT_MIGRATIONS));
   await env.DB.prepare("INSERT INTO heartbeats (mac_name, serial, uptime_seconds, received_at, monitors_json, active_detections_json) VALUES ('Old Mac', 'synthetic-serial', 3600, ?, '{}', '[]')").bind(START - 15 * 86_400).run();
-  await worker.scheduled({ cron: "* * * * *" } as ScheduledController, testEnv);
+  // Recreate the Coverage left by the old Worker before starting the migrated Worker.
+  await rollupAndPrune(env.DB, START);
   expect(await env.DB.prepare("SELECT COUNT(*) AS count FROM heartbeats").first<number>("count")).toBe(0);
   expect(await env.DB.prepare("SELECT SUM(awake_minutes) AS minutes FROM coverage_rollups WHERE mac_id = 'legacy'").first<number>("minutes")).toBe(1);
   await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);

@@ -13,8 +13,6 @@ UPDATE macs SET first_reported_at = (
             ORDER BY hour_start LIMIT 1)
   )
 );
-CREATE INDEX idx_macs_without_dates ON macs (id) WHERE added_at IS NULL AND first_reported_at IS NULL;
-
 CREATE TABLE enrollment_codes (
   code_hash TEXT PRIMARY KEY NOT NULL,
   account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,

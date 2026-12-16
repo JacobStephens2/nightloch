@@ -13,7 +13,7 @@ export const LATEST_HEARTBEATS_CTE = `WITH latest AS (
   )
 )`;
 
-/** Keep the support facts after the underlying Heartbeat ages out of raw history. */
+/** Keep the first and latest Heartbeat facts after raw history ages out. */
 export async function recordHeartbeat(db: D1Database, mac: Mac, payload: HeartbeatPayload, nowSec: number): Promise<void> {
   const version = typeof payload.agentVersion === "string" && valid(payload.agentVersion) ? payload.agentVersion : null;
   await db.batch([
@@ -33,8 +33,15 @@ export async function recordHeartbeat(db: D1Database, mac: Mac, payload: Heartbe
       JSON.stringify(payload.activeDetections ?? [])
     ),
     db.prepare(
-      `UPDATE macs SET last_heartbeat_at = ?, last_heartbeat_mac_name = ?, agent_version = ?
-       WHERE id = ? AND (last_heartbeat_at IS NULL OR last_heartbeat_at <= ?)`
-    ).bind(nowSec, mac.mac_name, version, mac.mac_id, nowSec),
+      `WITH incoming AS (
+         SELECT id, last_heartbeat_at IS NULL OR last_heartbeat_at <= ?1 AS is_latest FROM macs WHERE id = ?4
+       )
+       UPDATE macs SET
+         first_reported_at = CASE WHEN added_at IS NULL THEN MIN(COALESCE(first_reported_at, ?1), ?1) ELSE first_reported_at END,
+         last_heartbeat_at = CASE WHEN incoming.is_latest THEN ?1 ELSE last_heartbeat_at END,
+         last_heartbeat_mac_name = CASE WHEN incoming.is_latest THEN ?2 ELSE last_heartbeat_mac_name END,
+         agent_version = CASE WHEN incoming.is_latest THEN ?3 ELSE agent_version END
+       FROM incoming WHERE macs.id = incoming.id`
+    ).bind(nowSec, mac.mac_name, version, mac.mac_id),
   ]);
 }

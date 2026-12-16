@@ -16,14 +16,14 @@ const ENROLLMENT_FORM = `${DASHBOARD}/enrollment-code`;
 const MAC_NAME = "Workshop Mac";
 const ENROLLMENT_NOTICE = "Nightloch: Mac enrollment";
 
-function setup(deliver?: (message: EmailMessage) => Promise<void>) {
+function setup(deliver?: (message: EmailMessage, idempotencyKey?: string) => Promise<void>) {
   let now = NOW;
   const sent: EmailMessage[] = [];
   const worker = createWorker({
     clock: { now: () => new Date(now) },
     mailSender: {
-      async send(message) {
-        await deliver?.(message);
+      async send(message, idempotencyKey?: string) {
+        await deliver?.(message, idempotencyKey);
         sent.push(message);
       },
     },
@@ -291,4 +291,86 @@ it("preserves the existing Mac's historical date after Heartbeat retention", asy
   advance(retentionElapsed - day);
   await rollupAndPrune(env.DB, NOW / 1000 + retentionElapsed);
   expect(await (await dashboard(partner, "/dashboard")).text()).toContain(historicalDate);
+  advance(day);
+  await rollupAndPrune(env.DB, NOW / 1000 + retentionElapsed + day);
+  const html = await (await dashboard(partner, "/dashboard")).text();
+  const section = html.match(/<section aria-labelledby="macs-heading">([\s\S]*?)<\/section>/)?.[1];
+  expect(section).toContain(MAC_NAME);
+});
+
+it("distinguishes Macs enrolled with the same name on the same day", async () => {
+  const { dashboard, enroll, generateCode, signIn } = setup();
+  const owner = await signIn(MONITORED);
+  const partner = await signIn(PARTNER);
+  expect((await enroll(await generateCode(owner))).status).toBe(201);
+  expect((await enroll(await generateCode(owner))).status).toBe(201);
+  const html = await (await dashboard(partner)).text();
+  const section = html.match(/<section aria-labelledby="macs-heading">([\s\S]*?)<\/section>/)![1];
+  const labels = [...section.matchAll(/<tr><td>(.*?)<\/td>/g)].map((row) => row[1]);
+  expect(labels).toHaveLength(2);
+  expect(new Set(labels).size).toBe(2);
+});
+
+it("can retry an unexpired code after an abandoned exchange", async () => {
+  const { pruneEnrollmentCodes } = await import("../src/enrollment");
+  const { advance, enroll, generateCode, signIn } = setup();
+  const owner = await signIn(MONITORED);
+  const code = await generateCode(owner);
+  // Represent a Worker request interrupted just after persisting the claim.
+  await env.DB.prepare("UPDATE enrollment_codes SET claim_id = ?, claimed_at = ? WHERE account_id = 2")
+    .bind(crypto.randomUUID(), NOW / 1000).run();
+  advance(2 * 60 * 60);
+  await pruneEnrollmentCodes(env.DB, NOW / 1000 + 2 * 60 * 60);
+  expect((await enroll(code)).status).toBe(201);
+});
+
+it("reuses the notice on retry when the mail provider accepted it before the connection failed", async () => {
+  const delivered = new Set<string>();
+  const { dashboard, enroll, generateCode, signIn } = setup(async (message, idempotencyKey) => {
+    if (message.subject !== ENROLLMENT_NOTICE) return;
+    const key = idempotencyKey ?? crypto.randomUUID();
+    if (delivered.has(key)) return;
+    delivered.add(key);
+    if (delivered.size === 1) throw new Error("Connection dropped after accepting the notice");
+  });
+  const owner = await signIn(MONITORED);
+  const code = await generateCode(owner);
+  expect((await enroll(code)).status).toBe(503);
+  expect(await (await dashboard(owner)).text()).toContain("No Macs yet.");
+  expect((await enroll(code)).status).toBe(201);
+  expect(delivered.size).toBe(1);
+});
+
+it("uses matching distinct Mac labels in Macs and Coverage", async () => {
+  const { checkIn, dashboard, enroll, generateCode, signIn } = setup();
+  const owner = await signIn(MONITORED);
+  for (let index = 0; index < 2; index++) {
+    const response = await enroll(await generateCode(owner));
+    expect(response.status).toBe(201);
+    const { macId, signingKey } = await response.json<{ macId: string; signingKey: string }>();
+    expect((await checkIn(macId, signingKey)).status).toBe(200);
+  }
+  const html = await (await dashboard(owner)).text();
+  const coverage = html.split("<h2>Coverage</h2>")[1].split("</table>")[0];
+  const macs = html.match(/<section aria-labelledby="macs-heading">([\s\S]*?)<\/section>/)![1];
+  const labels = (table: string) => [...table.matchAll(/<tr><td>(.*?)<\/td>/g)].map((row) => row[1]).sort();
+  expect(new Set(labels(coverage)).size).toBe(2);
+  expect(labels(macs)).toEqual(labels(coverage));
+});
+
+it("keeps the last reported Mac name after raw Heartbeats expire", async () => {
+  const { rollupAndPrune, HEARTBEAT_RETENTION_DAYS } = await import("../src/report");
+  const { advance, checkIn, dashboard, enroll, generateCode, signIn } = setup();
+  const owner = await signIn(MONITORED);
+  const response = await enroll(await generateCode(owner), "Original Mac name");
+  expect(response.status).toBe(201);
+  const { macId, signingKey } = await response.json<{ macId: string; signingKey: string }>();
+  expect((await checkIn(macId, signingKey)).status).toBe(200);
+  const getMacs = async () => (await (await dashboard(owner)).text())
+    .match(/<section aria-labelledby="macs-heading">([\s\S]*?)<\/section>/)![1];
+  expect(await getMacs()).toContain(`<td>${MAC_NAME}</td>`);
+  const elapsed = HEARTBEAT_RETENTION_DAYS * 86400 + 1;
+  advance(elapsed);
+  await rollupAndPrune(env.DB, NOW / 1000 + elapsed);
+  expect(await getMacs()).toContain(`<td>${MAC_NAME}</td>`);
 });

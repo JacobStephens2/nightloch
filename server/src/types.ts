@@ -111,7 +111,7 @@ export interface EmailMessage {
 }
 
 export interface MailSender {
-  send(message: EmailMessage): Promise<void>;
+  send(message: EmailMessage, idempotencyKey?: string): Promise<void>;
 }
 
 export interface Clock {

@@ -217,22 +217,17 @@ function renderFalseAlarms(episodes: EpisodeRow[], showMac: boolean): string {
 ${sections}`;
 }
 
-async function renderMacs(db: D1Database, viewer: DashboardViewer, heartbeats: MacRow[], code?: string): Promise<string> {
+function renderMacs(viewer: DashboardViewer, macs: MacSupportDetails[], code?: string): string {
   const { accountId } = viewer;
-  const { results } = await db.prepare(
-    `SELECT id, name, added_at, COALESCE(first_reported_at, CASE WHEN added_at IS NULL THEN (
-       SELECT received_at FROM heartbeats WHERE mac_id = macs.id AND account_id = macs.account_id ORDER BY received_at, id LIMIT 1
-     ) END) AS first_reported_at
-     FROM macs WHERE account_id = ? ORDER BY added_at, id`
-  ).bind(accountId).all<{ id: string; name: string | null; added_at: number | null; first_reported_at: number | null }>();
-  const latestNames = new Map(heartbeats.map((mac) => [mac.mac_id, mac.mac_name]));
-  const rows = results.map((mac) => {
-    const name = latestNames.get(mac.id) ?? mac.name ?? (mac.id === "legacy" ? "Existing Mac" : "Unnamed Mac");
+  const byAddedDate = [...macs].sort((left, right) =>
+    (left.added_at ?? 0) - (right.added_at ?? 0) || left.mac_id.localeCompare(right.mac_id)
+  );
+  const rows = byAddedDate.map((mac) => {
     const date = mac.added_at ?? mac.first_reported_at;
     const added = date === null
       ? `<span class="muted">Unknown</span>`
       : `${mac.added_at === null ? "Recorded by " : ""}<time datetime="${new Date(date * 1000).toISOString()}">${formatEastern(date, { ...DAY, year: "numeric" })}</time>`;
-    return `<tr><td>${escapeHtml(name)}</td><td>${added}</td></tr>`;
+    return `<tr><td>${escapeHtml(mac.mac_label)}</td><td>${added}</td></tr>`;
   }).join("");
   const form = viewer.isMonitoredUser
     ? `<form method="post" action="${accountPath(accountId, "/dashboard/enrollment-code")}"><button type="submit">Generate Enrollment Code</button></form>`
@@ -356,7 +351,7 @@ ${talked.length > 0 ? `<details><summary>Talked about <span class="tag">${talked
 ${other.length > 0 ? `<h2>Other detections</h2>\n${renderEpisodes(other, showMac)}` : ""}
 <h2>Coverage</h2>
 <table><tr><th>Mac</th><th>Last Heartbeat</th><th>Last ${COVERAGE_WINDOW_DAYS} days</th><th>Checks</th></tr>${macRows || `<tr><td colspan="4" class="muted">No Heartbeats yet.</td></tr>`}</table>
-${await renderMacs(env.DB, viewer, macs, enrollmentCode)}
+${renderMacs(viewer, supportMacs, enrollmentCode)}
 ${await renderPartners(env, viewer, nowSec)}
 ${renderFalseAlarms(falseAlarms, showMac)}
 ${deliveryNote(env)}

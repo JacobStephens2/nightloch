@@ -3,7 +3,7 @@ import { MailSenderForAccount } from "./email";
 import { Clock, Env } from "./types";
 
 const CODE_TTL_SECONDS = 24 * 60 * 60;
-const CLAIM_RETENTION_SECONDS = 60 * 60;
+const CLAIM_LEASE_SECONDS = 60 * 60;
 const MAX_MAC_NAME_LENGTH = 128;
 const MAX_NOTIFICATION_ROUNDS = 3;
 
@@ -19,7 +19,7 @@ export async function createEnrollmentCode(db: D1Database, accountId: number, no
 export async function pruneEnrollmentCodes(db: D1Database, nowSec: number): Promise<void> {
   // Give an exchange that started before expiry time to finish. Discard abandoned claims eventually.
   await db.prepare("DELETE FROM enrollment_codes WHERE expires_at <= ? AND (claimed_at IS NULL OR claimed_at <= ?)")
-    .bind(nowSec, nowSec - CLAIM_RETENTION_SECONDS).run();
+    .bind(nowSec, nowSec - CLAIM_LEASE_SECONDS).run();
 }
 
 function enrollmentResponse(body: { error: string } | { macId: string; signingKey: string }, status: number): Response {
@@ -48,13 +48,13 @@ export async function handleEnrollment(
   const macId = crypto.randomUUID();
   const startedAt = nowSec();
   const { DB: db } = env;
-  // Only one exchange can claim a code. A timed-out request might already have reached the mail provider.
+  // Keep live exchanges exclusive while allowing an unexpired code to recover from an abandoned exchange.
   const claim = await db.prepare(
     `UPDATE enrollment_codes SET claim_id = ?, claimed_at = ?
-     WHERE code_hash = ? AND expires_at > ? AND claim_id IS NULL
+     WHERE code_hash = ? AND expires_at > ? AND (claimed_at IS NULL OR claimed_at <= ?)
        AND EXISTS (SELECT 1 FROM partners WHERE account_id = enrollment_codes.account_id AND active = 1)
      RETURNING account_id`
-  ).bind(macId, startedAt, codeHash, startedAt).first<{ account_id: number }>();
+  ).bind(macId, startedAt, codeHash, startedAt, startedAt - CLAIM_LEASE_SECONDS).first<{ account_id: number }>();
   if (!claim) return invalid();
 
   try {
@@ -65,7 +65,7 @@ export async function handleEnrollment(
       const notice = await sender.notifyPartners(
         "Nightloch: Mac enrollment",
         `A request was made to add ${macName} to this Nightloch Account. The Mac will appear on the Dashboard once enrollment finishes.`,
-        { alreadyNotified: notified }
+        { alreadyNotified: notified, idempotencyScope: `enrollment/${codeHash}` }
       );
       if (notice && !notice.cc.length) return invalid();
       for (const email of notice?.to ?? []) notified.add(email);
@@ -89,7 +89,8 @@ export async function handleEnrollment(
         ).bind(codeHash, macId, macId),
       ]);
       if (created.meta.changes === 1) return enrollmentResponse({ macId, signingKey }, 201);
-      if (!notice) return invalid();
+      if (!notice || !await db.prepare("SELECT 1 FROM enrollment_codes WHERE code_hash = ? AND claim_id = ?")
+        .bind(codeHash, macId).first()) return invalid();
     }
     return enrollmentResponse({ error: "The active Partners changed during enrollment. Please try again." }, 409);
   } catch (err) {

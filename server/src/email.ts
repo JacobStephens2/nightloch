@@ -1,4 +1,5 @@
 import { monitoredUserEmail } from "./accounts";
+import { sha256Hex } from "./crypto";
 import { RecordingMailSender } from "./emailHistory";
 import { Clock, DetectionPayload, EmailMessage, Env, MailSender } from "./types";
 
@@ -12,13 +13,15 @@ export class ResendMailSender implements MailSender {
     this.apiKey = apiKey;
   }
 
-  async send(message: EmailMessage): Promise<void> {
+  async send(message: EmailMessage, idempotencyKey?: string): Promise<void> {
+    const headers = new Headers({
+      Authorization: `Bearer ${this.apiKey}`,
+      "Content-Type": "application/json",
+    });
+    if (idempotencyKey) headers.set("Idempotency-Key", idempotencyKey);
     const resp = await fetch("https://api.resend.com/emails", {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${this.apiKey}`,
-        "Content-Type": "application/json",
-      },
+      headers,
       body: JSON.stringify(message),
     });
     if (!resp.ok) {
@@ -40,6 +43,7 @@ export interface AccountMailSender extends MailSender {
   notifyPartners(subject: string, text: string, options?: {
     additionalRecipients?: string[];
     alreadyNotified?: ReadonlySet<string>;
+    idempotencyScope?: string;
   }): Promise<EmailMessage | null>;
 }
 
@@ -54,8 +58,8 @@ export function accountMailSender(
 ): AccountMailSender {
   const sender = new RecordingMailSender(env.DB, inner, clock, accountId);
   return {
-    send: (message) => sender.send(message),
-    async notifyPartners(subject, text, { additionalRecipients = [], alreadyNotified } = {}) {
+    send: (message, idempotencyKey) => sender.send(message, idempotencyKey),
+    async notifyPartners(subject, text, { additionalRecipients = [], alreadyNotified, idempotencyScope } = {}) {
       const recipients = [...(await getActivePartnerEmails(env.DB, accountId)), ...additionalRecipients]
         .filter((email) => !alreadyNotified?.has(email));
       if (recipients.length === 0) return null;
@@ -67,7 +71,12 @@ export function accountMailSender(
         subject,
         text,
       };
-      await sender.send(message);
+      // Resend deduplicates identical requests for 24 hours. Changes to the notice or
+      // its recipients need a new key so those recipients still receive the notice.
+      const idempotencyKey = idempotencyScope === undefined
+        ? undefined
+        : await sha256Hex(JSON.stringify([idempotencyScope, message]));
+      await sender.send(message, idempotencyKey);
       return message;
     },
   };
