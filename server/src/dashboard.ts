@@ -1,5 +1,6 @@
+import { lt } from "semver";
 import { accountPath, FIRST_ACCOUNT_ID } from "./accounts";
-import { ACCESS_REQUESTS_PATH, authLanding, AuthDeps, currentViewer, DashboardViewer, handleAuth, handleLoginRequest, handleLogout, loginForm, OPERATOR_AUTH_PATH, OPERATOR_LOGIN_PATH, SIGN_IN_FORM_PATH, signInPath } from "./auth";
+import { ACCESS_REQUESTS_PATH, authLanding, AuthDeps, currentViewer, DashboardViewer, handleAuth, handleLoginRequest, handleLogout, isOperator, loginForm, OPERATOR_AUTH_PATH, OPERATOR_LOGIN_PATH, OPERATOR_MACS_PATH, SIGN_IN_FORM_PATH, signInPath } from "./auth";
 import { handleOperatorAccessRequests } from "./accessRequests";
 import { Delivery, dashboardOnlySignals, SIGNAL_LABELS } from "./delivery";
 import { renderEmailHistory } from "./emailHistory";
@@ -8,6 +9,8 @@ import { MONITOR_LABELS } from "./episodes";
 import { LATEST_HEARTBEATS_CTE } from "./heartbeats";
 import { escapeHtml, htmlPage, redirect } from "./html";
 import { handleAcceptInvitation, handleInvite, invitationLanding, renderPartners } from "./invitations";
+import { MacSupportDetails, macSupportDetails } from "./macs";
+import { latestReleaseVersion } from "./releases";
 import { coverageBetween, formatDurationMinutes } from "./report";
 import { Env, EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, MonitorSnapshot } from "./types";
 
@@ -64,6 +67,30 @@ const TIME: Intl.DateTimeFormatOptions = { hour: "numeric", minute: "2-digit", h
 
 function formatEasternDateTime(epochSec: number): string {
   return formatEastern(epochSec, { ...DAY, ...TIME, timeZoneName: "short" });
+}
+
+async function renderOperatorMacs(request: Request, env: Env, nowSec: number): Promise<Response> {
+  if (!(await isOperator(request, env, nowSec))) return redirect(OPERATOR_LOGIN_PATH);
+  const macs = await macSupportDetails(env.DB, "all");
+  const rows = macs.map((mac) => {
+    const lastHeartbeat = mac.last_heartbeat_at === null
+      ? "Last Heartbeat unavailable"
+      : formatEastern(mac.last_heartbeat_at, { ...DAY, year: "numeric", ...TIME, timeZoneName: "short" });
+    return `<tr><td>Account ${mac.account_id}</td><td>${escapeHtml(mac.mac_label)}</td><td>${escapeHtml(lastHeartbeat)}</td><td>${escapeHtml(mac.agent_version ?? "Unknown")}</td></tr>`;
+  }).join("\n");
+  return htmlPage("Mac support", `<h1>Mac support</h1>
+<p><a href="${ACCESS_REQUESTS_PATH}">Access Requests</a></p>
+<form action="/operator/logout" method="post"><button type="submit">Sign out</button></form>
+<table><tr><th>Account</th><th>Mac</th><th>Last Heartbeat</th><th>Nightloch version</th></tr>
+${rows || '<tr><td colspan="4" class="muted">No registered Macs.</td></tr>'}</table>`);
+}
+
+function renderUpdateNotices(macs: MacSupportDetails[], latest: string | null): string {
+  if (!latest) return "";
+  return macs
+    .filter((mac) => mac.agent_version !== null && lt(mac.agent_version, latest))
+    .map((mac) => `<p class="note">${escapeHtml(mac.mac_label)}: Update available (Nightloch ${escapeHtml(latest)}).</p>`)
+    .join("\n");
 }
 
 /** "Dec 11, 11:34 AM – 12:25 PM EST (50m)", or a single time for one sighting. */
@@ -220,6 +247,9 @@ ${form}
 
 async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number, enrollmentCode?: string): Promise<Response> {
   const { accountId } = viewer;
+  const supportMacs = await macSupportDetails(env.DB, accountId);
+  const macLabels = new Map(supportMacs.filter((mac) => mac.last_heartbeat_at !== null)
+    .map((mac) => [mac.mac_id, mac.mac_label]));
   const { results: macs } = await env.DB.prepare(
     `${LATEST_HEARTBEATS_CTE}
      SELECT mac_id, mac_name, received_at, monitors_json
@@ -309,7 +339,7 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
       const time = c
         ? `Awake about ${hours(c.awake_m)}<br>Asleep or off ${hours(c.sleep_m)}<br>${c.offline_m > 0 ? `Offline ${hours(c.offline_m)}<br>` : ""}<span class="${c.gap_m > 0 ? "bad" : "ok"}">Unexplained ${hours(c.gap_m)}</span>`
         : "";
-      return `<tr><td>${escapeHtml(m.mac_name)}</td><td>${escapeHtml(formatEasternDateTime(m.received_at))}<br><span class="muted">${escapeHtml(state)}</span></td><td>${time}</td><td>${renderChecks(parseMonitors(m.monitors_json), lostFor(m.mac_id))}</td></tr>`;
+      return `<tr><td>${escapeHtml(macLabels.get(m.mac_id) ?? m.mac_name)}</td><td>${escapeHtml(formatEasternDateTime(m.received_at))}<br><span class="muted">${escapeHtml(state)}</span></td><td>${time}</td><td>${renderChecks(parseMonitors(m.monitors_json), lostFor(m.mac_id))}</td></tr>`;
     })
     .join("");
 
@@ -319,6 +349,7 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
 <p>Monitored User: ${escapeHtml(viewer.monitoredUserEmail || "Address unavailable")}</p>
 <form method="post" action="${accountPath(accountId, "/logout")}" class="muted">Signed in as ${escapeHtml(viewer.email)} · <a href="${accountPath(accountId, "/dashboard/emails")}">Emails sent</a> · <a href="${SIGN_IN_FORM_PATH}">Request another sign-in link</a> · <button type="submit">Sign out</button></form>
 <div class="note">${headline}</div>
+${renderUpdateNotices(supportMacs, await latestReleaseVersion(env.DB))}
 <h2>Needs a conversation (last ${EPISODE_WINDOW_DAYS} days)</h2>
 ${conversation.length > 0 ? renderEpisodes(conversation, showMac, lastCell) : `<p class="muted">${talked.length > 0 ? "Nothing waiting." : "Nothing recorded."}</p>`}
 ${talked.length > 0 ? `<details><summary>Talked about <span class="tag">${talked.length}</span></summary>${renderEpisodes(talked, showMac, lastCell)}</details>` : ""}
@@ -381,6 +412,8 @@ async function routeDashboardRequest(request: Request, env: Env, deps: AuthDeps)
       return method === "POST" ? handleLogout(request, env, null) : null;
     case ACCESS_REQUESTS_PATH:
       return method === "GET" || method === "POST" ? handleOperatorAccessRequests(request, env, deps) : null;
+    case OPERATOR_MACS_PATH:
+      return method === "GET" ? renderOperatorMacs(request, env, deps.nowSec) : null;
     case "/logout":
       return method === "POST" ? handleLogout(request, env, accountId) : null;
     case "/dashboard":

@@ -37,6 +37,8 @@ export interface ActiveDetectionSummary {
 
 export interface HeartbeatPayload {
   kind: "heartbeat";
+  /** Older agents send Heartbeats without a version. */
+  agentVersion?: string;
   macName: string;
   serial: string;
   uptimeSeconds: number;

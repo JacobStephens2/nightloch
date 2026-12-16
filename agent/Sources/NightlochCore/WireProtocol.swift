@@ -89,6 +89,7 @@ public struct ActiveDetectionSummary: Sendable, Equatable, Codable {
 
 public struct HeartbeatPayload: Sendable, Equatable, Codable {
     public let activeDetections: [ActiveDetectionSummary]
+    public let agentVersion: String?
     public let kind: String
     public let macName: String
     public let monitors: MonitorSnapshot
@@ -99,6 +100,7 @@ public struct HeartbeatPayload: Sendable, Equatable, Codable {
 
     public init(
         activeDetections: [ActiveDetectionSummary],
+        agentVersion: String? = nil,
         macName: String,
         monitors: MonitorSnapshot,
         relayListVersion: String?,
@@ -107,6 +109,7 @@ public struct HeartbeatPayload: Sendable, Equatable, Codable {
         uptimeSeconds: Int
     ) {
         self.activeDetections = activeDetections
+        self.agentVersion = agentVersion
         self.kind = "heartbeat"
         self.macName = macName
         self.monitors = monitors
