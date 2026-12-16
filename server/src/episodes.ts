@@ -1,6 +1,14 @@
 import { Delivery } from "./delivery";
 import { Mac } from "./macs";
-import { EPISODE_CLOSE_THRESHOLD_SECONDS, MonitorSnapshot } from "./types";
+import { EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, MonitorSnapshot } from "./types";
+
+/** Episodes written on a check transition stay open until recovery. */
+const RECOVERY_SIGNALS = ["nightloch_health", "monitor_down"] as const;
+type RecoverySignal = (typeof RECOVERY_SIGNALS)[number];
+
+export function endsOnRecovery(signal: EpisodeSignal): boolean {
+  return RECOVERY_SIGNALS.some((recoverySignal) => recoverySignal === signal);
+}
 
 export interface MonitorTransition {
   monitorKey: keyof MonitorSnapshot;
@@ -26,7 +34,7 @@ export function isNightlochHealth(key: keyof MonitorSnapshot): boolean {
   return NIGHTLOCH_HEALTH_KEYS.includes(key);
 }
 
-const LAST_SEEN_WRITE_INTERVAL_SECONDS = 60;
+const SECONDS_PER_MINUTE = 60;
 
 export async function recordSighting(
   db: D1Database,
@@ -47,14 +55,15 @@ export async function recordSighting(
     .first<{ id: number }>();
 
   if (existing) {
+    const minuteStart = Math.floor(nowSec / SECONDS_PER_MINUTE) * SECONDS_PER_MINUTE;
     await db
-      // At most one write a minute per Episode: the agent reports every 5 s, and
-      // each write counts against D1's daily row-write limit.
+      // Write the first sighting in each minute so the Dashboard's minute-resolution
+      // times stay current without writing every 5 s against D1's daily limit.
       .prepare(
         `UPDATE episodes SET last_seen_at = ?, detail = COALESCE(?, detail)
-         WHERE id = ? AND last_seen_at <= ?`
+         WHERE id = ? AND last_seen_at < ?`
       )
-      .bind(nowSec, detail, existing.id, nowSec - LAST_SEEN_WRITE_INTERVAL_SECONDS)
+      .bind(nowSec, detail, existing.id, minuteStart)
       .run();
     return { opened: false };
   }
@@ -127,7 +136,7 @@ export async function recordHealthTransition(
   nowSec: number,
   mac: Mac,
   transition: MonitorTransition,
-  signal: "nightloch_health" | "monitor_down",
+  signal: RecoverySignal,
   delivery: Delivery
 ): Promise<void> {
   if (!transition.isHealthy) {
@@ -150,9 +159,9 @@ export async function closeStaleEpisodes(db: D1Database, nowSec: number): Promis
     .prepare(
       `UPDATE episodes
        SET ended_at = last_seen_at
-       WHERE ended_at IS NULL AND last_seen_at < ? AND signal NOT IN ('nightloch_health', 'monitor_down')`
+       WHERE ended_at IS NULL AND last_seen_at < ? AND signal NOT IN (${RECOVERY_SIGNALS.map(() => "?").join(", ")})`
     )
-    .bind(cutoff)
+    .bind(cutoff, ...RECOVERY_SIGNALS)
     .run();
   return result.meta.changes ?? 0;
 }
