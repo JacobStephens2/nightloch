@@ -1,5 +1,6 @@
 import { accountPath, FIRST_ACCOUNT_ID } from "./accounts";
-import { authLanding, AuthDeps, currentViewer, DashboardViewer, handleAuth, handleLoginRequest, handleLogout, loginForm, SIGN_IN_FORM_PATH, signInPath } from "./auth";
+import { ACCESS_REQUESTS_PATH, authLanding, AuthDeps, currentViewer, DashboardViewer, handleAuth, handleLoginRequest, handleLogout, loginForm, OPERATOR_AUTH_PATH, OPERATOR_LOGIN_PATH, SIGN_IN_FORM_PATH, signInPath } from "./auth";
+import { handleOperatorAccessRequests } from "./accessRequests";
 import { Delivery, dashboardOnlySignals, SIGNAL_LABELS } from "./delivery";
 import { renderEmailHistory } from "./emailHistory";
 import { MONITOR_LABELS } from "./episodes";
@@ -338,9 +339,18 @@ async function routeDashboardRequest(request: Request, env: Env, deps: AuthDeps)
       if (method === "POST") return handleLoginRequest(request, env, deps);
       return null;
     case "/auth":
-      if (method === "GET") return authLanding(url.searchParams.get("token") ?? "");
-      if (method === "POST") return handleAuth(request, env, deps);
+    case OPERATOR_AUTH_PATH:
+      if (method === "GET") return authLanding(url.searchParams.get("token") ?? "", path === OPERATOR_AUTH_PATH);
+      if (method === "POST") return handleAuth(request, env, deps, path === OPERATOR_AUTH_PATH);
       return null;
+    case OPERATOR_LOGIN_PATH:
+      if (method === "GET") return loginForm("", true);
+      if (method === "POST") return handleLoginRequest(request, env, deps, true);
+      return null;
+    case "/operator/logout":
+      return method === "POST" ? handleLogout(request, env, null) : null;
+    case ACCESS_REQUESTS_PATH:
+      return method === "GET" || method === "POST" ? handleOperatorAccessRequests(request, env, deps) : null;
     case "/logout":
       return method === "POST" ? handleLogout(request, env, accountId) : null;
     case "/dashboard":

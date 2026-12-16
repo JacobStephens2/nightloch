@@ -34,7 +34,12 @@ export class RecordingMailSender implements MailSender {
     try {
       await this.inner.send(outgoing);
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      // A provider error can echo the private details omitted from the history.
+      if (history) {
+        error = "The email could not be sent.";
+      } else {
+        error = err instanceof Error ? err.message : String(err);
+      }
       throw err;
     } finally {
       await this.record(history ? { ...outgoing, ...history } : outgoing, error);

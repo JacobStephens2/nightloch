@@ -1,8 +1,9 @@
 import { FIRST_ACCOUNT_ID } from "./accounts";
+import { pruneAccessRequests } from "./accessRequests";
 import { checkConfigChanges } from "./config";
 import { pruneAuth } from "./auth";
 import { pruneEmailHistory } from "./emailHistory";
-import { handleSiteRequest, pruneAccessRequests, SITE_HOST, SITE_WWW_HOST } from "./site";
+import { handleSiteRequest, SITE_HOST, SITE_WWW_HOST } from "./site";
 import { handleDashboardRequest } from "./dashboard";
 import { deliveryFor } from "./delivery";
 import { accountMailSender, AccountMailSender, formatDetectionBody, lateNote, ResendMailSender, sendAlertEmail } from "./email";
