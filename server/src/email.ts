@@ -1,4 +1,5 @@
 import { monitoredUserEmail } from "./accounts";
+import { sha256Hex } from "./crypto";
 import { RecordingMailSender } from "./emailHistory";
 import { Clock, DetectionPayload, EmailMessage, Env, MailSender } from "./types";
 
@@ -12,13 +13,15 @@ export class ResendMailSender implements MailSender {
     this.apiKey = apiKey;
   }
 
-  async send(message: EmailMessage): Promise<void> {
+  async send(message: EmailMessage, idempotencyKey?: string): Promise<void> {
+    const headers = new Headers({
+      Authorization: `Bearer ${this.apiKey}`,
+      "Content-Type": "application/json",
+    });
+    if (idempotencyKey) headers.set("Idempotency-Key", idempotencyKey);
     const resp = await fetch("https://api.resend.com/emails", {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${this.apiKey}`,
-        "Content-Type": "application/json",
-      },
+      headers,
       body: JSON.stringify(message),
     });
     if (!resp.ok) {
@@ -37,7 +40,11 @@ export async function getActivePartnerEmails(db: D1Database, accountId: number):
 }
 
 export interface AccountMailSender extends MailSender {
-  notifyPartners(subject: string, text: string, additionalRecipients?: string[]): Promise<void>;
+  notifyPartners(subject: string, text: string, options?: {
+    additionalRecipients?: string[];
+    alreadyNotified?: ReadonlySet<string>;
+    idempotencyScope?: string;
+  }): Promise<EmailMessage | null>;
 }
 
 export type MailSenderForAccount = (accountId: number) => AccountMailSender;
@@ -51,18 +58,26 @@ export function accountMailSender(
 ): AccountMailSender {
   const sender = new RecordingMailSender(env.DB, inner, clock, accountId);
   return {
-    send: (message) => sender.send(message),
-    async notifyPartners(subject, text, additionalRecipients = []) {
-      const recipients = [...(await getActivePartnerEmails(env.DB, accountId)), ...additionalRecipients];
-      if (recipients.length === 0) return;
+    send: (message, idempotencyKey) => sender.send(message, idempotencyKey),
+    async notifyPartners(subject, text, { additionalRecipients = [], alreadyNotified, idempotencyScope } = {}) {
+      const recipients = [...(await getActivePartnerEmails(env.DB, accountId)), ...additionalRecipients]
+        .filter((email) => !alreadyNotified?.has(email));
+      if (recipients.length === 0) return null;
       const monitored = await monitoredUserEmail(env, accountId);
-      await sender.send({
+      const message = {
         from: env.FROM_EMAIL || DEFAULT_FROM_EMAIL,
         to: recipients,
         cc: monitored ? [monitored] : [],
         subject,
         text,
-      });
+      };
+      // Resend deduplicates identical requests for 24 hours. Changes to the notice or
+      // its recipients need a new key so those recipients still receive the notice.
+      const idempotencyKey = idempotencyScope === undefined
+        ? undefined
+        : await sha256Hex(JSON.stringify([idempotencyScope, message]));
+      await sender.send(message, idempotencyKey);
+      return message;
     },
   };
 }

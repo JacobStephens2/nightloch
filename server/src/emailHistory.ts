@@ -28,11 +28,11 @@ export class RecordingMailSender implements MailSender {
     private readonly accountId: number
   ) {}
 
-  async send(message: EmailMessage): Promise<void> {
+  async send(message: EmailMessage, idempotencyKey?: string): Promise<void> {
     const { history, ...outgoing } = message;
     let error: string | null = null;
     try {
-      await this.inner.send(outgoing);
+      await this.inner.send(outgoing, idempotencyKey);
     } catch (err) {
       // A provider error can echo the private details omitted from the history.
       if (history) {

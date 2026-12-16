@@ -155,7 +155,7 @@ export async function handleAcceptInvitation(request: Request, env: Env, deps: A
     await deps.mailSenderFor(accountId).notifyPartners(
       `Nightloch: ${row.name} is now a Partner`,
       `${row.name} (${row.email}) accepted the invitation and is now a Partner. They'll get the same Alerts and Reports as everyone else.`,
-      [row.email]
+      { additionalRecipients: [row.email] }
     );
   } catch (err) {
     console.error("could not tell Partners about an acceptance", err);

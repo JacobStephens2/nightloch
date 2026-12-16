@@ -14,20 +14,24 @@ export interface MacSupportDetails {
   mac_id: string;
   account_id: number;
   mac_label: string;
+  added_at: number | null;
+  first_reported_at: number | null;
   last_heartbeat_at: number | null;
   agent_version: string | null;
 }
 
 export async function macSupportDetails(db: D1Database, scope: number | "all"): Promise<MacSupportDetails[]> {
   const where = scope === "all" ? "" : "WHERE account_id = ?";
+  const fallbackName = scope === "all" ? "id" : "name, CASE WHEN id = 'legacy' THEN 'Existing Mac' ELSE 'Unnamed Mac' END";
   // When names collide, suffix every label in the Account. A name can itself
   // end in a lookalike suffix, but the final registered ID is always unique.
   const query = db.prepare(
     `WITH support AS (
-       SELECT id AS mac_id, account_id, COALESCE(last_heartbeat_mac_name, id) AS mac_name, last_heartbeat_at, agent_version
+       SELECT id AS mac_id, account_id, COALESCE(last_heartbeat_mac_name, ${fallbackName}) AS mac_name,
+              added_at, first_reported_at, last_heartbeat_at, agent_version
        FROM macs ${where}
      )
-     SELECT mac_id, account_id, last_heartbeat_at, agent_version,
+     SELECT mac_id, account_id, added_at, first_reported_at, last_heartbeat_at, agent_version,
             CASE WHEN account_id IN (
                    SELECT account_id FROM support GROUP BY account_id, mac_name HAVING COUNT(*) > 1
                  )
