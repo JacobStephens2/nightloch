@@ -1,5 +1,5 @@
-import { FIRST_ACCOUNT_ID } from "./accounts";
-import { authLanding, AuthDeps, currentSessionEmail, handleAuth, handleLoginRequest, handleLogout, loginForm, partnerName } from "./auth";
+import { accountPath, FIRST_ACCOUNT_ID } from "./accounts";
+import { authLanding, AuthDeps, currentViewer, DashboardViewer, handleAuth, handleLoginRequest, handleLogout, loginForm, SIGN_IN_FORM_PATH, signInPath } from "./auth";
 import { Delivery, dashboardOnlySignals, SIGNAL_LABELS } from "./delivery";
 import { renderEmailHistory } from "./emailHistory";
 import { MONITOR_LABELS } from "./episodes";
@@ -118,14 +118,13 @@ function renderChecks(monitors: Partial<MonitorSnapshot>, lost: Set<string>): st
 }
 
 /** Marks an Episode as talked about, or undoes it. Only finished "Needs a conversation" Episodes count. */
-async function markTalked(request: Request, env: Env, nowSec: number): Promise<Response> {
-  const email = await currentSessionEmail(request, env, nowSec);
-  if (!email) return redirect("/login");
-  const name = await partnerName(env, email);
-  if (!name) {
+async function markTalked(request: Request, env: Env, viewer: DashboardViewer, nowSec: number): Promise<Response> {
+  const { accountId, partnerName } = viewer;
+  const dashboard = accountPath(accountId, "/dashboard");
+  if (!partnerName) {
     return htmlPage(
       "Not allowed",
-      `<h1>Only a Partner can do that</h1><p>A Partner confirms that a conversation happened. <a href="/dashboard">Back to the dashboard</a>.</p>`,
+      `<h1>Only a Partner can do that</h1><p>A Partner confirms that a conversation happened. <a href="${dashboard}">Back to the dashboard</a>.</p>`,
       403
     );
   }
@@ -136,25 +135,25 @@ async function markTalked(request: Request, env: Env, nowSec: number): Promise<R
      WHERE account_id = ? AND id = ? AND ended_at IS NOT NULL AND false_alarm IS NULL AND talked_at IS ${undo ? "NOT NULL" : "NULL"}
        AND ${NEEDS_CONVERSATION_SQL}`
   )
-    .bind(undo ? null : nowSec, undo ? null : name, FIRST_ACCOUNT_ID, Number(form.get("id")), ...CONVERSATION_SIGNALS)
+    .bind(undo ? null : nowSec, undo ? null : partnerName, accountId, Number(form.get("id")), ...CONVERSATION_SIGNALS)
     .run();
-  return redirect("/dashboard");
+  return redirect(dashboard);
 }
 
-function talkedForm(e: EpisodeRow, undo: boolean): string {
-  return `<form method="post" action="/dashboard/talked" class="inline"><input type="hidden" name="id" value="${e.id}">${
+function talkedForm(e: EpisodeRow, accountId: number, undo: boolean): string {
+  return `<form method="post" action="${accountPath(accountId, "/dashboard/talked")}" class="inline"><input type="hidden" name="id" value="${e.id}">${
     undo ? `<input type="hidden" name="undo" value="1">` : ""
   }<button type="submit">${undo ? "Move back" : "We talked about this"}</button></form>`;
 }
 
 /** The last column for Episodes that need, or had, a conversation. */
-function talkedCell(e: EpisodeRow, viewerIsPartner: boolean): string {
+function talkedCell(e: EpisodeRow, viewer: DashboardViewer): string {
   if (e.talked_at !== null) {
     const by = `${escapeHtml(e.talked_by ?? "A Partner")}, ${escapeHtml(formatEasternDateTime(e.talked_at))}`;
-    return viewerIsPartner ? `${by}<br>${talkedForm(e, true)}` : by;
+    return viewer.partnerName !== null ? `${by}<br>${talkedForm(e, viewer.accountId, true)}` : by;
   }
   if (e.ended_at === null) return `<span class="muted">Still going</span>`;
-  return viewerIsPartner ? talkedForm(e, false) : `<span class="muted">Waiting for a Partner to confirm you talked</span>`;
+  return viewer.partnerName !== null ? talkedForm(e, viewer.accountId, false) : `<span class="muted">Waiting for a Partner to confirm you talked</span>`;
 }
 
 function renderEpisodes(episodes: EpisodeRow[], showMac: boolean, lastCell?: (e: EpisodeRow) => string): string {
@@ -189,31 +188,32 @@ function renderFalseAlarms(episodes: EpisodeRow[], showMac: boolean): string {
 ${sections}`;
 }
 
-async function renderDashboard(env: Env, email: string, nowSec: number): Promise<Response> {
+async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number): Promise<Response> {
+  const { accountId } = viewer;
   const { results: macs } = await env.DB.prepare(
     `${LATEST_HEARTBEATS_CTE}
      SELECT mac_id, mac_name, received_at, monitors_json
      FROM latest WHERE account_id = ? ORDER BY mac_name, mac_id`
-  ).bind(FIRST_ACCOUNT_ID).all<MacRow>();
+  ).bind(accountId).all<MacRow>();
 
   const { results: gaps } = await env.DB.prepare(
     "SELECT mac_name, gap_started_at, alert_sent_at FROM gap_state WHERE account_id = ? AND alert_sent_at IS NOT NULL"
-  ).bind(FIRST_ACCOUNT_ID).all<{ mac_name: string; gap_started_at: number | null; alert_sent_at: number }>();
+  ).bind(accountId).all<{ mac_name: string; gap_started_at: number | null; alert_sent_at: number }>();
 
   const { results: uninstalls } = await env.DB.prepare(
     "SELECT mac_name, uninstalled_at FROM uninstall_state WHERE account_id = ?"
-  ).bind(FIRST_ACCOUNT_ID).all<{ mac_name: string; uninstalled_at: number }>();
+  ).bind(accountId).all<{ mac_name: string; uninstalled_at: number }>();
 
   // Checks the server last recorded as failing, per Mac.
   const { results: failingChecks } = await env.DB.prepare(
     "SELECT mac_id, monitor_key FROM monitor_states WHERE account_id = ? AND is_healthy = 0"
-  ).bind(FIRST_ACCOUNT_ID).all<{ mac_id: string; monitor_key: string }>();
+  ).bind(accountId).all<{ mac_id: string; monitor_key: string }>();
   const lostFor = (macId: string) =>
     new Set(failingChecks.filter((r) => r.mac_id === macId).map((r) => r.monitor_key));
 
   const { results: sleeps } = await env.DB.prepare(
     "SELECT mac_id, kind, received_at FROM power_notices WHERE account_id = ? AND kind != 'wake'"
-  ).bind(FIRST_ACCOUNT_ID).all<{ mac_id: string; kind: string; received_at: number }>();
+  ).bind(accountId).all<{ mac_id: string; kind: string; received_at: number }>();
 
   // The order decides what the limit drops: false alarms first, Tor and outages last.
   const { results: episodes } = await env.DB.prepare(
@@ -225,17 +225,16 @@ async function renderDashboard(env: Env, email: string, nowSec: number): Promise
               started_at DESC
      LIMIT ${EPISODE_LIMIT}`
   )
-    .bind(FIRST_ACCOUNT_ID, nowSec - EPISODE_WINDOW_DAYS * 86_400, nowSec - EPISODE_WINDOW_DAYS * 86_400, ...CONVERSATION_SIGNALS)
+    .bind(accountId, nowSec - EPISODE_WINDOW_DAYS * 86_400, nowSec - EPISODE_WINDOW_DAYS * 86_400, ...CONVERSATION_SIGNALS)
     .all<EpisodeRow>();
 
-  const coverage = await coverageBetween(env.DB, FIRST_ACCOUNT_ID, nowSec - COVERAGE_WINDOW_DAYS * 86_400, nowSec);
+  const coverage = await coverageBetween(env.DB, accountId, nowSec - COVERAGE_WINDOW_DAYS * 86_400, nowSec);
 
   const open = episodes.filter((e) => e.false_alarm === null);
   const serious = open.filter(needsConversation);
   const conversation = serious.filter((e) => e.talked_at === null);
   const talked = serious.filter((e) => e.talked_at !== null);
-  const viewerIsPartner = (await partnerName(env, email)) !== null;
-  const lastCell = (e: EpisodeRow) => talkedCell(e, viewerIsPartner);
+  const lastCell = (e: EpisodeRow) => talkedCell(e, viewer);
   const other = open.filter((e) => !needsConversation(e));
   const falseAlarms = episodes.filter((e) => e.false_alarm !== null);
   const showMac = new Set([...macs, ...episodes].map((r) => r.mac_id)).size > 1;
@@ -287,7 +286,8 @@ async function renderDashboard(env: Env, email: string, nowSec: number): Promise
   return htmlPage(
     "Dashboard",
     `<h1>Nightloch</h1>
-<form method="post" action="/logout" class="muted">Signed in as ${escapeHtml(email)} · <a href="/dashboard/emails">Emails sent</a> · <button type="submit">Sign out</button></form>
+<p>Monitored User: ${escapeHtml(viewer.monitoredUserEmail || "Address unavailable")}</p>
+<form method="post" action="${accountPath(accountId, "/logout")}" class="muted">Signed in as ${escapeHtml(viewer.email)} · <a href="${accountPath(accountId, "/dashboard/emails")}">Emails sent</a> · <a href="${SIGN_IN_FORM_PATH}">Request another sign-in link</a> · <button type="submit">Sign out</button></form>
 <div class="note">${headline}</div>
 <h2>Needs a conversation (last ${EPISODE_WINDOW_DAYS} days)</h2>
 ${conversation.length > 0 ? renderEpisodes(conversation, showMac, lastCell) : `<p class="muted">${talked.length > 0 ? "Nothing waiting." : "Nothing recorded."}</p>`}
@@ -295,7 +295,7 @@ ${talked.length > 0 ? `<details><summary>Talked about <span class="tag">${talked
 ${other.length > 0 ? `<h2>Other detections</h2>\n${renderEpisodes(other, showMac)}` : ""}
 <h2>Coverage</h2>
 <table><tr><th>Mac</th><th>Last Heartbeat</th><th>Last ${COVERAGE_WINDOW_DAYS} days</th><th>Checks</th></tr>${macRows || `<tr><td colspan="4" class="muted">No Heartbeats yet.</td></tr>`}</table>
-${await renderPartners(env, email, nowSec)}
+${await renderPartners(env, viewer, nowSec)}
 ${renderFalseAlarms(falseAlarms, showMac)}
 ${deliveryNote(env)}
 <p class="muted">Times are Eastern. An entry closes after ${EPISODE_CLOSE_MINUTES} minutes without a new sighting.${episodes.length === EPISODE_LIMIT ? ` Only ${EPISODE_LIMIT} entries are shown; older false alarms are left out first.` : ""}</p>`
@@ -321,14 +321,19 @@ async function routeDashboardRequest(request: Request, env: Env, deps: AuthDeps)
   const url = new URL(request.url);
   const { method } = request;
 
-  switch (url.pathname) {
+  const scoped = /^\/accounts\/([1-9]\d*)(\/dashboard(?:\/[^/]+)?|\/logout)$/.exec(url.pathname);
+  const accountId = scoped ? Number(scoped[1]) : FIRST_ACCOUNT_ID;
+  if (scoped && (accountId === FIRST_ACCOUNT_ID || !Number.isSafeInteger(accountId))) return null;
+  const path = scoped ? scoped[2] : url.pathname;
+
+  switch (path) {
     case "/":
       return method === "GET" ? redirect("/dashboard") : null;
     case "/login":
       if (method === "GET") {
-        // Someone already signed in has nothing to do here.
-        const email = await currentSessionEmail(request, env, deps.nowSec);
-        return email ? redirect("/dashboard") : loginForm();
+        if (url.searchParams.get("new") === "1") return loginForm();
+        const viewer = await currentViewer(request, env, FIRST_ACCOUNT_ID, deps.nowSec);
+        return viewer ? redirect("/dashboard") : loginForm();
       }
       if (method === "POST") return handleLoginRequest(request, env, deps);
       return null;
@@ -337,21 +342,20 @@ async function routeDashboardRequest(request: Request, env: Env, deps: AuthDeps)
       if (method === "POST") return handleAuth(request, env, deps);
       return null;
     case "/logout":
-      return method === "POST" ? handleLogout(request, env) : null;
-    case "/dashboard": {
-      if (method !== "GET") return null;
-      const email = await currentSessionEmail(request, env, deps.nowSec);
-      return email ? renderDashboard(env, email, deps.nowSec) : redirect("/login");
-    }
+      return method === "POST" ? handleLogout(request, env, accountId) : null;
+    case "/dashboard":
+    case "/dashboard/emails":
     case "/dashboard/talked":
-      return method === "POST" ? markTalked(request, env, deps.nowSec) : null;
-    case "/dashboard/emails": {
-      if (method !== "GET") return null;
-      const email = await currentSessionEmail(request, env, deps.nowSec);
-      return email ? renderEmailHistory(env.DB, formatEasternDateTime) : redirect("/login");
+    case "/dashboard/invite": {
+      const read = path === "/dashboard" || path === "/dashboard/emails";
+      if (method !== (read ? "GET" : "POST")) return null;
+      const viewer = await currentViewer(request, env, accountId, deps.nowSec);
+      if (!viewer) return redirect(signInPath(accountId));
+      if (path === "/dashboard") return renderDashboard(env, viewer, deps.nowSec);
+      if (path === "/dashboard/emails") return renderEmailHistory(env.DB, accountId, formatEasternDateTime);
+      if (path === "/dashboard/talked") return markTalked(request, env, viewer, deps.nowSec);
+      return handleInvite(request, env, viewer, deps);
     }
-    case "/dashboard/invite":
-      return method === "POST" ? handleInvite(request, env, deps) : null;
     case "/invite":
       if (method === "GET") return invitationLanding(url.searchParams.get("token") ?? "");
       if (method === "POST") return handleAcceptInvitation(request, env, deps);

@@ -89,6 +89,7 @@ describe("Seam A: Nightloch Worker + D1", () => {
         "DELETE FROM monitor_states;",
         "DELETE FROM power_notices;",
         "DELETE FROM uninstall_state;",
+        "DELETE FROM config_alerts;",
         "DELETE FROM config_baseline;",
         "DELETE FROM coverage_rollups;",
         "DELETE FROM report_state;",
@@ -220,7 +221,7 @@ describe("Seam A: Nightloch Worker + D1", () => {
     expect(changes[0].text).toContain("old: other-partner@example.com\n  new: new-other@example.com");
   });
 
-  it("retries a Dashboard-Only Delivery change Alert after a transient send failure", async () => {
+  it("retries a Dashboard-Only Delivery change Alert with current Account recipients", async () => {
     const clock = new FakeClock(Date.parse("2026-12-15T18:05:00Z") / 1000);
     const sent: EmailMessage[] = [];
     let failNext = true;
@@ -246,9 +247,12 @@ describe("Seam A: Nightloch Worker + D1", () => {
     expect(failNext).toBe(false);
     expect(sent).toHaveLength(0);
 
+    await env.DB.prepare("UPDATE partners SET email = 'new-partner@example.com' WHERE account_id = 1").run();
     clock.advanceSeconds(60);
     await worker.scheduled(scheduled, changed);
-    expect(sent.map((message) => message.to)).toEqual([["partner@example.com"]]);
+    expect(sent.map((message) => [message.to, message.cc])).toEqual([
+      [["new-partner@example.com"], [env.MONITORED_USER_EMAIL]],
+    ]);
     expect(sent[0].text).toContain("old: (none)\n  new: tor_process");
   });
 

@@ -1,6 +1,6 @@
-import { FIRST_ACCOUNT_ID } from "./accounts";
+import { accountPath } from "./accounts";
 import { escapeHtml, htmlPage } from "./html";
-import { AccountMailSender, Clock, EmailMessage, MailSender } from "./types";
+import { Clock, EmailMessage, MailSender } from "./types";
 
 export const EMAIL_HISTORY_DAYS = 90;
 const EMAIL_HISTORY_LIMIT = 200;
@@ -20,12 +20,12 @@ function withoutLinks(text: string): string {
  * Wraps the real sender so every email, sent or failed, lands in the history.
  * A history write that fails is logged and never stops the email.
  */
-export class RecordingMailSender implements AccountMailSender {
+export class RecordingMailSender implements MailSender {
   constructor(
     private readonly db: D1Database,
     private readonly inner: MailSender,
     private readonly clock: Clock,
-    readonly accountId: number
+    private readonly accountId: number
   ) {}
 
   async send(message: EmailMessage): Promise<void> {
@@ -82,13 +82,15 @@ function addresses(json: string): string {
   }
 }
 
-export async function renderEmailHistory(db: D1Database, formatTime: (epochSec: number) => string): Promise<Response> {
+export async function renderEmailHistory(
+  db: D1Database, accountId: number, formatTime: (epochSec: number) => string
+): Promise<Response> {
   const { results } = await db
     .prepare(
       `SELECT sent_at, to_json, cc_json, subject, text, error FROM sent_emails
        WHERE account_id = ? ORDER BY sent_at DESC, id DESC LIMIT ${EMAIL_HISTORY_LIMIT}`
     )
-    .bind(FIRST_ACCOUNT_ID)
+    .bind(accountId)
     .all<SentEmailRow>();
 
   const items = results
@@ -106,7 +108,7 @@ export async function renderEmailHistory(db: D1Database, formatTime: (epochSec: 
   return htmlPage(
     "Emails",
     `<h1>Emails sent</h1>
-<p><a href="/dashboard">Back to the dashboard</a></p>
+<p><a href="${accountPath(accountId, "/dashboard")}">Back to the dashboard</a></p>
 <p class="muted">Every email Nightloch sent or tried to send in the last ${EMAIL_HISTORY_DAYS} days, newest first${results.length === EMAIL_HISTORY_LIMIT ? ` (the latest ${EMAIL_HISTORY_LIMIT})` : ""}. Sign-in and invitation links are removed. Times are Eastern.</p>
 ${items || `<p class="muted">No emails yet.</p>`}`
   );

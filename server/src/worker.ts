@@ -1,11 +1,11 @@
 import { FIRST_ACCOUNT_ID } from "./accounts";
 import { checkConfigChanges } from "./config";
 import { pruneAuth } from "./auth";
-import { pruneEmailHistory, RecordingMailSender } from "./emailHistory";
+import { pruneEmailHistory } from "./emailHistory";
 import { handleSiteRequest, pruneAccessRequests, SITE_HOST, SITE_WWW_HOST } from "./site";
 import { handleDashboardRequest } from "./dashboard";
 import { deliveryFor } from "./delivery";
-import { formatDetectionBody, lateNote, ResendMailSender, sendAlertEmail } from "./email";
+import { accountMailSender, AccountMailSender, formatDetectionBody, lateNote, ResendMailSender, sendAlertEmail } from "./email";
 import {
   closeStaleEpisodes,
   isNightlochHealth,
@@ -14,14 +14,12 @@ import {
   recordLateSighting,
   recordSighting,
 } from "./episodes";
-import { explainGap, recordGap, sendGapAlert, storeOfflinePeriods } from "./gaps";
-import { LATEST_HEARTBEATS_CTE } from "./heartbeats";
+import { checkHeartbeatGaps, explainGap, recordGap, sendGapAlert, storeOfflinePeriods } from "./gaps";
 import { Interval } from "./intervals";
 import { authenticateMac, Mac } from "./macs";
 import { defaultOnionooFetcher, getRelayStateForAgent, refreshTorRelays } from "./onionoo";
-import { addCoverage, maybeSendWeeklyReports, rollupAndPrune } from "./report";
+import { addCoverage, rollupAndPrune, sendWeeklyReports } from "./report";
 import {
-  AccountMailSender,
   Clock,
   DetectionPayload,
   Env,
@@ -112,7 +110,7 @@ async function unconfirmedSilence(db: D1Database, macId: string, nowSec: number)
 export function createWorker(overrides: WorkerOverrides = {}) {
   const getClock = (): Clock => overrides.clock ?? { now: () => new Date() };
   const getMailSender = (env: Env, accountId: number): AccountMailSender =>
-    new RecordingMailSender(env.DB, overrides.mailSender ?? new ResendMailSender(env.RESEND_API_KEY), getClock(), accountId);
+    accountMailSender(env, accountId, overrides.mailSender ?? new ResendMailSender(env.RESEND_API_KEY), getClock());
   const getFetcher = (): OnionooFetcher => overrides.onionooFetcher ?? defaultOnionooFetcher;
 
   return {
@@ -133,7 +131,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
 
       const dashboardResponse = await handleDashboardRequest(request, env, {
         nowSec: Math.floor(getClock().now().getTime() / 1000),
-        mailSender: getMailSender(env, FIRST_ACCOUNT_ID),
+        mailSenderFor: (accountId) => getMailSender(env, accountId),
       });
       if (dashboardResponse) {
         return dashboardResponse;
@@ -252,7 +250,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           const text = t.isHealthy
             ? `${t.label} recovered on ${payload.macName} at ${payload.timestamp}.`
             : `${t.label} stopped or became unhealthy on ${payload.macName} at ${payload.timestamp}.`;
-          await sendAlertEmail(env, mailSender, mac.mac_name, text);
+          await sendAlertEmail(mailSender, mac.mac_name, text);
         }
 
         for (const det of payload.activeDetections ?? []) {
@@ -276,7 +274,6 @@ export function createWorker(overrides: WorkerOverrides = {}) {
               timestamp: payload.timestamp,
             };
             await sendAlertEmail(
-              env,
               mailSender,
               mac.mac_name,
               formatDetectionBody(syntheticDet)
@@ -304,7 +301,6 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           : await recordSighting(env.DB, nowSec, mac, signal, subject, detail, delivery);
         if (opened && delivery === "email") {
           await sendAlertEmail(
-            env,
             mailSender,
             mac.mac_name,
             formatDetectionBody(payload) + (late ? lateNote(seen) : "")
@@ -404,7 +400,6 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         }
 
         await sendAlertEmail(
-          env,
           mailSender,
           mac.mac_name,
           `Nightloch was uninstalled from ${payload.macName} at ${payload.timestamp}.`
@@ -422,77 +417,17 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       const mailSenderFor = (accountId: number) => getMailSender(env, accountId);
 
       // 1. Alert on server config changes (Issue #6)
-      const { results: accounts } = await env.DB.prepare("SELECT id FROM accounts ORDER BY id").all<{ id: number }>();
-      for (const { id } of accounts) {
-        try {
-          await checkConfigChanges(env, mailSenderFor(id), nowSec);
-        } catch (err) {
-          console.error("could not check configuration changes for Account", id, err);
-        }
+      try {
+        await checkConfigChanges(env, mailSenderFor, nowSec);
+      } catch (err) {
+        console.error("could not check configuration changes", err);
       }
 
       // 2. Close episodes silent for > 30 minutes
       await closeStaleEpisodes(env.DB, nowSec);
 
       // 3. Check Heartbeat Gaps (> 10 minutes since last heartbeat per Mac)
-      const { results: latestRows } = await env.DB.prepare(
-        `${LATEST_HEARTBEATS_CTE}
-         SELECT mac_id, account_id, mac_name, received_at AS last_received_at FROM latest WHERE received_at < ?`
-      ).bind(nowSec - HEARTBEAT_GAP_THRESHOLD_SECONDS).all<Mac & { last_received_at: number }>();
-
-      for (const row of latestRows) {
-        if (await uninstalledSince(env.DB, row.mac_id, row.last_received_at)) {
-          continue;
-        }
-
-        const notice = await env.DB.prepare(
-          "SELECT kind, received_at FROM power_notices WHERE mac_id = ?"
-        )
-          .bind(row.mac_id)
-          .first<{ kind: string; received_at: number }>();
-        let silentSince = row.last_received_at;
-        if (notice && notice.received_at >= row.last_received_at) {
-          if (notice.kind !== "wake") {
-            continue;
-          }
-          silentSince = notice.received_at;
-          if (nowSec - silentSince <= HEARTBEAT_GAP_THRESHOLD_SECONDS) {
-            continue;
-          }
-        }
-
-        const existingGap = await env.DB.prepare(
-          "SELECT alert_sent_at FROM gap_state WHERE mac_id = ?"
-        )
-          .bind(row.mac_id)
-          .first<{ alert_sent_at: number | null }>();
-        if (existingGap?.alert_sent_at) {
-          continue;
-        }
-
-        // Record the alert before sending it: if D1 rejects the write (e.g. the
-        // daily write limit), no email goes out, rather than one every minute.
-        await env.DB.prepare(
-          `INSERT INTO gap_state (mac_id, account_id, mac_name, alert_sent_at, gap_started_at) VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT(mac_id) DO UPDATE SET
-             mac_name = excluded.mac_name,
-             alert_sent_at = excluded.alert_sent_at,
-             gap_started_at = excluded.gap_started_at`
-        )
-          .bind(row.mac_id, row.account_id, row.mac_name, nowSec, silentSince)
-          .run();
-        const minutesSilent = Math.floor((nowSec - silentSince) / 60);
-        try {
-          await sendGapAlert(
-            env,
-            mailSenderFor(row.account_id),
-            row.mac_name,
-            `Nightloch has not received a Heartbeat from ${row.mac_name} for ${minutesSilent} minutes.`
-          );
-        } catch (err) {
-          console.error("could not send the Heartbeat Gap Alert for Mac", row.mac_id, err);
-        }
-      }
+      await checkHeartbeatGaps(env, mailSenderFor, nowSec);
 
       // 4. Refresh Tor relay list hourly from Onionoo
       await refreshTorRelays(env.DB, nowSec, getFetcher());
@@ -506,7 +441,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       }
 
       // 6. Send the Sunday 8pm ET Report
-      await maybeSendWeeklyReports(env, accounts.map(({ id }) => id), mailSenderFor, nowDate);
+      await sendWeeklyReports(env.DB, mailSenderFor, nowDate);
     },
   };
 }
