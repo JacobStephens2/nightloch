@@ -17,7 +17,7 @@ import {
   recordLateSighting,
   recordSighting,
 } from "./episodes";
-import { checkHeartbeatGaps, explainGap, recordGap, sendGapAlert, storeOfflinePeriods } from "./gaps";
+import { deliverHeartbeatGapAlerts, explainGap, openHeartbeatGaps, recordGap, sendGapAlert, storeOfflinePeriods } from "./gaps";
 import { recordHeartbeat } from "./heartbeats";
 import { Interval } from "./intervals";
 import { authenticateMac, Mac } from "./macs";
@@ -177,7 +177,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         }
 
         const existingGap = await env.DB.prepare(
-          "SELECT alert_sent_at, gap_started_at FROM gap_state WHERE mac_id = ?"
+          "SELECT alert_sent_at, gap_started_at FROM gap_state WHERE mac_id = ? AND departure_ended_at IS NULL"
         )
           .bind(mac.mac_id)
           .first<{ alert_sent_at: number | null; gap_started_at: number | null }>();
@@ -194,12 +194,12 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           .bind(mac.mac_id)
           .run();
 
-        if (existingGap?.alert_sent_at) {
+        const closedGap = existingGap?.alert_sent_at && (await env.DB.prepare(
+          "DELETE FROM gap_state WHERE mac_id = ? AND departure_ended_at IS NULL"
+        ).bind(mac.mac_id).run()).meta.changes === 1;
+        if (existingGap?.alert_sent_at && closedGap) {
           const gapStart = existingGap.gap_started_at ?? existingGap.alert_sent_at;
           const durationSec = Math.max(0, nowSec - gapStart);
-          await env.DB.prepare("DELETE FROM gap_state WHERE mac_id = ?")
-            .bind(mac.mac_id)
-            .run();
           const explanation = await explainGap(env.DB, mac.mac_id, [gapStart, nowSec], []);
           await recordGap(
             env,
@@ -363,7 +363,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         // The silence up to now is settled, so any new gap counts from this wake.
         // Without this, a cron run before the next Heartbeat sees the whole sleep as a gap.
         await setPowerNotice(env.DB, mac, "wake", nowSec);
-        await env.DB.prepare("DELETE FROM gap_state WHERE mac_id = ?")
+        await env.DB.prepare("DELETE FROM gap_state WHERE mac_id = ? AND departure_ended_at IS NULL")
           .bind(mac.mac_id)
           .run();
 
@@ -383,14 +383,11 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           .run();
 
         const openGap = await env.DB.prepare(
-          "SELECT gap_started_at FROM gap_state WHERE mac_id = ? AND gap_started_at IS NOT NULL"
+          "DELETE FROM gap_state WHERE mac_id = ? AND departure_ended_at IS NULL RETURNING gap_started_at"
         )
           .bind(mac.mac_id)
-          .first<{ gap_started_at: number }>();
-        await env.DB.prepare("DELETE FROM gap_state WHERE mac_id = ?")
-          .bind(mac.mac_id)
-          .run();
-        if (openGap) {
+          .first<{ gap_started_at: number | null }>();
+        if (openGap?.gap_started_at != null) {
           await recordGap(env, mac, [openGap.gap_started_at, nowSec], "Heartbeats stopped, then Nightloch was uninstalled");
         }
 
@@ -416,10 +413,6 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       const nowSec = Math.floor(nowDate.getTime() / 1000);
       const mailSenderFor = (accountId: number) => getMailSender(env, accountId);
 
-      // A completed Departure should no longer produce Heartbeat Gap Alerts.
-      await completeMacDepartures(env.DB, nowSec);
-      await deliverDepartureNotices(env.DB, mailSenderFor, nowSec);
-
       // 1. Alert on server config changes (Issue #6)
       try {
         await checkConfigChanges(env, mailSenderFor, nowSec);
@@ -431,7 +424,13 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       await closeStaleEpisodes(env.DB, nowSec);
 
       // 3. Check Heartbeat Gaps (> 10 minutes since last heartbeat per Mac)
-      await checkHeartbeatGaps(env, mailSenderFor, nowSec);
+      await openHeartbeatGaps(env, nowSec);
+      try {
+        await completeMacDepartures(env, nowSec);
+      } catch (err) {
+        console.error("could not complete Mac Departures", err);
+      }
+      await deliverHeartbeatGapAlerts(env, mailSenderFor, nowSec);
 
       // 4. Refresh Tor relay list hourly from Onionoo
       await refreshTorRelays(env.DB, nowSec, getFetcher());
@@ -447,6 +446,12 @@ export function createWorker(overrides: WorkerOverrides = {}) {
 
       // 6. Send the Sunday 8pm ET Report
       await sendWeeklyReports(env.DB, mailSenderFor, nowDate);
+
+      try {
+        await deliverDepartureNotices(env.DB, mailSenderFor, nowSec);
+      } catch (err) {
+        console.error("could not process Mac Departure notices", err);
+      }
     },
   };
 }

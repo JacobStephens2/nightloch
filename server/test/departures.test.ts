@@ -94,14 +94,14 @@ beforeEach(async () => {
 
 it("starts a seven-day Mac Departure and tells every active Partner on that Account at once", async () => {
   const { change, dashboard, notices, signIn } = setup();
-  const owner = await signIn(MONITORED);
+  const monitoredUserCookie = await signIn(MONITORED);
   const partner = await signIn(PARTNER);
 
-  expect((await change("start", owner)).status).toBe(303);
+  expect((await change("start", monitoredUserCookie)).status).toBe(303);
   expect(notices()).toEqual([expect.objectContaining({ to: [PARTNER, OTHER_PARTNER], cc: [MONITORED] })]);
   expect(notices()[0].text).toContain(MAC_NAME);
   expect(notices()[0].text).toContain("Dec 22, 2026");
-  for (const cookie of [owner, partner]) {
+  for (const cookie of [monitoredUserCookie, partner]) {
     const html = await (await dashboard(cookie)).text();
     expect(html).toContain("Departure ends");
     expect(html).toContain('datetime="2026-12-22T15:01:00.000Z"');
@@ -110,14 +110,14 @@ it("starts a seven-day Mac Departure and tells every active Partner on that Acco
 
 it("cancels a Departure, tells the Partners and leaves the Mac reporting past the old deadline", async () => {
   const { advance, change, checkIn, dashboard, notices, scheduled, signIn } = setup();
-  const owner = await signIn(MONITORED);
+  const monitoredUserCookie = await signIn(MONITORED);
   const partner = await signIn(PARTNER);
-  expect((await change("start", owner)).status).toBe(303);
-  const active = await (await dashboard(owner)).text();
+  expect((await change("start", monitoredUserCookie)).status).toBe(303);
+  const active = await (await dashboard(monitoredUserCookie)).text();
   const departureId = active.match(/name="departureId" value="([^"]+)"/)?.[1];
   expect(departureId).toBeDefined();
 
-  expect((await change("cancel", owner, MAC_ID, DEPARTURE, departureId)).status).toBe(303);
+  expect((await change("cancel", monitoredUserCookie, MAC_ID, DEPARTURE, departureId)).status).toBe(303);
   expect(notices()).toHaveLength(2);
   expect(notices()[1]).toMatchObject({ to: [PARTNER, OTHER_PARTNER], text: expect.stringContaining(`cancelled the Departure for ${MAC_NAME}`) });
   expect(await (await dashboard(partner)).text()).not.toContain("Departure ends");
@@ -129,9 +129,9 @@ it("cancels a Departure, tells the Partners and leaves the Mac reporting past th
 
 it("keeps check-ins and Alerts working until the scheduled job completes the Departure and revokes the key", async () => {
   const { advance, change, checkIn, dashboard, notices, scheduled, sent, signIn } = setup();
-  const owner = await signIn(MONITORED);
+  const monitoredUserCookie = await signIn(MONITORED);
   expect((await checkIn()).status).toBe(200);
-  expect((await change("start", owner)).status).toBe(303);
+  expect((await change("start", monitoredUserCookie)).status).toBe(303);
 
   advance(WEEK - 1);
   await scheduled();
@@ -146,7 +146,7 @@ it("keeps check-ins and Alerts working until the scheduled job completes the Dep
   expect((await checkIn()).status).toBe(401);
   expect(notices()).toHaveLength(2);
   expect(notices()[1]).toMatchObject({ to: [PARTNER, OTHER_PARTNER], text: expect.stringContaining(`The Departure for ${MAC_NAME} completed`) });
-  const html = await (await dashboard(owner)).text();
+  const html = await (await dashboard(monitoredUserCookie)).text();
   expect(html).toContain("No Macs yet.");
   expect(html).toContain("EverAccountable"); // The historical Episode is still visible.
   await scheduled();
@@ -155,19 +155,19 @@ it("keeps check-ins and Alerts working until the scheduled job completes the Dep
 
 it("lets only the Monitored User start or cancel a Departure for their own Mac", async () => {
   const { change, dashboard, notices, signIn } = setup();
-  const owner = await signIn(MONITORED);
+  const monitoredUserCookie = await signIn(MONITORED);
   const partner = await signIn(PARTNER);
-  const otherOwner = await signIn(env.MONITORED_USER_EMAIL!);
+  const otherMonitoredUserCookie = await signIn(env.MONITORED_USER_EMAIL!);
   expect((await change("start")).headers.get("Location")).toBe("/login?new=1");
   expect((await change("start", partner)).status).toBe(403);
-  expect((await change("start", otherOwner, MAC_ID, "/dashboard/departure")).status).toBe(404);
+  expect((await change("start", otherMonitoredUserCookie, MAC_ID, "/dashboard/departure")).status).toBe(404);
   expect(await (await dashboard(partner)).text()).not.toContain("Remove Mac");
   expect(notices()).toHaveLength(0);
 
-  expect((await change("start", owner)).status).toBe(303);
-  const departureId = (await (await dashboard(owner)).text()).match(/name="departureId" value="([^"]+)"/)![1];
+  expect((await change("start", monitoredUserCookie)).status).toBe(303);
+  const departureId = (await (await dashboard(monitoredUserCookie)).text()).match(/name="departureId" value="([^"]+)"/)![1];
   expect((await change("cancel", partner, MAC_ID, DEPARTURE, departureId)).status).toBe(403);
-  expect((await change("cancel", otherOwner, MAC_ID, "/dashboard/departure", departureId)).status).toBe(303);
+  expect((await change("cancel", otherMonitoredUserCookie, MAC_ID, "/dashboard/departure", departureId)).status).toBe(303);
   expect(await (await dashboard(partner)).text()).toContain("Departure ends");
   expect(await (await dashboard(partner)).text()).not.toContain("Cancel Departure");
   expect(notices()).toHaveLength(1);
@@ -175,9 +175,9 @@ it("lets only the Monitored User start or cancel a Departure for their own Mac",
 
 it("refuses the existing Mac's legacy key after its Departure", async () => {
   const { advance, change, checkIn, notices, scheduled, signIn } = setup();
-  const owner = await signIn(env.MONITORED_USER_EMAIL!);
+  const monitoredUserCookie = await signIn(env.MONITORED_USER_EMAIL!);
   expect((await checkIn(null, env.HMAC_SECRET)).status).toBe(200);
-  expect((await change("start", owner, "legacy", "/dashboard/departure")).status).toBe(303);
+  expect((await change("start", monitoredUserCookie, "legacy", "/dashboard/departure")).status).toBe(303);
   advance(WEEK);
   await scheduled();
   expect((await checkIn(null, env.HMAC_SECRET)).status).toBe(401);
@@ -190,11 +190,11 @@ it("retries failed notices in order and keeps concurrent requests from starting 
   const { advance, change, dashboard, notices, scheduled, signIn } = setup(async (message) => {
     if (message.subject === SUBJECT && fail) throw new Error("Simulated mail failure");
   });
-  const owner = await signIn(MONITORED);
-  const starts = await Promise.all([change("start", owner), change("start", owner)]);
+  const monitoredUserCookie = await signIn(MONITORED);
+  const starts = await Promise.all([change("start", monitoredUserCookie), change("start", monitoredUserCookie)]);
   expect(starts.map((response) => response.status)).toEqual([303, 303]);
-  const departureId = (await (await dashboard(owner)).text()).match(/name="departureId" value="([^"]+)"/)![1];
-  await change("cancel", owner, MAC_ID, DEPARTURE, departureId);
+  const departureId = (await (await dashboard(monitoredUserCookie)).text()).match(/name="departureId" value="([^"]+)"/)![1];
+  await change("cancel", monitoredUserCookie, MAC_ID, DEPARTURE, departureId);
   expect(notices()).toHaveLength(0);
 
   fail = false;
@@ -205,4 +205,121 @@ it("retries failed notices in order and keeps concurrent requests from starting 
     expect.stringContaining(`started a 7-day Departure for ${MAC_NAME}`),
     expect.stringContaining(`cancelled the Departure for ${MAC_NAME}`),
   ]);
+});
+
+it("leaves the Mac reporting when Partners were never told", async () => {
+  let canSend = false;
+  const { advance, change, checkIn, dashboard, notices, scheduled, signIn } = setup(async (message) => {
+    if (message.subject === SUBJECT && !canSend) throw new Error("Simulated mail outage");
+  });
+  const monitoredUserCookie = await signIn(MONITORED);
+  await change("start", monitoredUserCookie);
+  expect(notices()).toHaveLength(0);
+  expect(await (await dashboard(monitoredUserCookie)).text()).toContain("Waiting to email Partners");
+  advance(WEEK);
+  canSend = true;
+  await scheduled();
+  expect((await checkIn()).status).toBe(200);
+  expect(notices()[0].text).toContain("Dec 29, 2026");
+  advance(WEEK - 1);
+  await scheduled();
+  expect((await checkIn()).status).toBe(200);
+  advance(1);
+  await scheduled();
+  expect((await checkIn()).status).toBe(401);
+});
+
+it("retries a Heartbeat Gap Alert detected before removal", async () => {
+  const { change, checkIn, signIn } = setup();
+  const monitoredUserCookie = await signIn(MONITORED);
+  expect((await checkIn()).status).toBe(200);
+  expect((await change("start", monitoredUserCookie)).status).toBe(303);
+
+  let now = NOW + (WEEK - 60) * 1000;
+  let gapAttempts = 0;
+  const worker = createWorker({
+    clock: { now: () => new Date(now) },
+    onionooFetcher: async () => '{"relays":[]}',
+    mailSender: {
+      async send(message) {
+        if (message.text.includes(`has not received a Heartbeat from ${MAC_NAME}`) && ++gapAttempts === 1) {
+          throw new Error("Simulated mail failure");
+        }
+      },
+    },
+  });
+  const gapEnv = { ...env, DASHBOARD_ONLY_SIGNALS: "" };
+  const event = { cron: "* * * * *" } as ScheduledController;
+  await worker.scheduled(event, gapEnv);
+  expect(gapAttempts).toBe(1);
+  now += 60_000;
+  await worker.scheduled(event, gapEnv);
+  expect(gapAttempts).toBe(2);
+});
+
+it("preserves a Dashboard-only Heartbeat Gap when the Mac is removed", async () => {
+  const { advance, change, checkIn, dashboard, scheduled, signIn } = setup();
+  const monitoredUserCookie = await signIn(MONITORED);
+  expect((await change("start", monitoredUserCookie)).status).toBe(303);
+  advance(WEEK - 20 * 60);
+  expect((await checkIn()).status).toBe(200);
+  advance(11 * 60);
+  await scheduled();
+  expect(await (await dashboard(monitoredUserCookie)).text()).toContain(`No Heartbeats from ${MAC_NAME}`);
+  advance(9 * 60);
+  await scheduled();
+  const episode = await env.DB.prepare(
+    "SELECT started_at, ended_at, delivery FROM episodes WHERE mac_id = ? AND signal = 'heartbeat_gap'"
+  ).bind(MAC_ID).first();
+  expect(episode).toMatchObject({ started_at: NOW / 1000 + WEEK - 20 * 60, ended_at: NOW / 1000 + WEEK, delivery: "dashboard" });
+});
+
+it("preserves the Heartbeat Gap that is ongoing when a Mac Departure completes", async () => {
+  const { advance, change, checkIn, dashboard, scheduled, signIn } = setup();
+  const monitoredUserCookie = await signIn(MONITORED);
+  const partnerCookie = await signIn(PARTNER);
+  expect((await checkIn()).status).toBe(200);
+  expect((await change("start", monitoredUserCookie)).status).toBe(303);
+  advance(WEEK - 60);
+  await scheduled();
+  expect(await (await dashboard(partnerCookie)).text()).toContain("No Heartbeats from Workshop Mac");
+  advance(60);
+  await scheduled();
+  const episode = await env.DB.prepare(
+    "SELECT started_at, ended_at, delivery FROM episodes WHERE account_id = 2 AND mac_id = ? AND signal = 'heartbeat_gap'"
+  ).bind(MAC_ID).first();
+  expect(episode).toMatchObject({ started_at: NOW / 1000, ended_at: NOW / 1000 + WEEK });
+});
+
+it("checks Heartbeat Gaps when the Departure notice lease fails", async () => {
+  const { advance, change, checkIn, dashboard, scheduled, signIn } = setup(async (message) => {
+    if (message.subject === SUBJECT) throw new Error("Temporary mail failure");
+  });
+  const monitoredUserCookie = await signIn(MONITORED);
+  const partnerCookie = await signIn(PARTNER);
+  expect((await checkIn()).status).toBe(200);
+  expect((await change("start", monitoredUserCookie)).status).toBe(303);
+  await env.DB.prepare(
+    "CREATE TRIGGER departure_lease_error BEFORE UPDATE OF notice_retry_at ON mac_departures " +
+    "BEGIN SELECT RAISE(ABORT, 'Temporary D1 failure for Departure notices'); END"
+  ).run();
+  try {
+    advance(20 * 60);
+    await scheduled().catch(() => undefined);
+    expect(await (await dashboard(partnerCookie)).text()).toContain("No Heartbeats from Workshop Mac");
+  } finally {
+    await env.DB.prepare("DROP TRIGGER departure_lease_error").run();
+  }
+});
+
+it("does not acknowledge the start notice when there was no Partner to notify", async () => {
+  const { change, notices, signIn } = setup();
+  const monitoredUserCookie = await signIn(MONITORED);
+  await env.DB.prepare("UPDATE partners SET active = 0 WHERE account_id = 2").run();
+  await change("start", monitoredUserCookie);
+  expect(notices()).toHaveLength(0);
+  const departure = await env.DB.prepare(
+    "SELECT start_notified FROM mac_departures WHERE account_id = 2 AND mac_id = ?"
+  ).bind(MAC_ID).first<{ start_notified: number }>();
+  expect(departure?.start_notified ?? 0).toBe(0);
 });

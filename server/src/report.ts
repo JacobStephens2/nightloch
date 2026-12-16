@@ -52,7 +52,7 @@ export interface Coverage {
   gap_m: number;
 }
 
-/** Coverage per Mac. Includes Heartbeat Gaps still open, which aren't in the rollups yet. */
+/** Coverage per Mac, including Heartbeat Gaps outside the rollups. */
 export async function coverageBetween(db: D1Database, accountId: number, startSec: number, endSec: number): Promise<Coverage[]> {
   const { results: rows } = await db
     .prepare(
@@ -67,13 +67,15 @@ export async function coverageBetween(db: D1Database, accountId: number, startSe
     )
     .bind(accountId, Math.floor(startSec / 3600) * 3600, endSec)
     .all<Coverage>();
-  const { results: openGaps } = await db
-    .prepare("SELECT mac_id, mac_name, gap_started_at FROM gap_state WHERE account_id = ? AND gap_started_at IS NOT NULL")
-    .bind(accountId)
-    .all<{ mac_id: string; mac_name: string; gap_started_at: number }>();
+  const { results: gaps } = await db.prepare(
+    `SELECT mac_id, mac_name, gap_started_at, departure_ended_at FROM gap_state
+     WHERE account_id = ? AND gap_started_at IS NOT NULL AND (departure_ended_at IS NULL OR departure_ended_at > ?)`
+  ).bind(accountId, startSec)
+    .all<{ mac_id: string; mac_name: string; gap_started_at: number; departure_ended_at: number | null }>();
 
-  for (const gap of openGaps) {
-    const minutes = Math.max(0, Math.round((endSec - Math.max(gap.gap_started_at, startSec)) / 60));
+  for (const gap of gaps) {
+    const end = Math.min(endSec, gap.departure_ended_at ?? endSec);
+    const minutes = Math.max(0, Math.round((end - Math.max(gap.gap_started_at, startSec)) / 60));
     const row = rows.find((r) => r.mac_id === gap.mac_id);
     if (row) {
       row.gap_m += minutes;
@@ -115,6 +117,7 @@ export async function rollupAndPrune(db: D1Database, nowSec: number): Promise<vo
     db.prepare("DELETE FROM offline_periods WHERE ended_at < ?").bind(heartbeatCutoff),
     db.prepare("DELETE FROM coverage_rollups WHERE hour_start < ?").bind(historyCutoff),
     db.prepare("DELETE FROM episodes WHERE ended_at IS NOT NULL AND ended_at < ?").bind(historyCutoff),
+    db.prepare("DELETE FROM gap_state WHERE departure_ended_at < ? AND email_retry_at IS NULL").bind(historyCutoff),
     db.prepare("DELETE FROM monitor_states WHERE changed_at < ?").bind(historyCutoff),
   ]);
 }

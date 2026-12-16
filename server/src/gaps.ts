@@ -147,8 +147,8 @@ export async function storeOfflinePeriods(db: D1Database, mac: Mac, payload: Off
   return true;
 }
 
-/** Open gaps on the Dashboard and deliver a bounded batch of pending email Alerts. */
-export async function checkHeartbeatGaps(env: Env, mailSenderFor: MailSenderForAccount, nowSec: number): Promise<void> {
+/** Open gaps on the Dashboard and queue any email Alerts. */
+export async function openHeartbeatGaps(env: Env, nowSec: number): Promise<void> {
   const { DB: db } = env;
   const emailGaps = deliveryFor(env, "heartbeat_gap") === "email";
   await db.prepare(
@@ -169,9 +169,13 @@ export async function checkHeartbeatGaps(env: Env, mailSenderFor: MailSenderForA
      ON CONFLICT(mac_id) DO UPDATE SET
        mac_name = excluded.mac_name, alert_sent_at = excluded.alert_sent_at, gap_started_at = excluded.gap_started_at,
        email_retry_at = excluded.email_retry_at
-     WHERE gap_state.alert_sent_at IS NULL`
+     WHERE gap_state.alert_sent_at IS NULL AND gap_state.departure_ended_at IS NULL`
   ).bind(nowSec, emailGaps ? nowSec : null, nowSec - HEARTBEAT_GAP_THRESHOLD_SECONDS).run();
-  if (!emailGaps) return;
+}
+
+export async function deliverHeartbeatGapAlerts(env: Env, mailSenderFor: MailSenderForAccount, nowSec: number): Promise<void> {
+  if (deliveryFor(env, "heartbeat_gap") !== "email") return;
+  const { DB: db } = env;
 
   // Claim work and read the recipients in one query. A stopped run's claims expire.
   const leasedUntil = nowSec + EMAIL_DELIVERY_LEASE_SECONDS;
@@ -181,7 +185,7 @@ export async function checkHeartbeatGaps(env: Env, mailSenderFor: MailSenderForA
        SELECT rowid FROM gap_state WHERE email_retry_at <= ?
        ORDER BY email_retry_at, mac_id LIMIT 20
      )
-     RETURNING mac_id, account_id, mac_name, gap_started_at,
+     RETURNING mac_id, account_id, mac_name, gap_started_at, departure_ended_at,
        (SELECT monitored_user_email FROM accounts WHERE id = gap_state.account_id) AS monitored_user_email,
        (SELECT json_group_array(email ORDER BY is_primary DESC, id)
         FROM partners WHERE account_id = gap_state.account_id AND active = 1) AS partner_emails`
@@ -190,6 +194,7 @@ export async function checkHeartbeatGaps(env: Env, mailSenderFor: MailSenderForA
     account_id: number;
     mac_name: string;
     gap_started_at: number;
+    departure_ended_at: number | null;
     monitored_user_email: string | null;
     partner_emails: string;
   }>();
@@ -199,7 +204,7 @@ export async function checkHeartbeatGaps(env: Env, mailSenderFor: MailSenderForA
     let retryAt: number | null = null;
     const to = JSON.parse(gap.partner_emails) as string[];
     const monitored = normalizeEmail(gap.monitored_user_email ?? "");
-    const minutesSilent = Math.floor((nowSec - gap.gap_started_at) / 60);
+    const minutesSilent = Math.floor(((gap.departure_ended_at ?? nowSec) - gap.gap_started_at) / 60);
     try {
       if (to.length > 0) {
         await mailSenderFor(gap.account_id).send({
@@ -207,7 +212,9 @@ export async function checkHeartbeatGaps(env: Env, mailSenderFor: MailSenderForA
           to,
           cc: monitored ? [monitored] : [],
           subject: `Accountability check-in needed (${gap.mac_name})`,
-          text: `Nightloch has not received a Heartbeat from ${gap.mac_name} for ${minutesSilent} minutes.`,
+          text: gap.departure_ended_at === null
+            ? `Nightloch has not received a Heartbeat from ${gap.mac_name} for ${minutesSilent} minutes.`
+            : `Nightloch has not received a Heartbeat from ${gap.mac_name}. The Heartbeat Gap lasted ${minutesSilent} minutes before the Mac completed its Departure.`,
         });
       }
     } catch (err) {

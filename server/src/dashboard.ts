@@ -13,6 +13,7 @@ import { handleAcceptInvitation, handleInvite, invitationLanding, renderPartners
 import { MacSupportDetails, macSupportDetails } from "./macs";
 import { latestReleaseVersion } from "./releases";
 import { coverageBetween, formatDurationMinutes } from "./report";
+import { formatEastern } from "./time";
 import { Env, EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, MonitorSnapshot } from "./types";
 
 const EPISODE_WINDOW_DAYS = 14;
@@ -57,10 +58,6 @@ interface MacRow {
   mac_name: string;
   received_at: number;
   monitors_json: string;
-}
-
-function formatEastern(epochSec: number, options: Intl.DateTimeFormatOptions): string {
-  return new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", ...options }).format(new Date(epochSec * 1000));
 }
 
 const DAY: Intl.DateTimeFormatOptions = { month: "short", day: "numeric" };
@@ -222,9 +219,10 @@ const DEPARTURE_PATH = "/dashboard/departure";
 
 function departureForm(mac: MacSupportDetails, action: "confirm" | "start" | "cancel"): string {
   const label = { confirm: "Remove Mac", start: "Start Departure", cancel: "Cancel Departure" }[action];
+  const departureId = action === "cancel" ? mac.departure?.id : undefined;
   return `<form class="inline" method="post" action="${accountPath(mac.account_id, DEPARTURE_PATH)}">
 <input type="hidden" name="macId" value="${escapeHtml(mac.mac_id)}">
-${action === "cancel" ? `<input type="hidden" name="departureId" value="${escapeHtml(mac.departure_id!)}">` : ""}
+${departureId ? `<input type="hidden" name="departureId" value="${escapeHtml(departureId)}">` : ""}
 <button type="submit" name="action" value="${action}">${label}</button></form>`;
 }
 
@@ -251,7 +249,7 @@ async function handleMacDeparture(request: Request, env: Env, viewer: DashboardV
   }
   const mac = (await macSupportDetails(env.DB, accountId)).find((candidate) => candidate.mac_id === macId);
   if (!mac) return htmlPage("Mac Departure", `<h1>Mac unavailable</h1>${back}`, 404);
-  if (mac.departure_id !== null) return redirect(dashboardPath);
+  if (mac.departure) return redirect(dashboardPath);
 
   if (action === "confirm") {
     return htmlPage("Remove Mac", `<h1>Remove ${escapeHtml(mac.mac_label)}?</h1>
@@ -274,14 +272,20 @@ function renderMacs(viewer: DashboardViewer, macs: MacSupportDetails[], nowSec: 
     const added = date === null
       ? `<span class="muted">Unknown</span>`
       : `${mac.added_at === null ? "Recorded by " : ""}<time datetime="${new Date(date * 1000).toISOString()}">${formatEastern(date, { ...DAY, year: "numeric" })}</time>`;
-    const departure = mac.departure_ends_at === null ? "" :
-      `<br>Departure ends <time datetime="${new Date(mac.departure_ends_at * 1000).toISOString()}">${escapeHtml(departureEndTime(mac.departure_ends_at))}</time>`;
+    const { departure } = mac;
+    let status = "";
+    if (departure) {
+      const { endsAt } = departure;
+      status = endsAt === null
+        ? "<br>Departure requested. Waiting to email Partners."
+        : `<br>Departure ends <time datetime="${new Date(endsAt * 1000).toISOString()}">${escapeHtml(departureEndTime(endsAt))}</time>`;
+    }
     let action = "";
     if (viewer.isMonitoredUser) {
-      if (mac.departure_ends_at === null) action = departureForm(mac, "confirm");
-      else if (mac.departure_ends_at > nowSec) action = departureForm(mac, "cancel");
+      if (departure === null) action = departureForm(mac, "confirm");
+      else if (departure.endsAt === null || departure.endsAt > nowSec) action = departureForm(mac, "cancel");
     }
-    return `<tr><td>${escapeHtml(mac.mac_label)}${departure}</td><td>${added}${action}</td></tr>`;
+    return `<tr><td>${escapeHtml(mac.mac_label)}${status}${action}</td><td>${added}</td></tr>`;
   }).join("");
   const form = viewer.isMonitoredUser
     ? `<form method="post" action="${accountPath(accountId, "/dashboard/enrollment-code")}"><button type="submit">Generate Enrollment Code</button></form>`
@@ -306,7 +310,8 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
   ).bind(accountId).all<MacRow>();
 
   const { results: gaps } = await env.DB.prepare(
-    "SELECT mac_name, gap_started_at, alert_sent_at FROM gap_state WHERE account_id = ? AND alert_sent_at IS NOT NULL"
+    `SELECT mac_name, gap_started_at, alert_sent_at FROM gap_state
+     WHERE account_id = ? AND alert_sent_at IS NOT NULL AND departure_ended_at IS NULL`
   ).bind(accountId).all<{ mac_name: string; gap_started_at: number | null; alert_sent_at: number }>();
 
   const { results: uninstalls } = await env.DB.prepare(

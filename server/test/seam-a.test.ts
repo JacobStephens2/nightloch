@@ -93,6 +93,7 @@ describe("Seam A: Nightloch Worker + D1", () => {
         "DELETE FROM config_baseline;",
         "DELETE FROM coverage_rollups;",
         "DELETE FROM report_state;",
+        "DELETE FROM mac_departures;",
         "DELETE FROM macs WHERE id <> 'legacy';",
         "DELETE FROM accounts WHERE id <> 1;",
       ].join(" ")
@@ -820,6 +821,11 @@ describe("Seam A: Nightloch Worker + D1", () => {
          SELECT ?, ?, ?, ?, 3600, ? - i * 3600, '{}', '[]' FROM hours`
       ).bind(macId, accountId, `Mac ${accountId}`, `serial-${accountId}`, sunday - 30).run();
     }
+    await env.DB.prepare(
+      `WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 20)
+       INSERT INTO mac_departures (id, mac_id, account_id, mac_label, ends_at, outcome, start_notified, notice_retry_at)
+       SELECT 'queued-' || i, 'other-mac', 2, 'Mac 2', ?, 'cancelled', 1, ? FROM n`
+    ).bind(sunday - 60, sunday).run();
     let queries = 0;
     const counted = async <T>(call: () => T) => {
       if (++queries > 50) throw new Error("D1 Free query limit exceeded");
@@ -852,6 +858,8 @@ describe("Seam A: Nightloch Worker + D1", () => {
       },
     });
     await expect(worker.scheduled({} as ScheduledController, makeWorkerEnv({ DB: db }))).resolves.toBeUndefined();
+    expect(mail.sent.filter((message) => message.subject === "Nightloch: Mac Departure")).toHaveLength(4);
+    expect(queries).toBeLessThanOrEqual(50);
     expect(mail.sent.filter((message) => message.subject.startsWith("Weekly Accountability Report")).map(({ to, cc }) => [to, cc])).toEqual([
       [["partner@example.com"], [env.MONITORED_USER_EMAIL]],
       [["other-partner@example.com"], ["other-user@example.com"]],
