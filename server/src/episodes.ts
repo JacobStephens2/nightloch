@@ -1,4 +1,4 @@
-import { FIRST_ACCOUNT_ID } from "./accounts";
+import { AccountMac } from "./accounts";
 import { Delivery } from "./delivery";
 import { EPISODE_CLOSE_THRESHOLD_SECONDS, MonitorSnapshot } from "./types";
 
@@ -31,7 +31,7 @@ const LAST_SEEN_WRITE_INTERVAL_SECONDS = 60;
 export async function recordSighting(
   db: D1Database,
   nowSec: number,
-  macName: string,
+  { accountId, macName }: AccountMac,
   signal: string,
   subject: string,
   detail: string | null,
@@ -43,7 +43,7 @@ export async function recordSighting(
        WHERE account_id = ? AND mac_name = ? AND signal = ? AND subject = ? AND ended_at IS NULL
        ORDER BY started_at DESC LIMIT 1`
     )
-    .bind(FIRST_ACCOUNT_ID, macName, signal, subject)
+    .bind(accountId, macName, signal, subject)
     .first<{ id: number }>();
 
   if (existing) {
@@ -64,7 +64,7 @@ export async function recordSighting(
       `INSERT INTO episodes (account_id, mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery)
        VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)`
     )
-    .bind(FIRST_ACCOUNT_ID, macName, signal, subject, detail, nowSec, nowSec, delivery)
+    .bind(accountId, macName, signal, subject, detail, nowSec, nowSec, delivery)
     .run();
   return { opened: true };
 }
@@ -77,7 +77,7 @@ export async function recordLateSighting(
   db: D1Database,
   nowSec: number,
   seenAt: number,
-  macName: string,
+  { accountId, macName }: AccountMac,
   signal: string,
   subject: string,
   detail: string | null,
@@ -96,7 +96,7 @@ export async function recordLateSighting(
          ORDER BY started_at LIMIT 1
        )`
     )
-    .bind(seenAt, detail, macName, signal, subject, EPISODE_CLOSE_THRESHOLD_SECONDS, FIRST_ACCOUNT_ID)
+    .bind(seenAt, detail, macName, signal, subject, EPISODE_CLOSE_THRESHOLD_SECONDS, accountId)
     .run();
   if ((joined.meta.changes ?? 0) > 0) {
     return { opened: false };
@@ -107,7 +107,7 @@ export async function recordLateSighting(
        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8)`
     )
     .bind(
-      FIRST_ACCOUNT_ID,
+      accountId,
       macName,
       signal,
       subject,
@@ -124,13 +124,13 @@ export async function recordLateSighting(
 export async function recordHealthTransition(
   db: D1Database,
   nowSec: number,
-  macName: string,
+  mac: AccountMac,
   transition: MonitorTransition,
   signal: "nightloch_health" | "monitor_down",
   delivery: Delivery
 ): Promise<void> {
   if (!transition.isHealthy) {
-    await recordSighting(db, nowSec, macName, signal, transition.label, "Stopped or became unhealthy", delivery);
+    await recordSighting(db, nowSec, mac, signal, transition.label, "Stopped or became unhealthy", delivery);
     return;
   }
   await db
@@ -138,7 +138,7 @@ export async function recordHealthTransition(
       `UPDATE episodes SET last_seen_at = ?, ended_at = ?
        WHERE account_id = ? AND mac_name = ? AND signal = ? AND subject = ? AND ended_at IS NULL`
     )
-    .bind(nowSec, nowSec, FIRST_ACCOUNT_ID, macName, signal, transition.label)
+    .bind(nowSec, nowSec, mac.accountId, mac.macName, signal, transition.label)
     .run();
 }
 
@@ -159,7 +159,7 @@ export async function closeStaleEpisodes(db: D1Database, nowSec: number): Promis
 export async function processMonitorTransitions(
   db: D1Database,
   nowSec: number,
-  macName: string,
+  { accountId, macName }: AccountMac,
   monitors: MonitorSnapshot
 ): Promise<MonitorTransition[]> {
   const keys = Object.keys(MONITOR_LABELS) as (keyof MonitorSnapshot)[];
@@ -169,7 +169,7 @@ export async function processMonitorTransitions(
     const reported = monitors[key] !== undefined && monitors[key] !== null;
     const existing = await db
       .prepare("SELECT is_healthy FROM monitor_states WHERE account_id = ? AND mac_name = ? AND monitor_key = ?")
-      .bind(FIRST_ACCOUNT_ID, macName, key)
+      .bind(accountId, macName, key)
       .first<{ is_healthy: number }>();
     // Never checked yet (e.g. no Full Disk Access): nothing to say. A check that used to
     // report and now can't counts as failing, so it can't be silenced by blinding it.
@@ -183,7 +183,7 @@ export async function processMonitorTransitions(
         .prepare(
           "INSERT INTO monitor_states (account_id, mac_name, monitor_key, is_healthy, changed_at) VALUES (?, ?, ?, ?, ?)"
         )
-        .bind(FIRST_ACCOUNT_ID, macName, key, currentHealthy ? 1 : 0, nowSec)
+        .bind(accountId, macName, key, currentHealthy ? 1 : 0, nowSec)
         .run();
       if (!currentHealthy) {
         transitions.push({ monitorKey: key, isHealthy: false, label: MONITOR_LABELS[key] });
@@ -197,7 +197,7 @@ export async function processMonitorTransitions(
         .prepare(
           "UPDATE monitor_states SET is_healthy = ?, changed_at = ? WHERE account_id = ? AND mac_name = ? AND monitor_key = ?"
         )
-        .bind(currentHealthy ? 1 : 0, nowSec, FIRST_ACCOUNT_ID, macName, key)
+        .bind(currentHealthy ? 1 : 0, nowSec, accountId, macName, key)
         .run();
       transitions.push({
         monitorKey: key,

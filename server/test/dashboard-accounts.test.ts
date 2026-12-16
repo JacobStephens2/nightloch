@@ -2,6 +2,7 @@ import { applyD1Migrations, env } from "cloudflare:test";
 import { beforeAll, beforeEach, expect, it } from "vitest";
 import { createWorker } from "../src/worker";
 import { EmailMessage, Env } from "../src/types";
+import { meterD1 } from "./meter-d1";
 
 const NOW = new Date("2026-12-14T01:00:00Z");
 const NOW_SEC = NOW.getTime() / 1000;
@@ -63,48 +64,6 @@ async function signIn(email: string) {
   return session(await request("/auth", { token: token(links[0], "auth") }));
 }
 
-/** Miniflare does not enforce the Workers Free query limit. A D1 batch counts once. */
-function countD1Queries(database: D1Database) {
-  let calls = 0;
-  const originalStatements = new WeakMap<D1PreparedStatement, D1PreparedStatement>();
-  function countStatement(statement: D1PreparedStatement): D1PreparedStatement {
-    const wrapped = new Proxy(statement, {
-      get(target, method) {
-        if (method === "bind") {
-          return (...args: unknown[]) => countStatement(target.bind(...args));
-        }
-        return (...args: unknown[]) => {
-          calls++;
-          return Reflect.apply(Reflect.get(target, method), target, args);
-        };
-      },
-    });
-    originalStatements.set(wrapped, statement);
-    return wrapped;
-  }
-
-  return {
-    get calls() { return calls; },
-    db: new Proxy(database, {
-      get(target, method) {
-        if (method === "prepare") {
-          return (sql: string) => countStatement(target.prepare(sql));
-        }
-        if (method === "batch") {
-          return (statements: D1PreparedStatement[]) => {
-            calls++;
-            return target.batch(statements.map((statement) => originalStatements.get(statement) ?? statement));
-          };
-        }
-        return (...args: unknown[]) => {
-          calls++;
-          return Reflect.apply(Reflect.get(target, method), target, args);
-        };
-      },
-    }),
-  };
-}
-
 beforeAll(async () => {
   await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
 });
@@ -113,7 +72,7 @@ beforeEach(async () => {
   sent.length = 0;
   await env.DB.batch([
     ...["partners", "invitations", "sessions", "login_tokens", "heartbeats", "coverage_rollups", "episodes", "sent_emails",
-      "gap_state", "power_notices", "monitor_states", "uninstall_state", "config_baseline", "report_state"]
+      "gap_state", "power_notices", "monitor_states", "uninstall_state", "config_alerts", "config_baseline", "report_state"]
       .map((table) => env.DB.prepare(`DELETE FROM ${table}`)),
     env.DB.prepare("DELETE FROM accounts WHERE id != 1"),
     env.DB.prepare("INSERT INTO accounts (id, monitored_user_email, created_at) VALUES (2, ?, ?)").bind(SECOND_USER, NOW_SEC),
@@ -345,6 +304,64 @@ it("retries a delivery-policy Alert only for the Account whose delivery failed",
   expect(delivered.map(({ to }) => to)).toEqual([[FIRST_PARTNER], [SECOND_PARTNER]]);
 });
 
+it("delivers Dashboard-Only Delivery changes after a temporary failure and rollback", async () => {
+  const delivered: string[] = [];
+  let unavailable = false;
+  const retryWorker = createWorker({
+    clock: { now: () => NOW },
+    onionooFetcher: async () => JSON.stringify({ relays: [] }),
+    mailSender: {
+      async send(message) {
+        if (!message.subject.includes("server config") || !message.to.includes(SECOND_PARTNER)) return;
+        if (unavailable) throw new Error("temporary email failure");
+        delivered.push(message.text);
+      },
+    },
+  });
+
+  const event = {} as ScheduledController;
+  const before = { ...testEnv, DASHBOARD_ONLY_SIGNALS: "capture_hidden_window" };
+  const after = { ...testEnv, DASHBOARD_ONLY_SIGNALS: "capture_hidden_window,protected_video" };
+
+  await retryWorker.scheduled(event, before);
+  unavailable = true;
+  await retryWorker.scheduled(event, after);
+  unavailable = false;
+  await retryWorker.scheduled(event, before);
+  await retryWorker.scheduled(event, before);
+
+  const notices = delivered.join("\n");
+  expect(notices).toContain("old: capture_hidden_window\n  new: capture_hidden_window, protected_video");
+  expect(notices).toContain("old: capture_hidden_window, protected_video\n  new: capture_hidden_window");
+});
+
+it("does not repeat an Account #1 config Alert after a baseline write fails", async () => {
+  const event = {} as ScheduledController;
+  await worker.scheduled(event, testEnv);
+  sent.length = 0;
+  const changed = { ...testEnv, DASHBOARD_ONLY_SIGNALS: "capture_hidden_window" };
+
+  await env.DB.prepare(`
+    CREATE TRIGGER fixture_reject_config_write
+    BEFORE UPDATE ON config_baseline
+    WHEN OLD.account_id = 1
+    BEGIN
+      SELECT RAISE(ABORT, 'fixture baseline write failure');
+    END
+  `).run();
+
+  try {
+    await worker.scheduled(event, changed).catch(() => undefined);
+  } finally {
+    await env.DB.prepare("DROP TRIGGER fixture_reject_config_write").run();
+  }
+
+  await worker.scheduled(event, changed);
+  expect(sent.filter(({ subject, to }) =>
+    subject.includes("(server config)") && to.includes(FIRST_PARTNER)
+  )).toHaveLength(1);
+});
+
 it("rolls Account #2 Heartbeats into Dashboard Coverage", async () => {
   await env.DB.prepare(`INSERT INTO heartbeats
     (account_id, mac_name, serial, uptime_seconds, received_at, monitors_json, active_detections_json)
@@ -378,6 +395,40 @@ it("records an unexplained Heartbeat Gap for Account #2", async () => {
   expect(await (await request(dashboard, undefined, cookie)).text()).toContain("No Heartbeats from Jamie Mac");
 });
 
+it("sends a later Account #1 Heartbeat Gap Alert after email recovers", async () => {
+  await env.DB.prepare(`
+    INSERT INTO heartbeats
+      (account_id, mac_name, serial, uptime_seconds, received_at, monitors_json, active_detections_json)
+    VALUES (1, 'Mac A', 'A', 3600, ?, '{}', '[]'),
+           (1, 'Mac B', 'B', 3600, ?, '{}', '[]')
+  `).bind(NOW_SEC - 900, NOW_SEC - 900).run();
+
+  let nowMs = NOW.getTime() + 60_000;
+  let providerAvailable = false;
+  const delivered: EmailMessage[] = [];
+  const retryWorker = createWorker({
+    clock: { now: () => new Date(nowMs) },
+    onionooFetcher: async () => JSON.stringify({ relays: [] }),
+    mailSender: {
+      async send(message) {
+        if (!providerAvailable) throw new Error("temporary mail outage");
+        delivered.push(message);
+      },
+    },
+  });
+
+  const event = {} as ScheduledController;
+  const gapEmailEnv = { ...testEnv, DASHBOARD_ONLY_SIGNALS: "" };
+  await retryWorker.scheduled(event, gapEmailEnv).catch(() => undefined);
+
+  providerAvailable = true;
+  nowMs += 60_000;
+  await retryWorker.scheduled(event, gapEmailEnv);
+  expect(delivered.map(({ subject }) => subject)).toContain(
+    "Accountability check-in needed (Mac B)"
+  );
+});
+
 it("records gaps across Accounts within the Workers Free D1 query budget", async () => {
   const clock = { now: () => new Date(NOW.getTime() + 60_000) };
   await env.DB.prepare(
@@ -387,22 +438,31 @@ it("records gaps across Accounts within the Workers Free D1 query budget", async
      FROM json_each(?)`
   ).bind(NOW_SEC - 900, JSON.stringify(Array.from({ length: 20 }, (_, index) => index))).run();
 
-  const budget = countD1Queries(env.DB);
+  const budget = meterD1(env.DB);
   const budgetWorker = createWorker({
     clock,
     onionooFetcher: async () => JSON.stringify({ relays: [] }),
-    mailSender: { async send() {} },
+    mailSender: { async send(message) { sent.push(message); } },
   });
 
   await budgetWorker.scheduled({} as ScheduledController, {
     ...testEnv,
     DB: budget.db,
-    DASHBOARD_ONLY_SIGNALS: "heartbeat_gap",
+    DASHBOARD_ONLY_SIGNALS: "",
   });
 
   const gaps = await env.DB.prepare("SELECT COUNT(*) AS count FROM gap_state").first<number>("count");
   expect(gaps).toBe(20);
   expect(budget.calls).toBeLessThanOrEqual(50);
+  const alerts = sent.filter(({ subject }) => subject.startsWith("Accountability check-in needed (Mac "));
+  expect(alerts).toHaveLength(20);
+  for (let index = 0; index < 20; index++) {
+    expect(alerts).toContainEqual(expect.objectContaining({
+      subject: `Accountability check-in needed (Mac ${index})`,
+      to: [index % 2 === 0 ? FIRST_PARTNER : SECOND_PARTNER],
+      cc: [index % 2 === 0 ? FIRST_USER : SECOND_USER],
+    }));
+  }
 });
 
 it("allows recovery from a used sign-in link while signed into another Account", async () => {
@@ -426,7 +486,7 @@ it("rolls up two Accounts within the Free-plan D1 query limit", async () => {
     FROM accounts CROSS JOIN json_each(?)`)
     .bind(nowSec, JSON.stringify(Array.from({ length: 30 }, (_, hour) => hour))).run();
 
-  const budget = countD1Queries(env.DB);
+  const budget = meterD1(env.DB);
   const hourlyWorker = createWorker({
     clock: { now: () => date },
     mailSender: { async send(message) { sent.push(message); } },

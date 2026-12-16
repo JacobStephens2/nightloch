@@ -1,7 +1,7 @@
 import { FIRST_ACCOUNT_ID, monitoredUserEmail, normalizeEmail } from "./accounts";
 import { sha256Hex } from "./crypto";
 import { dashboardOnlySignals } from "./delivery";
-import { MailSenderForAccount } from "./email";
+import { EMAIL_DELIVERY_LEASE_SECONDS, MailSenderForAccount } from "./email";
 import {
   EPISODE_CLOSE_THRESHOLD_SECONDS,
   Env,
@@ -104,6 +104,7 @@ export async function checkConfigChanges(
   }>();
   const [hmac, resend] = await Promise.all([summarizeSecret(env.HMAC_SECRET), summarizeSecret(env.RESEND_API_KEY)]);
   const dashboardOnly = dashboardOnlySignals(env);
+  const updates: D1PreparedStatement[] = [];
 
   for (const account of accounts) {
     const id = account.id;
@@ -123,28 +124,59 @@ export async function checkConfigChanges(
     const configHash = await sha256Hex(snapshotJson);
     if (account.config_hash === configHash) continue;
 
+    // Advance the baseline and queue its notification atomically, before any external delivery.
+    updates.push(db.prepare(
+      `INSERT INTO config_baseline (account_id, config_hash, snapshot_json, updated_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT(account_id) DO UPDATE SET config_hash = excluded.config_hash,
+         snapshot_json = excluded.snapshot_json, updated_at = excluded.updated_at
+       WHERE config_baseline.config_hash = ?`
+    ).bind(id, configHash, snapshotJson, nowSec, account.config_hash));
+
     if (account.snapshot_json) {
       const prev = JSON.parse(account.snapshot_json) as ConfigSnapshot;
       const changes = diffConfigs(prev, snapshot);
       const recipients = Array.from(new Set([...prev.partnerEmails, ...snapshot.partnerEmails])).sort();
       if (changes.length > 0 && recipients.length > 0) {
-        try {
-          await mailSenderFor(id).sendToRecipients(
-            recipients,
-            "Accountability check-in needed (server config)",
-            "Nightloch server configuration changed:\n\n" + changes.join("\n")
-          );
-        } catch (err) {
-          console.error("could not send config-change Alert", err);
-          continue;
-        }
+        const body = "Nightloch server configuration changed:\n\n" + changes.join("\n");
+        // Only queue a transition if the preceding upsert advanced the baseline.
+        updates.push(db.prepare(
+          `INSERT INTO config_alerts (account_id, recipients_json, body, email_retry_at)
+           SELECT ?, ?, ?, ? WHERE changes() > 0`
+        ).bind(id, JSON.stringify(recipients), body, nowSec));
       }
     }
-    // A failed delivery leaves just this Account's previous baseline available for retry.
-    await db.prepare(
-      `INSERT INTO config_baseline (account_id, config_hash, snapshot_json, updated_at) VALUES (?, ?, ?, ?)
-       ON CONFLICT(account_id) DO UPDATE SET config_hash = excluded.config_hash,
-         snapshot_json = excluded.snapshot_json, updated_at = excluded.updated_at`
-    ).bind(id, configHash, snapshotJson, nowSec).run();
   }
+  if (updates.length > 0) await db.batch(updates);
+
+  // Keep each Account's transitions in order and leave D1 capacity for the other scheduled work.
+  const leasedUntil = nowSec + EMAIL_DELIVERY_LEASE_SECONDS;
+  const { results: pending } = await db.prepare(
+    `UPDATE config_alerts SET email_retry_at = ?
+     WHERE id IN (
+       SELECT alert.id FROM config_alerts alert
+       WHERE alert.email_retry_at <= ? AND NOT EXISTS (
+         SELECT 1 FROM config_alerts older WHERE older.account_id = alert.account_id AND older.id < alert.id
+       )
+       ORDER BY alert.email_retry_at, alert.id LIMIT 4
+     )
+     RETURNING id, account_id, recipients_json, body`
+  ).bind(leasedUntil, nowSec).all<{ id: number; account_id: number; recipients_json: string; body: string }>();
+
+  const completed: D1PreparedStatement[] = [];
+  for (const alert of pending) {
+    try {
+      await mailSenderFor(alert.account_id).sendToRecipients(
+        JSON.parse(alert.recipients_json) as string[],
+        "Accountability check-in needed (server config)",
+        alert.body
+      );
+      completed.push(db.prepare("DELETE FROM config_alerts WHERE id = ? AND email_retry_at = ?").bind(alert.id, leasedUntil));
+    } catch (err) {
+      console.error("could not send config-change Alert", err);
+      completed.push(db.prepare(
+        "UPDATE config_alerts SET email_retry_at = ? WHERE id = ? AND email_retry_at = ?"
+      ).bind(nowSec, alert.id, leasedUntil));
+    }
+  }
+  if (completed.length > 0) await db.batch(completed);
 }

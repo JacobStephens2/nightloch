@@ -9,6 +9,7 @@ import { signPayload } from "../src/hmac";
 import { escapeHtml } from "../src/html";
 import { BLIND_SPOTS, Clock, EmailMessage, Env, MailSender } from "../src/types";
 import { createWorker } from "../src/worker";
+import { meterD1 } from "./meter-d1";
 
 const DASHBOARD_ONLY = "capture_hidden_window,protected_video";
 const T0 = Math.floor(new Date(detectionCaptureHidden.timestamp).getTime() / 1000);
@@ -748,31 +749,6 @@ describe("D1 rows read by the cron", () => {
     await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
   });
 
-  /** Counts rows read. `first()` hides them, so it goes through `all()`. */
-  function countingDb(): { db: D1Database; rows: () => number } {
-    let rows = 0;
-    const wrap = (stmt: D1PreparedStatement): D1PreparedStatement =>
-      ({
-        bind: (...values: unknown[]) => wrap(stmt.bind(...values)),
-        run: async () => {
-          const result = await stmt.run();
-          rows += result.meta.rows_read;
-          return result;
-        },
-        all: async () => {
-          const result = await stmt.all();
-          rows += result.meta.rows_read;
-          return result;
-        },
-        first: async () => {
-          const result = await stmt.all();
-          rows += result.meta.rows_read;
-          return result.results[0] ?? null;
-        },
-      }) as unknown as D1PreparedStatement;
-    return { db: { prepare: (sql: string) => wrap(env.DB.prepare(sql)) } as unknown as D1Database, rows: () => rows };
-  }
-
   it("stays far below the free tier's 5 million a day with 14 days of Heartbeats", async () => {
     await env.DB.exec(
       "DELETE FROM partners; DELETE FROM heartbeats; DELETE FROM episodes; DELETE FROM config_baseline; DELETE FROM monitor_states; DELETE FROM gap_state; DELETE FROM power_notices; DELETE FROM coverage_rollups; DELETE FROM tor_relay_state;"
@@ -798,9 +774,9 @@ describe("D1 rows read by the cron", () => {
     const clock = new FakeClock(now);
     const worker = createWorker({ clock, mailSender: new FakeMailSender(), onionooFetcher: async () => JSON.stringify({ relays: [] }) });
     const tick = async () => {
-      const counter = countingDb();
+      const counter = meterD1(env.DB);
       await worker.scheduled({} as ScheduledController, makeWorkerEnv({ DB: counter.db }));
-      return counter.rows();
+      return counter.rows;
     };
     await tick();
     const minute = await tick();

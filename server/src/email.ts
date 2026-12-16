@@ -3,6 +3,7 @@ import { RecordingMailSender } from "./emailHistory";
 import { Clock, DetectionPayload, EmailMessage, Env, MailSender } from "./types";
 
 export const DEFAULT_FROM_EMAIL = "alerts@nightloch.com";
+export const EMAIL_DELIVERY_LEASE_SECONDS = 5 * 60;
 
 export class ResendMailSender implements MailSender {
   private readonly apiKey: string;

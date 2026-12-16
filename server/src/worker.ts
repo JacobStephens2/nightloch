@@ -1,4 +1,4 @@
-import { FIRST_ACCOUNT_ID } from "./accounts";
+import { AccountMac, FIRST_ACCOUNT_ID } from "./accounts";
 import { checkConfigChanges } from "./config";
 import { pruneAuth } from "./auth";
 import { pruneEmailHistory } from "./emailHistory";
@@ -14,7 +14,7 @@ import {
   recordLateSighting,
   recordSighting,
 } from "./episodes";
-import { explainGap, openHeartbeatGaps, recordGap, sendGapAlert, storeOfflinePeriods } from "./gaps";
+import { checkHeartbeatGaps, explainGap, recordGap, sendGapAlert, storeOfflinePeriods } from "./gaps";
 import { Interval } from "./intervals";
 import { verifySignedRequest } from "./hmac";
 import { defaultOnionooFetcher, getRelayStateForAgent, refreshTorRelays } from "./onionoo";
@@ -61,7 +61,7 @@ function formatGapDuration(seconds: number): string {
 /** The Mac's latest power state since its last Heartbeat. The next Heartbeat clears it. */
 async function setPowerNotice(
   db: D1Database,
-  macName: string,
+  { accountId, macName }: AccountMac,
   kind: NoticePayload["noticeType"] | "wake",
   nowSec: number
 ): Promise<void> {
@@ -70,11 +70,11 @@ async function setPowerNotice(
       `INSERT INTO power_notices (account_id, mac_name, kind, received_at) VALUES (?, ?, ?, ?)
        ON CONFLICT(account_id, mac_name) DO UPDATE SET kind = excluded.kind, received_at = excluded.received_at`
     )
-    .bind(FIRST_ACCOUNT_ID, macName, kind, nowSec)
+    .bind(accountId, macName, kind, nowSec)
     .run();
 }
 
-async function uninstalledSince(db: D1Database, accountId: number, macName: string, sinceSec: number): Promise<boolean> {
+async function uninstalledSince(db: D1Database, { accountId, macName }: AccountMac, sinceSec: number): Promise<boolean> {
   const row = await db
     .prepare("SELECT 1 FROM uninstall_state WHERE account_id = ? AND mac_name = ? AND uninstalled_at >= ?")
     .bind(accountId, macName, sinceSec)
@@ -87,22 +87,22 @@ async function uninstalledSince(db: D1Database, accountId: number, macName: stri
  * The wake report settles it. If a Heartbeat comes first, nothing ever confirmed the notice.
  * Returns when the silence began, or null if there's nothing to record.
  */
-async function unconfirmedSilence(db: D1Database, macName: string, nowSec: number): Promise<number | null> {
+async function unconfirmedSilence(db: D1Database, mac: AccountMac, nowSec: number): Promise<number | null> {
   const notice = await db
     .prepare("SELECT kind FROM power_notices WHERE account_id = ? AND mac_name = ? AND kind != 'wake'")
-    .bind(FIRST_ACCOUNT_ID, macName)
+    .bind(mac.accountId, mac.macName)
     .first();
   if (!notice) {
     return null;
   }
   const last = await db
     .prepare("SELECT MAX(received_at) AS at FROM heartbeats WHERE account_id = ? AND mac_name = ?")
-    .bind(FIRST_ACCOUNT_ID, macName)
+    .bind(mac.accountId, mac.macName)
     .first<{ at: number | null }>();
   if (!last?.at || nowSec - last.at <= HEARTBEAT_GAP_THRESHOLD_SECONDS) {
     return null;
   }
-  return (await uninstalledSince(db, FIRST_ACCOUNT_ID, macName, last.at)) ? null : last.at;
+  return (await uninstalledSince(db, mac, last.at)) ? null : last.at;
 }
 
 export function createWorker(overrides: WorkerOverrides = {}) {
@@ -146,7 +146,9 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         return jsonResponse({ error: auth.reason }, 401);
       }
 
-      const mailSender = getMailSender(env, FIRST_ACCOUNT_ID);
+      // The shared signing key belongs to the original Account.
+      const accountId = FIRST_ACCOUNT_ID;
+      const mailSender = getMailSender(env, accountId);
 
       if (url.pathname === "/v1/heartbeat") {
         let payload: HeartbeatPayload;
@@ -158,15 +160,16 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         if (payload.kind !== "heartbeat" || !payload.macName || !payload.serial) {
           return jsonResponse({ error: "Invalid heartbeat payload" }, 400);
         }
+        const mac = { accountId, macName: payload.macName };
 
         const existingGap = await env.DB.prepare(
           "SELECT alert_sent_at, gap_started_at FROM gap_state WHERE account_id = ? AND mac_name = ?"
         )
-          .bind(FIRST_ACCOUNT_ID, payload.macName)
+          .bind(accountId, payload.macName)
           .first<{ alert_sent_at: number | null; gap_started_at: number | null }>();
         const unconfirmedSince = existingGap?.alert_sent_at
           ? null
-          : await unconfirmedSilence(env.DB, payload.macName, nowSec);
+          : await unconfirmedSilence(env.DB, mac, nowSec);
 
         await env.DB.prepare(
           `INSERT INTO heartbeats
@@ -174,7 +177,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
         )
           .bind(
-            FIRST_ACCOUNT_ID,
+            accountId,
             payload.macName,
             payload.serial,
             payload.uptimeSeconds,
@@ -186,22 +189,22 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           .run();
 
         await env.DB.prepare("DELETE FROM uninstall_state WHERE account_id = ? AND mac_name = ?")
-          .bind(FIRST_ACCOUNT_ID, payload.macName)
+          .bind(accountId, payload.macName)
           .run();
         await env.DB.prepare("DELETE FROM power_notices WHERE account_id = ? AND mac_name = ?")
-          .bind(FIRST_ACCOUNT_ID, payload.macName)
+          .bind(accountId, payload.macName)
           .run();
 
         if (existingGap?.alert_sent_at) {
           const gapStart = existingGap.gap_started_at ?? existingGap.alert_sent_at;
           const durationSec = Math.max(0, nowSec - gapStart);
           await env.DB.prepare("DELETE FROM gap_state WHERE account_id = ? AND mac_name = ?")
-            .bind(FIRST_ACCOUNT_ID, payload.macName)
+            .bind(accountId, payload.macName)
             .run();
-          const explanation = await explainGap(env.DB, payload.macName, [gapStart, nowSec], []);
+          const explanation = await explainGap(env.DB, mac, [gapStart, nowSec], []);
           await recordGap(
             env,
-            payload.macName,
+            mac,
             [gapStart, nowSec],
             "Heartbeats stopped without a sleep notice",
             explanation
@@ -217,7 +220,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
 
         if (unconfirmedSince !== null) {
           const detail = "The Mac said it was going to sleep or shutting down, but its power log never confirmed it";
-          await recordGap(env, payload.macName, [unconfirmedSince, nowSec], detail);
+          await recordGap(env, mac, [unconfirmedSince, nowSec], detail);
           await sendGapAlert(
             env,
             mailSender,
@@ -229,14 +232,14 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         const transitions = await processMonitorTransitions(
           env.DB,
           nowSec,
-          payload.macName,
+          mac,
           payload.monitors
         );
         for (const t of transitions) {
           const signal = isNightlochHealth(t.monitorKey) ? "nightloch_health" : "monitor_down";
           // EverAccountable and SIP always email (ADR 0004).
           const delivery = signal === "monitor_down" ? "email" : deliveryFor(env, signal);
-          await recordHealthTransition(env.DB, nowSec, payload.macName, t, signal, delivery);
+          await recordHealthTransition(env.DB, nowSec, mac, t, signal, delivery);
           if (delivery === "dashboard") {
             continue;
           }
@@ -251,7 +254,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           const { opened } = await recordSighting(
             env.DB,
             nowSec,
-            payload.macName,
+            mac,
             det.signal,
             det.subject,
             null,
@@ -295,9 +298,10 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         const seenAt = Math.max(seen, nowSec - LATE_DETECTION_MAX_AGE_SECONDS);
         const detail = payload.detail ?? null;
         const { macName, signal, subject } = payload;
+        const mac = { accountId, macName };
         const { opened } = late
-          ? await recordLateSighting(env.DB, nowSec, seenAt, macName, signal, subject, detail, delivery)
-          : await recordSighting(env.DB, nowSec, macName, signal, subject, detail, delivery);
+          ? await recordLateSighting(env.DB, nowSec, seenAt, mac, signal, subject, detail, delivery)
+          : await recordSighting(env.DB, nowSec, mac, signal, subject, detail, delivery);
         if (opened && delivery === "email") {
           await sendAlertEmail(
             mailSender,
@@ -320,7 +324,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           return jsonResponse({ error: "Invalid notice payload" }, 400);
         }
 
-        await setPowerNotice(env.DB, payload.macName, payload.noticeType, nowSec);
+        await setPowerNotice(env.DB, { accountId, macName: payload.macName }, payload.noticeType, nowSec);
 
         return jsonResponse({ ok: true });
       }
@@ -333,7 +337,8 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         } catch {
           return jsonResponse({ error: "Invalid JSON" }, 400);
         }
-        if (payload.kind !== "offline" || !payload.macName || !(await storeOfflinePeriods(env.DB, payload, nowSec))) {
+        if (payload.kind !== "offline" || !payload.macName ||
+          !(await storeOfflinePeriods(env.DB, { accountId, macName: payload.macName }, payload, nowSec))) {
           return jsonResponse({ error: "Invalid offline payload" }, 400);
         }
         return jsonResponse({ ok: true });
@@ -349,11 +354,12 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         if (payload.kind !== "wake" || !payload.macName || !Array.isArray(payload.powerEvents)) {
           return jsonResponse({ error: "Invalid wake payload" }, 400);
         }
+        const mac = { accountId, macName: payload.macName };
 
         const lastHb = await env.DB.prepare(
           "SELECT MAX(received_at) AS last_received_at FROM heartbeats WHERE account_id = ? AND mac_name = ?"
         )
-          .bind(FIRST_ACCOUNT_ID, payload.macName)
+          .bind(accountId, payload.macName)
           .first<{ last_received_at: number | null }>();
 
         const gapStart = lastHb?.last_received_at ?? nowSec;
@@ -362,15 +368,15 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         let covered = true;
         if (
           gapDuration > HEARTBEAT_GAP_THRESHOLD_SECONDS &&
-          !(await uninstalledSince(env.DB, FIRST_ACCOUNT_ID, payload.macName, gapStart))
+          !(await uninstalledSince(env.DB, mac, gapStart))
         ) {
           const gap: Interval = [gapStart, nowSec];
-          const explanation = await explainGap(env.DB, payload.macName, gap, payload.powerEvents);
+          const explanation = await explainGap(env.DB, mac, gap, payload.powerEvents);
           covered = explanation.kind !== "unexplained";
           if (explanation.kind === "sleep") {
-            await addCoverage(env.DB, payload.macName, [gap], "explained_sleep_minutes");
+            await addCoverage(env.DB, mac, [gap], "explained_sleep_minutes");
           } else {
-            await recordGap(env, payload.macName, gap, "Not covered by the Mac's power log", explanation);
+            await recordGap(env, mac, gap, "Not covered by the Mac's power log", explanation);
           }
           if (!covered) {
             await sendGapAlert(
@@ -384,9 +390,9 @@ export function createWorker(overrides: WorkerOverrides = {}) {
 
         // The silence up to now is settled, so any new gap counts from this wake.
         // Without this, a cron run before the next Heartbeat sees the whole sleep as a gap.
-        await setPowerNotice(env.DB, payload.macName, "wake", nowSec);
+        await setPowerNotice(env.DB, mac, "wake", nowSec);
         await env.DB.prepare("DELETE FROM gap_state WHERE account_id = ? AND mac_name = ?")
-          .bind(FIRST_ACCOUNT_ID, payload.macName)
+          .bind(accountId, payload.macName)
           .run();
 
         return jsonResponse({ ok: true, covered });
@@ -402,24 +408,25 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         if (payload.kind !== "uninstalling" || !payload.macName) {
           return jsonResponse({ error: "Invalid uninstalling payload" }, 400);
         }
+        const mac = { accountId, macName: payload.macName };
 
         await env.DB.prepare(
           `INSERT INTO uninstall_state (account_id, mac_name, uninstalled_at) VALUES (?, ?, ?)
            ON CONFLICT(account_id, mac_name) DO UPDATE SET uninstalled_at = excluded.uninstalled_at`
         )
-          .bind(FIRST_ACCOUNT_ID, payload.macName, nowSec)
+          .bind(accountId, payload.macName, nowSec)
           .run();
 
         const openGap = await env.DB.prepare(
           "SELECT gap_started_at FROM gap_state WHERE account_id = ? AND mac_name = ? AND gap_started_at IS NOT NULL"
         )
-          .bind(FIRST_ACCOUNT_ID, payload.macName)
+          .bind(accountId, payload.macName)
           .first<{ gap_started_at: number }>();
         await env.DB.prepare("DELETE FROM gap_state WHERE account_id = ? AND mac_name = ?")
-          .bind(FIRST_ACCOUNT_ID, payload.macName)
+          .bind(accountId, payload.macName)
           .run();
         if (openGap) {
-          await recordGap(env, payload.macName, [openGap.gap_started_at, nowSec], "Heartbeats stopped, then Nightloch was uninstalled");
+          await recordGap(env, mac, [openGap.gap_started_at, nowSec], "Heartbeats stopped, then Nightloch was uninstalled");
         }
 
         await sendAlertEmail(
@@ -446,19 +453,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       await closeStaleEpisodes(env.DB, nowSec);
 
       // 3. Check Heartbeat Gaps (> 10 minutes since last heartbeat per Mac)
-      for (const row of await openHeartbeatGaps(env.DB, nowSec)) {
-        const minutesSilent = Math.floor((nowSec - row.gap_started_at) / 60);
-        try {
-          await sendGapAlert(
-            env,
-            mailSenderFor(row.account_id),
-            row.mac_name,
-            `Nightloch has not received a Heartbeat from ${row.mac_name} for ${minutesSilent} minutes.`
-          );
-        } catch (err) {
-          console.error("could not send Heartbeat Gap Alert", err);
-        }
-      }
+      await checkHeartbeatGaps(env, mailSenderFor, nowSec);
 
       // 4. Refresh Tor relay list hourly from Onionoo
       await refreshTorRelays(env.DB, nowSec, getFetcher());

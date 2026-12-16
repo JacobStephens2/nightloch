@@ -1,4 +1,4 @@
-import { accountPath, FIRST_ACCOUNT_ID } from "./accounts";
+import { AccountMac, accountPath } from "./accounts";
 import { DASHBOARD_URL, Delivery } from "./delivery";
 import { AccountMailSender, MailSenderForAccount } from "./email";
 import { Interval } from "./intervals";
@@ -13,7 +13,7 @@ export type CoverageBucket =
 /** Rounds to minutes once per hour, so many short intervals don't add up to too much. */
 export async function addCoverage(
   db: D1Database,
-  macName: string,
+  { accountId, macName }: AccountMac,
   intervals: Interval[],
   bucket: CoverageBucket
 ): Promise<void> {
@@ -36,7 +36,7 @@ export async function addCoverage(
          ON CONFLICT(account_id, mac_name, hour_start) DO UPDATE SET
            ${bucket} = MIN(60, coverage_rollups.${bucket} + excluded.${bucket})`
       )
-      .bind(FIRST_ACCOUNT_ID, macName, hourStart, minutes)
+      .bind(accountId, macName, hourStart, minutes)
       .run();
   }
 }
@@ -93,8 +93,9 @@ export const REPORT_HISTORY_DAYS = 365;
 export async function rollupAndPrune(db: D1Database, nowSec: number): Promise<void> {
   const heartbeatCutoff = nowSec - HEARTBEAT_RETENTION_DAYS * 86_400;
   const windowStart = Math.floor((nowSec - ROLLUP_WINDOW_SECONDS) / 3600) * 3600;
-  await db
-    .prepare(
+  const historyCutoff = nowSec - REPORT_HISTORY_DAYS * 86_400;
+  await db.batch([
+    db.prepare(
       `INSERT INTO coverage_rollups (account_id, mac_name, hour_start, awake_minutes)
        SELECT account_id, mac_name,
               CAST(received_at / 3600 AS INTEGER) * 3600 AS hour_start,
@@ -105,20 +106,13 @@ export async function rollupAndPrune(db: D1Database, nowSec: number): Promise<vo
        ON CONFLICT(account_id, mac_name, hour_start) DO UPDATE SET
          awake_minutes = excluded.awake_minutes
        WHERE excluded.awake_minutes > coverage_rollups.awake_minutes`
-    )
-    .bind(windowStart, heartbeatCutoff)
-    .run();
-
-  await db.prepare("DELETE FROM heartbeats WHERE received_at < ?").bind(heartbeatCutoff).run();
-  await db.prepare("DELETE FROM offline_periods WHERE ended_at < ?").bind(heartbeatCutoff).run();
-
-  const historyCutoff = nowSec - REPORT_HISTORY_DAYS * 86_400;
-  await db.prepare("DELETE FROM coverage_rollups WHERE hour_start < ?").bind(historyCutoff).run();
-  await db
-    .prepare("DELETE FROM episodes WHERE ended_at IS NOT NULL AND ended_at < ?")
-    .bind(historyCutoff)
-    .run();
-  await db.prepare("DELETE FROM monitor_states WHERE changed_at < ?").bind(historyCutoff).run();
+    ).bind(windowStart, heartbeatCutoff),
+    db.prepare("DELETE FROM heartbeats WHERE received_at < ?").bind(heartbeatCutoff),
+    db.prepare("DELETE FROM offline_periods WHERE ended_at < ?").bind(heartbeatCutoff),
+    db.prepare("DELETE FROM coverage_rollups WHERE hour_start < ?").bind(historyCutoff),
+    db.prepare("DELETE FROM episodes WHERE ended_at IS NOT NULL AND ended_at < ?").bind(historyCutoff),
+    db.prepare("DELETE FROM monitor_states WHERE changed_at < ?").bind(historyCutoff),
+  ]);
 }
 
 export function getNewYorkTimeParts(date: Date): {

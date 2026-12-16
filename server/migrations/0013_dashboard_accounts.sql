@@ -20,6 +20,7 @@ CREATE TABLE gap_state_by_account (
   mac_name TEXT NOT NULL,
   alert_sent_at INTEGER,
   gap_started_at INTEGER,
+  email_retry_at INTEGER,
   account_id INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (account_id, mac_name)
 );
@@ -115,6 +116,18 @@ INSERT INTO config_baseline_by_account (account_id, config_hash, snapshot_json, 
 DROP TABLE config_baseline;
 ALTER TABLE config_baseline_by_account RENAME TO config_baseline;
 
+CREATE TABLE config_alerts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  recipients_json TEXT NOT NULL,
+  body TEXT NOT NULL,
+  email_retry_at INTEGER NOT NULL
+);
+CREATE INDEX config_alerts_account_order ON config_alerts (account_id, id);
+
+DROP INDEX idx_heartbeats_mac_received;
+DROP INDEX idx_episodes_open;
+DROP INDEX invitations_email;
 CREATE INDEX heartbeats_account_mac_received ON heartbeats (account_id, mac_name, received_at DESC);
 CREATE INDEX episodes_account_open ON episodes (account_id, mac_name, signal, subject, ended_at);
 CREATE INDEX episodes_account_ended ON episodes (account_id, ended_at, last_seen_at);
