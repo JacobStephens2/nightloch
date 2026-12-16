@@ -93,7 +93,9 @@ describe("Seam A: Nightloch Worker + D1", () => {
         "DELETE FROM config_baseline;",
         "DELETE FROM coverage_rollups;",
         "DELETE FROM report_state;",
+        "DELETE FROM mac_departures;",
         "DELETE FROM macs WHERE id <> 'legacy';",
+        "INSERT OR IGNORE INTO macs (id, account_id) VALUES ('legacy', 1);",
         "DELETE FROM accounts WHERE id <> 1;",
       ].join(" ")
     );
@@ -820,6 +822,16 @@ describe("Seam A: Nightloch Worker + D1", () => {
          SELECT ?, ?, ?, ?, 3600, ? - i * 3600, '{}', '[]' FROM hours`
       ).bind(macId, accountId, `Mac ${accountId}`, `serial-${accountId}`, sunday - 30).run();
     }
+    await env.DB.prepare(
+      `WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 20)
+       INSERT INTO mac_departures (id, mac_id, account_id, mac_label, ends_at, outcome, start_notified, notice_retry_at)
+       SELECT 'queued-' || i, 'other-mac', 2, 'Mac 2', ?, 'cancelled', 1, ? FROM n`
+    ).bind(sunday - 60, sunday).run();
+    await env.DB.prepare(
+      `WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 20)
+       INSERT INTO gap_state (mac_id, account_id, mac_name, alert_sent_at, gap_started_at, email_retry_at, departure_ended_at)
+       SELECT 'departed-' || i, 2, 'Departed Mac ' || i, ?, ?, ?, ? FROM n`
+    ).bind(sunday - 1200, sunday - 1800, sunday, sunday - 300).run();
     let queries = 0;
     const counted = async <T>(call: () => T) => {
       if (++queries > 50) throw new Error("D1 Free query limit exceeded");
@@ -852,10 +864,103 @@ describe("Seam A: Nightloch Worker + D1", () => {
       },
     });
     await expect(worker.scheduled({} as ScheduledController, makeWorkerEnv({ DB: db }))).resolves.toBeUndefined();
+    expect(mail.sent.filter((message) => message.subject === "Nightloch: Mac Departure")).toHaveLength(2);
+    expect(mail.sent.filter((message) => message.text.includes("before the Mac completed its Departure"))).toHaveLength(1);
+    expect(queries).toBeLessThanOrEqual(50);
     expect(mail.sent.filter((message) => message.subject.startsWith("Weekly Accountability Report")).map(({ to, cc }) => [to, cc])).toEqual([
       [["partner@example.com"], [env.MONITORED_USER_EMAIL]],
       [["other-partner@example.com"], ["other-user@example.com"]],
     ]);
+  });
+
+  it("keeps a wake-explained gap from becoming an unexplained Episode during Departure completion", async () => {
+    const deadline = Date.parse("2026-12-16T01:11:00Z") / 1000;
+    const lastHeartbeat = deadline - 20 * 60;
+    const clock = new FakeClock(lastHeartbeat);
+    const worker = createWorker({
+      clock,
+      mailSender: new FakeMailSender(),
+      onionooFetcher: async () => '{"relays":[]}',
+    });
+    const workerEnv = makeWorkerEnv({ DASHBOARD_ONLY_SIGNALS: "heartbeat_gap" });
+    const cron = {} as ScheduledController;
+    const iso = (sec: number) => new Date(sec * 1000).toISOString();
+
+    const heartbeat = { ...heartbeatContract, timestamp: iso(lastHeartbeat) };
+    expect((await signedPost(worker, "/v1/heartbeat", heartbeat, lastHeartbeat)).status).toBe(200);
+    await env.DB.prepare(
+      "INSERT INTO mac_departures (id, mac_id, account_id, mac_label, ends_at, start_notified) " +
+      "VALUES ('departing', 'legacy', 1, 'MacBook-Pro', ?, 1)"
+    ).bind(deadline).run();
+    clock.setEpochSeconds(deadline - 60);
+    await worker.scheduled(cron, workerEnv);
+
+    let pauseWake!: () => void;
+    const beforePowerNotice = new Promise<void>((resolve) => { pauseWake = resolve; });
+    let releaseWake!: () => void;
+    const resumeWake = new Promise<void>((resolve) => { releaseWake = resolve; });
+    const powerNotices = new WeakMap<D1PreparedStatement, D1PreparedStatement>();
+    const wakeDb = new Proxy(env.DB, {
+      get(target, property) {
+        if (property === "prepare") {
+          return (sql: string) => {
+            const statement = target.prepare(sql);
+            if (!sql.includes("INSERT INTO power_notices")) return statement;
+            return {
+              bind(...values: unknown[]) {
+                const bound = statement.bind(...values);
+                const paused = {
+                  async run() {
+                    pauseWake();
+                    await resumeWake;
+                    return bound.run();
+                  },
+                } as D1PreparedStatement;
+                powerNotices.set(paused, bound);
+                return paused;
+              },
+            };
+          };
+        }
+        if (property === "batch") {
+          return async (statements: D1PreparedStatement[]) => {
+            const result = await target.batch(statements.map((statement) => powerNotices.get(statement) ?? statement));
+            if (statements.some((statement) => powerNotices.has(statement))) {
+              pauseWake();
+              await resumeWake;
+            }
+            return result;
+          };
+        }
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    clock.setEpochSeconds(deadline - 1);
+    const wake = signedPost(worker, "/v1/wake", {
+      ...wakeContract,
+      timestamp: iso(deadline - 1),
+      powerEvents: [
+        { kind: "sleep", timestamp: iso(lastHeartbeat) },
+        { kind: "wake", timestamp: iso(deadline - 1) },
+      ],
+    }, deadline - 1, env.HMAC_SECRET, { ...workerEnv, DB: wakeDb });
+    try {
+      await Promise.race([beforePowerNotice, wake]);
+      clock.setEpochSeconds(deadline);
+      await worker.scheduled(cron, workerEnv);
+    } finally {
+      releaseWake();
+    }
+
+    const response = await wake;
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ covered: true });
+    const unexplained = await env.DB.prepare(
+      "SELECT COUNT(*) AS count FROM episodes WHERE mac_id = 'legacy' AND signal = 'heartbeat_gap' AND explained = 0"
+    ).first<number>("count");
+    expect(unexplained).toBe(0);
   });
 
   it("sends one weekly Report while scheduled calls overlap", async () => {

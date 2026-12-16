@@ -3,6 +3,7 @@ import { accountPath, FIRST_ACCOUNT_ID } from "./accounts";
 import { ACCESS_REQUESTS_PATH, authLanding, AuthDeps, currentViewer, DashboardViewer, handleAuth, handleLoginRequest, handleLogout, isOperator, loginForm, OPERATOR_AUTH_PATH, OPERATOR_LOGIN_PATH, OPERATOR_MACS_PATH, SIGN_IN_FORM_PATH, signInPath } from "./auth";
 import { handleOperatorAccessRequests } from "./accessRequests";
 import { Delivery, dashboardOnlySignals, SIGNAL_LABELS } from "./delivery";
+import { cancelMacDeparture, deliverDepartureNotices, departureEndTime, startMacDeparture } from "./departures";
 import { renderEmailHistory } from "./emailHistory";
 import { createEnrollmentCode } from "./enrollment";
 import { MONITOR_LABELS } from "./episodes";
@@ -12,6 +13,7 @@ import { handleAcceptInvitation, handleInvite, invitationLanding, renderPartners
 import { MacSupportDetails, macSupportDetails } from "./macs";
 import { latestReleaseVersion } from "./releases";
 import { coverageBetween, formatDurationMinutes } from "./report";
+import { formatEastern } from "./time";
 import { Env, EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, MonitorSnapshot } from "./types";
 
 const EPISODE_WINDOW_DAYS = 14;
@@ -56,10 +58,6 @@ interface MacRow {
   mac_name: string;
   received_at: number;
   monitors_json: string;
-}
-
-function formatEastern(epochSec: number, options: Intl.DateTimeFormatOptions): string {
-  return new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", ...options }).format(new Date(epochSec * 1000));
 }
 
 const DAY: Intl.DateTimeFormatOptions = { month: "short", day: "numeric" };
@@ -217,7 +215,54 @@ function renderFalseAlarms(episodes: EpisodeRow[], showMac: boolean): string {
 ${sections}`;
 }
 
-function renderMacs(viewer: DashboardViewer, macs: MacSupportDetails[], code?: string): string {
+const DEPARTURE_PATH = "/dashboard/departure";
+
+function departureForm(mac: MacSupportDetails, action: "confirm" | "start" | "cancel"): string {
+  const label = { confirm: "Remove Mac", start: "Start Departure", cancel: "Cancel Departure" }[action];
+  const departureId = action === "cancel" ? mac.departure?.id : undefined;
+  return `<form class="inline" method="post" action="${accountPath(mac.account_id, DEPARTURE_PATH)}">
+<input type="hidden" name="macId" value="${escapeHtml(mac.mac_id)}">
+${departureId ? `<input type="hidden" name="departureId" value="${escapeHtml(departureId)}">` : ""}
+<button type="submit" name="action" value="${action}">${label}</button></form>`;
+}
+
+async function handleMacDeparture(request: Request, env: Env, viewer: DashboardViewer, deps: AuthDeps): Promise<Response> {
+  const { accountId } = viewer;
+  const dashboardPath = accountPath(accountId, "/dashboard");
+  const back = `<p><a href="${dashboardPath}">Back to the Dashboard</a></p>`;
+  if (!viewer.isMonitoredUser) {
+    return htmlPage("Mac Departure", `<h1>Only the Monitored User can manage a Mac Departure</h1>${back}`, 403);
+  }
+
+  const form = await request.formData();
+  const action = form.get("action");
+  const macId = form.get("macId");
+  if (typeof macId !== "string" || (action !== "confirm" && action !== "start" && action !== "cancel")) {
+    return htmlPage("Mac Departure", `<h1>Invalid Departure request</h1>${back}`, 400);
+  }
+  if (action === "cancel") {
+    const id = form.get("departureId");
+    if (typeof id === "string" && await cancelMacDeparture(env.DB, accountId, macId, id, deps.nowSec)) {
+      await deliverDepartureNotices(env.DB, deps.mailSenderFor, deps.nowSec, id);
+    }
+    return redirect(dashboardPath);
+  }
+  const mac = (await macSupportDetails(env.DB, accountId)).find((candidate) => candidate.mac_id === macId);
+  if (!mac) return htmlPage("Mac Departure", `<h1>Mac unavailable</h1>${back}`, 404);
+  if (mac.departure) return redirect(dashboardPath);
+
+  if (action === "confirm") {
+    return htmlPage("Remove Mac", `<h1>Remove ${escapeHtml(mac.mac_label)}?</h1>
+<p>This starts a 7-day Departure and emails your Partners. The Mac keeps reporting and Alerts continue during the Departure. You can cancel from the Dashboard before the 7 days end.</p>
+${departureForm(mac, "start")}${back}`);
+  }
+
+  const id = await startMacDeparture(env.DB, accountId, macId, mac.mac_label, deps.nowSec);
+  if (id) await deliverDepartureNotices(env.DB, deps.mailSenderFor, deps.nowSec, id);
+  return redirect(dashboardPath);
+}
+
+function renderMacs(viewer: DashboardViewer, macs: MacSupportDetails[], nowSec: number, code?: string): string {
   const { accountId } = viewer;
   const byAddedDate = [...macs].sort((left, right) =>
     (left.added_at ?? 0) - (right.added_at ?? 0) || left.mac_id.localeCompare(right.mac_id)
@@ -227,14 +272,27 @@ function renderMacs(viewer: DashboardViewer, macs: MacSupportDetails[], code?: s
     const added = date === null
       ? `<span class="muted">Unknown</span>`
       : `${mac.added_at === null ? "Recorded by " : ""}<time datetime="${new Date(date * 1000).toISOString()}">${formatEastern(date, { ...DAY, year: "numeric" })}</time>`;
-    return `<tr><td>${escapeHtml(mac.mac_label)}</td><td>${added}</td></tr>`;
+    const { departure } = mac;
+    let status = "";
+    if (departure) {
+      const { endsAt } = departure;
+      status = endsAt === null
+        ? "<br>Departure requested. Waiting to email Partners."
+        : `<br>Departure ends <time datetime="${new Date(endsAt * 1000).toISOString()}">${escapeHtml(departureEndTime(endsAt))}</time>`;
+    }
+    let action = "";
+    if (viewer.isMonitoredUser) {
+      if (departure === null) action = departureForm(mac, "confirm");
+      else if (departure.endsAt === null || departure.endsAt > nowSec) action = departureForm(mac, "cancel");
+    }
+    return `<tr><td>${escapeHtml(mac.mac_label)}${status}</td><td>${added}</td>${viewer.isMonitoredUser ? `<td>${action}</td>` : ""}</tr>`;
   }).join("");
   const form = viewer.isMonitoredUser
     ? `<form method="post" action="${accountPath(accountId, "/dashboard/enrollment-code")}"><button type="submit">Generate Enrollment Code</button></form>`
     : "";
   return `<section aria-labelledby="macs-heading">
 <h2 id="macs-heading">Macs</h2>
-<table><tr><th>Mac</th><th>Added</th></tr>${rows || '<tr><td colspan="2" class="muted">No Macs yet.</td></tr>'}</table>
+<table><tr><th>Mac</th><th>Added</th>${viewer.isMonitoredUser ? "<th>Actions</th>" : ""}</tr>${rows || `<tr><td colspan="${viewer.isMonitoredUser ? 3 : 2}" class="muted">No Macs yet.</td></tr>`}</table>
 ${code ? `<p>Enter this Enrollment Code in the installer on your Mac. The code works once and expires in 24 hours.</p><pre>${escapeHtml(code)}</pre>` : ""}
 ${form}
 </section>`;
@@ -252,7 +310,8 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
   ).bind(accountId).all<MacRow>();
 
   const { results: gaps } = await env.DB.prepare(
-    "SELECT mac_name, gap_started_at, alert_sent_at FROM gap_state WHERE account_id = ? AND alert_sent_at IS NOT NULL"
+    `SELECT mac_name, gap_started_at, alert_sent_at FROM gap_state
+     WHERE account_id = ? AND alert_sent_at IS NOT NULL AND departure_ended_at IS NULL`
   ).bind(accountId).all<{ mac_name: string; gap_started_at: number | null; alert_sent_at: number }>();
 
   const { results: uninstalls } = await env.DB.prepare(
@@ -351,7 +410,7 @@ ${talked.length > 0 ? `<details><summary>Talked about <span class="tag">${talked
 ${other.length > 0 ? `<h2>Other detections</h2>\n${renderEpisodes(other, showMac)}` : ""}
 <h2>Coverage</h2>
 <table><tr><th>Mac</th><th>Last Heartbeat</th><th>Last ${COVERAGE_WINDOW_DAYS} days</th><th>Checks</th></tr>${macRows || `<tr><td colspan="4" class="muted">No Heartbeats yet.</td></tr>`}</table>
-${renderMacs(viewer, supportMacs, enrollmentCode)}
+${renderMacs(viewer, supportMacs, nowSec, enrollmentCode)}
 ${await renderPartners(env, viewer, nowSec)}
 ${renderFalseAlarms(falseAlarms, showMac)}
 ${deliveryNote(env)}
@@ -414,6 +473,7 @@ async function routeDashboardRequest(request: Request, env: Env, deps: AuthDeps)
     case "/dashboard":
     case "/dashboard/emails":
     case "/dashboard/talked":
+    case DEPARTURE_PATH:
     case "/dashboard/enrollment-code":
     case "/dashboard/invite": {
       const read = path === "/dashboard" || path === "/dashboard/emails";
@@ -423,6 +483,7 @@ async function routeDashboardRequest(request: Request, env: Env, deps: AuthDeps)
       if (path === "/dashboard") return renderDashboard(env, viewer, deps.nowSec);
       if (path === "/dashboard/emails") return renderEmailHistory(env.DB, accountId, formatEasternDateTime);
       if (path === "/dashboard/talked") return markTalked(request, env, viewer, deps.nowSec);
+      if (path === DEPARTURE_PATH) return handleMacDeparture(request, env, viewer, deps);
       if (path === "/dashboard/enrollment-code") {
         const back = `<a href="${accountPath(accountId, "/dashboard")}">Back to the dashboard</a>.`;
         if (!viewer.isMonitoredUser) {

@@ -13,12 +13,14 @@ export type CoverageBucket =
   | "unexplained_gap_minutes";
 
 /** Rounds to minutes once per hour, so many short intervals don't add up to too much. */
-export async function addCoverage(
+export function prepareCoverage(
   db: D1Database,
   mac: Mac,
   intervals: Interval[],
-  bucket: CoverageBucket
-): Promise<void> {
+  bucket: CoverageBucket,
+  // Fixed predicate from the Gap recorder. It reuses ?1 (the Mac id) and is never caller input.
+  extraPredicate = ""
+): D1PreparedStatement[] {
   const secondsByHour = new Map<number, number>();
   for (const [start, end] of intervals) {
     let cursor = start;
@@ -29,18 +31,15 @@ export async function addCoverage(
       cursor = sliceEnd;
     }
   }
-  for (const [hourStart, seconds] of secondsByHour) {
-    const minutes = Math.max(1, Math.round(seconds / 60));
-    await db
-      .prepare(
-        `INSERT INTO coverage_rollups (mac_id, account_id, mac_name, hour_start, ${bucket})
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(mac_id, hour_start) DO UPDATE SET
-           ${bucket} = MIN(60, coverage_rollups.${bucket} + excluded.${bucket})`
-      )
-      .bind(mac.mac_id, mac.account_id, mac.mac_name, hourStart, minutes)
-      .run();
-  }
+  if (secondsByHour.size === 0) return [];
+  const hours = Array.from(secondsByHour, ([hourStart, seconds]) => [hourStart, Math.max(1, Math.round(seconds / 60))]);
+  return [db.prepare(
+    `INSERT INTO coverage_rollups (mac_id, account_id, mac_name, hour_start, ${bucket})
+     SELECT ?1, ?2, ?3, json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?4)
+     WHERE EXISTS (SELECT 1 FROM macs WHERE id = ?1)${extraPredicate}
+     ON CONFLICT(mac_id, hour_start) DO UPDATE SET
+       ${bucket} = MIN(60, coverage_rollups.${bucket} + excluded.${bucket})`
+  ).bind(mac.mac_id, mac.account_id, mac.mac_name, JSON.stringify(hours))];
 }
 
 export interface Coverage {
@@ -52,7 +51,7 @@ export interface Coverage {
   gap_m: number;
 }
 
-/** Coverage per Mac. Includes Heartbeat Gaps still open, which aren't in the rollups yet. */
+/** Coverage per Mac, including Heartbeat Gaps outside the rollups. */
 export async function coverageBetween(db: D1Database, accountId: number, startSec: number, endSec: number): Promise<Coverage[]> {
   const { results: rows } = await db
     .prepare(
@@ -67,13 +66,15 @@ export async function coverageBetween(db: D1Database, accountId: number, startSe
     )
     .bind(accountId, Math.floor(startSec / 3600) * 3600, endSec)
     .all<Coverage>();
-  const { results: openGaps } = await db
-    .prepare("SELECT mac_id, mac_name, gap_started_at FROM gap_state WHERE account_id = ? AND gap_started_at IS NOT NULL")
-    .bind(accountId)
-    .all<{ mac_id: string; mac_name: string; gap_started_at: number }>();
+  const { results: gaps } = await db.prepare(
+    `SELECT mac_id, mac_name, gap_started_at, departure_ended_at FROM gap_state
+     WHERE account_id = ? AND gap_started_at IS NOT NULL AND (departure_ended_at IS NULL OR departure_ended_at > ?)`
+  ).bind(accountId, startSec)
+    .all<{ mac_id: string; mac_name: string; gap_started_at: number; departure_ended_at: number | null }>();
 
-  for (const gap of openGaps) {
-    const minutes = Math.max(0, Math.round((endSec - Math.max(gap.gap_started_at, startSec)) / 60));
+  for (const gap of gaps) {
+    const end = Math.min(endSec, gap.departure_ended_at ?? endSec);
+    const minutes = Math.max(0, Math.round((end - Math.max(gap.gap_started_at, startSec)) / 60));
     const row = rows.find((r) => r.mac_id === gap.mac_id);
     if (row) {
       row.gap_m += minutes;
