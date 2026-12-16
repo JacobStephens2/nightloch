@@ -5,7 +5,7 @@ import { Env } from "./types";
 
 const DEPARTURE_SECONDS = 7 * 86_400;
 // Leave room in the scheduled invocation for routine Alerts and Reports.
-const NOTICE_BATCH_SIZE = 4;
+const NOTICE_BATCH_SIZE = 2;
 
 interface DepartureNotice {
   id: string;
@@ -108,7 +108,7 @@ export async function deliverDepartureNotices(
     }
 
     if (phase === "started") {
-      // A cancel or completion that arrived during delivery still needs its own notice.
+      // A cancellation that arrived during delivery still needs its own notice.
       await db.prepare(
         `UPDATE mac_departures SET start_notified = 1, ends_at = ?,
          notice_retry_at = CASE WHEN outcome IS NULL THEN NULL ELSE ? END

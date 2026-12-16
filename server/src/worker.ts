@@ -17,13 +17,13 @@ import {
   recordLateSighting,
   recordSighting,
 } from "./episodes";
-import { deliverHeartbeatGapAlerts, explainGap, openHeartbeatGaps, recordGap, sendGapAlert, storeOfflinePeriods } from "./gaps";
+import { deliverHeartbeatGapAlerts, explainGap, openHeartbeatGaps, prepareGapRecord, recordGap, sendGapAlert, storeOfflinePeriods } from "./gaps";
 import { recordHeartbeat } from "./heartbeats";
 import { Interval } from "./intervals";
 import { authenticateMac, Mac } from "./macs";
 import { defaultOnionooFetcher, getRelayStateForAgent, refreshTorRelays } from "./onionoo";
 import { refreshLatestRelease, RELEASE_REFRESH_CRON } from "./releases";
-import { addCoverage, rollupAndPrune, sendWeeklyReports } from "./report";
+import { prepareCoverage, rollupAndPrune, sendWeeklyReports } from "./report";
 import {
   Clock,
   DetectionPayload,
@@ -67,19 +67,19 @@ function formatGapDuration(seconds: number): string {
 }
 
 /** The Mac's latest power state since its last Heartbeat. The next Heartbeat clears it. */
-async function setPowerNotice(
+function preparePowerNotice(
   db: D1Database,
   mac: Mac,
   kind: NoticePayload["noticeType"] | "wake",
   nowSec: number
-): Promise<void> {
-  await db
+): D1PreparedStatement {
+  return db
     .prepare(
-      `INSERT INTO power_notices (mac_id, account_id, mac_name, kind, received_at) VALUES (?, ?, ?, ?, ?)
+      `INSERT INTO power_notices (mac_id, account_id, mac_name, kind, received_at)
+       SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM macs WHERE id = ?1)
        ON CONFLICT(mac_id) DO UPDATE SET mac_name = excluded.mac_name, kind = excluded.kind, received_at = excluded.received_at`
     )
-    .bind(mac.mac_id, mac.account_id, mac.mac_name, kind, nowSec)
-    .run();
+    .bind(mac.mac_id, mac.account_id, mac.mac_name, kind, nowSec);
 }
 
 async function uninstalledSince(db: D1Database, macId: string, sinceSec: number): Promise<boolean> {
@@ -310,7 +310,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           return jsonResponse({ error: "Invalid notice payload" }, 400);
         }
 
-        await setPowerNotice(env.DB, mac, payload.noticeType, nowSec);
+        await preparePowerNotice(env.DB, mac, payload.noticeType, nowSec).run();
 
         return jsonResponse({ ok: true });
       }
@@ -337,6 +337,12 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         const gapStart = lastHb?.last_received_at ?? nowSec;
         const gapDuration = Math.max(0, nowSec - gapStart);
 
+        // Publish the wake, clear the live Gap and save its explanation together. Completion
+        // can then close only a Gap that is still open when it revokes the Mac.
+        const settled = [
+          preparePowerNotice(env.DB, mac, "wake", nowSec),
+          env.DB.prepare("DELETE FROM gap_state WHERE mac_id = ? AND departure_ended_at IS NULL").bind(mac.mac_id),
+        ];
         let covered = true;
         if (
           gapDuration > HEARTBEAT_GAP_THRESHOLD_SECONDS &&
@@ -346,26 +352,21 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           const explanation = await explainGap(env.DB, mac.mac_id, gap, payload.powerEvents);
           covered = explanation.kind !== "unexplained";
           if (explanation.kind === "sleep") {
-            await addCoverage(env.DB, mac, [gap], "explained_sleep_minutes");
+            settled.push(...prepareCoverage(env.DB, mac, [gap], "explained_sleep_minutes"));
           } else {
-            await recordGap(env, mac, gap, "Not covered by the Mac's power log", explanation);
-          }
-          if (!covered) {
-            await sendGapAlert(
-              env,
-              mailSender,
-              mac.mac_name,
-              `Nightloch detected an unexplained Heartbeat Gap on ${payload.macName} (${formatGapDuration(gapDuration)}) not covered by the Mac's power log.`
-            );
+            settled.push(...prepareGapRecord(env, mac, gap, "Not covered by the Mac's power log", explanation));
           }
         }
 
-        // The silence up to now is settled, so any new gap counts from this wake.
-        // Without this, a cron run before the next Heartbeat sees the whole sleep as a gap.
-        await setPowerNotice(env.DB, mac, "wake", nowSec);
-        await env.DB.prepare("DELETE FROM gap_state WHERE mac_id = ? AND departure_ended_at IS NULL")
-          .bind(mac.mac_id)
-          .run();
+        const [notice] = await env.DB.batch(settled);
+        if (!covered && notice.meta.changes === 1) {
+          await sendGapAlert(
+            env,
+            mailSender,
+            mac.mac_name,
+            `Nightloch detected an unexplained Heartbeat Gap on ${payload.macName} (${formatGapDuration(gapDuration)}) not covered by the Mac's power log.`
+          );
+        }
 
         return jsonResponse({ ok: true, covered });
       }
@@ -430,7 +431,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       } catch (err) {
         console.error("could not complete Mac Departures", err);
       }
-      await deliverHeartbeatGapAlerts(env, mailSenderFor, nowSec);
+      await deliverHeartbeatGapAlerts(env, mailSenderFor, nowSec, "current");
 
       // 4. Refresh Tor relay list hourly from Onionoo
       await refreshTorRelays(env.DB, nowSec, getFetcher());
@@ -447,6 +448,11 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       // 6. Send the Sunday 8pm ET Report
       await sendWeeklyReports(env.DB, mailSenderFor, nowDate);
 
+      try {
+        await deliverHeartbeatGapAlerts(env, mailSenderFor, nowSec, "departed");
+      } catch (err) {
+        console.error("could not process departed Mac Heartbeat Gap Alerts", err);
+      }
       try {
         await deliverDepartureNotices(env.DB, mailSenderFor, nowSec);
       } catch (err) {

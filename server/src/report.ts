@@ -13,12 +13,12 @@ export type CoverageBucket =
   | "unexplained_gap_minutes";
 
 /** Rounds to minutes once per hour, so many short intervals don't add up to too much. */
-export async function addCoverage(
+export function prepareCoverage(
   db: D1Database,
   mac: Mac,
   intervals: Interval[],
   bucket: CoverageBucket
-): Promise<void> {
+): D1PreparedStatement[] {
   const secondsByHour = new Map<number, number>();
   for (const [start, end] of intervals) {
     let cursor = start;
@@ -29,18 +29,15 @@ export async function addCoverage(
       cursor = sliceEnd;
     }
   }
-  for (const [hourStart, seconds] of secondsByHour) {
-    const minutes = Math.max(1, Math.round(seconds / 60));
-    await db
-      .prepare(
-        `INSERT INTO coverage_rollups (mac_id, account_id, mac_name, hour_start, ${bucket})
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(mac_id, hour_start) DO UPDATE SET
-           ${bucket} = MIN(60, coverage_rollups.${bucket} + excluded.${bucket})`
-      )
-      .bind(mac.mac_id, mac.account_id, mac.mac_name, hourStart, minutes)
-      .run();
-  }
+  if (secondsByHour.size === 0) return [];
+  const hours = Array.from(secondsByHour, ([hourStart, seconds]) => [hourStart, Math.max(1, Math.round(seconds / 60))]);
+  return [db.prepare(
+    `INSERT INTO coverage_rollups (mac_id, account_id, mac_name, hour_start, ${bucket})
+     SELECT ?1, ?2, ?3, json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?4)
+     WHERE EXISTS (SELECT 1 FROM macs WHERE id = ?1)
+     ON CONFLICT(mac_id, hour_start) DO UPDATE SET
+       ${bucket} = MIN(60, coverage_rollups.${bucket} + excluded.${bucket})`
+  ).bind(mac.mac_id, mac.account_id, mac.mac_name, JSON.stringify(hours))];
 }
 
 export interface Coverage {

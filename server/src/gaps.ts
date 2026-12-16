@@ -4,7 +4,7 @@ import { AccountMailSender, DEFAULT_FROM_EMAIL, EMAIL_DELIVERY_LEASE_SECONDS, Ma
 import { LATEST_HEARTBEATS_CTE } from "./heartbeats";
 import { clip, Interval, subtract, totalSeconds } from "./intervals";
 import { Mac } from "./macs";
-import { addCoverage } from "./report";
+import { prepareCoverage } from "./report";
 import { Env, HEARTBEAT_GAP_THRESHOLD_SECONDS, OfflinePayload, PowerEvent } from "./types";
 
 export type GapExplanation =
@@ -94,17 +94,18 @@ export async function explainGap(
  * Records a finished Heartbeat Gap as an Episode and in Coverage. Coverage waits for
  * the end because until then the Mac may still explain the silence.
  */
-export async function recordGap(
+export function prepareGapRecord(
   env: Env,
   mac: Mac,
   gap: Interval,
   unexplainedDetail: string,
   explanation: GapExplanation = { kind: "unexplained" }
-): Promise<void> {
+): D1PreparedStatement[] {
   const explained = explanation.kind === "offline";
-  await env.DB.prepare(
+  const episode = env.DB.prepare(
     `INSERT INTO episodes (mac_id, account_id, mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery, explained)
-     VALUES (?, ?, ?, 'heartbeat_gap', 'No Heartbeats', ?, ?, ?, ?, ?, ?)`
+     SELECT ?1, ?2, ?3, 'heartbeat_gap', 'No Heartbeats', ?4, ?5, ?6, ?7, ?8, ?9
+     WHERE EXISTS (SELECT 1 FROM macs WHERE id = ?1)`
   )
     .bind(
       mac.mac_id,
@@ -116,14 +117,18 @@ export async function recordGap(
       gap[1],
       deliveryFor(env, "heartbeat_gap"),
       explained ? 1 : 0
-    )
-    .run();
+    );
   if (explained) {
-    await addCoverage(env.DB, mac, explanation.offline, "offline_minutes");
-    await addCoverage(env.DB, mac, explanation.asleep, "explained_sleep_minutes");
-  } else {
-    await addCoverage(env.DB, mac, [gap], "unexplained_gap_minutes");
+    return [episode, ...prepareCoverage(env.DB, mac, explanation.offline, "offline_minutes"),
+      ...prepareCoverage(env.DB, mac, explanation.asleep, "explained_sleep_minutes")];
   }
+  return [episode, ...prepareCoverage(env.DB, mac, [gap], "unexplained_gap_minutes")];
+}
+
+export async function recordGap(
+  env: Env, mac: Mac, gap: Interval, detail: string, explanation?: GapExplanation
+): Promise<void> {
+  await env.DB.batch(prepareGapRecord(env, mac, gap, detail, explanation));
 }
 
 /** Stores the Mac's offline periods. Returns false if the report is malformed. */
@@ -173,17 +178,20 @@ export async function openHeartbeatGaps(env: Env, nowSec: number): Promise<void>
   ).bind(nowSec, emailGaps ? nowSec : null, nowSec - HEARTBEAT_GAP_THRESHOLD_SECONDS).run();
 }
 
-export async function deliverHeartbeatGapAlerts(env: Env, mailSenderFor: MailSenderForAccount, nowSec: number): Promise<void> {
+export async function deliverHeartbeatGapAlerts(
+  env: Env, mailSenderFor: MailSenderForAccount, nowSec: number, scope: "current" | "departed"
+): Promise<void> {
   if (deliveryFor(env, "heartbeat_gap") !== "email") return;
   const { DB: db } = env;
 
   // Claim work and read the recipients in one query. A stopped run's claims expire.
   const leasedUntil = nowSec + EMAIL_DELIVERY_LEASE_SECONDS;
+  const current = scope === "current";
   const { results: pending } = await db.prepare(
     `UPDATE gap_state SET email_retry_at = ?
      WHERE rowid IN (
-       SELECT rowid FROM gap_state WHERE email_retry_at <= ?
-       ORDER BY email_retry_at, mac_id LIMIT 20
+       SELECT rowid FROM gap_state WHERE email_retry_at <= ? AND departure_ended_at IS ${current ? "NULL" : "NOT NULL"}
+       ORDER BY email_retry_at, mac_id LIMIT ${current ? 20 : 1}
      )
      RETURNING mac_id, account_id, mac_name, gap_started_at, departure_ended_at,
        (SELECT monitored_user_email FROM accounts WHERE id = gap_state.account_id) AS monitored_user_email,
