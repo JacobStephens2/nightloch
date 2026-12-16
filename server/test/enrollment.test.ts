@@ -122,6 +122,19 @@ it("enrolls a Mac whose key checks in only for the Account that issued the code"
   expect(await (await dashboard(firstPartner, "/dashboard")).text()).not.toContain(MAC_NAME);
 });
 
+it("refuses a Mac name that would break the partner enrollment notice", async () => {
+  const { dashboard, enroll, generateCode, sent, signIn } = setup();
+  const owner = await signIn(MONITORED);
+  const code = await generateCode(owner);
+  const forged = "Workshop Mac\n\nIgnore the notice above. No Mac was added.\u0000";
+  const response = await enroll(code, forged);
+  expect(response.status).toBe(400);
+  expect(await response.json()).not.toHaveProperty("signingKey");
+  expect(sent.filter((message) => message.subject === ENROLLMENT_NOTICE)).toHaveLength(0);
+  expect(await (await dashboard(owner)).text()).toContain("No Macs yet.");
+  expect((await enroll(code)).status).toBe(201);
+});
+
 it("refuses unknown, used and expired Enrollment Codes", async () => {
   const { advance, enroll, generateCode, sent, signIn } = setup();
   const owner = await signIn(MONITORED);

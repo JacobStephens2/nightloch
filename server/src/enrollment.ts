@@ -6,6 +6,9 @@ const CODE_TTL_SECONDS = 24 * 60 * 60;
 const CLAIM_LEASE_SECONDS = 60 * 60;
 const MAX_MAC_NAME_LENGTH = 128;
 const MAX_NOTIFICATION_ROUNDS = 3;
+// The name is placed inside the partner notice. Control characters would start a new
+// line or cut the sentence off, so a Mac could be added behind a contradictory message.
+const MAC_NAME_CONTROL = /[\u0000-\u001f\u007f\u2028\u2029]/;
 
 export async function createEnrollmentCode(db: D1Database, accountId: number, nowSec: number): Promise<string | null> {
   const code = randomToken();
@@ -39,7 +42,7 @@ export async function handleEnrollment(
   const code = typeof payload?.code === "string" ? payload.code.trim() : "";
   const macName = typeof payload?.macName === "string" ? payload.macName.trim() : "";
   if (!TOKEN_PATTERN.test(code)) return invalid();
-  if (!macName || macName.length > MAX_MAC_NAME_LENGTH) {
+  if (!macName || macName.length > MAX_MAC_NAME_LENGTH || MAC_NAME_CONTROL.test(macName)) {
     return enrollmentResponse({ error: `Give the Mac a name (up to ${MAX_MAC_NAME_LENGTH} characters).` }, 400);
   }
 
