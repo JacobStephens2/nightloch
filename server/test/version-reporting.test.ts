@@ -74,11 +74,17 @@ beforeAll(async () => {
   ]);
 });
 
-beforeEach(() => {
+beforeEach(async () => {
   now = START;
   releaseTag = "v1.10.0";
   releaseStatus = 200;
   sent.length = 0;
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM heartbeats"),
+    env.DB.prepare("DELETE FROM latest_release"),
+    env.DB.prepare("UPDATE macs SET last_heartbeat_at = NULL, last_heartbeat_mac_name = NULL, agent_version = NULL"),
+    env.DB.prepare("UPDATE macs SET account_id = 2 WHERE id = 'jamie'"),
+  ]);
 });
 
 it("gives only the Operator each registered Mac's latest Heartbeat and version", async () => {
@@ -99,9 +105,9 @@ it("gives only the Operator each registered Mac's latest Heartbeat and version",
   const response = await request(SUPPORT, undefined, operatorCookie);
   expect(response.status).toBe(200);
   const page = await response.text();
-  expect(page).toMatch(/Alex Mac.*Dec 15, 1:01 PM EST.*1\.1\.0/);
-  expect(page).toMatch(/Jamie &lt;Mac&gt;.*Dec 15, 1:01 PM EST.*2\.0\.0/);
-  expect(page).toMatch(/unseen.*No Heartbeats yet.*Unknown/);
+  expect(page).toMatch(/Alex Mac.*Dec 15, 2026, 1:01 PM EST.*1\.1\.0/);
+  expect(page).toMatch(/Jamie &lt;Mac&gt;.*Dec 15, 2026, 1:01 PM EST.*2\.0\.0/);
+  expect(page).toMatch(/unseen.*Last Heartbeat unavailable.*Unknown/);
   expect(page).not.toMatch(/1\.0\.0|Private Episode|Private Report Subject|Private Email Body|C02NIGHTLOCH1|jamie@example\.com/);
 
   for (const email of [null, env.MONITORED_USER_EMAIL, SECOND_USER, PARTNER]) {
@@ -115,7 +121,7 @@ it("gives only the Operator each registered Mac's latest Heartbeat and version",
   now = START + 15 * 86_400;
   await worker.scheduled({ cron: "* * * * *" } as ScheduledController, testEnv);
   expect(await request(SUPPORT, undefined, operatorCookie).then((res) => res.text()))
-    .toMatch(/Alex Mac.*Dec 15, 1:01 PM EST.*1\.1\.0/);
+    .toMatch(/Alex Mac.*Dec 15, 2026, 1:01 PM EST.*1\.1\.0/);
 });
 
 it("shows Update available only for older versions on the signed-in Account's Dashboard", async () => {
@@ -154,4 +160,40 @@ it("shows Update available only for older versions on the signed-in Account's Da
   releaseStatus = 503;
   await expect(worker.scheduled({ cron: "0 * * * *" } as ScheduledController, testEnv)).rejects.toThrow("HTTP 503");
   expect(await firstDashboard()).toContain("Update available");
+});
+
+it("shows the year of a long-silent Mac's last Heartbeat", async () => {
+  await heartbeat("legacy", "Alex Mac", "1.0.0");
+  now += 365 * 86_400;
+  const cookie = await signIn(OPERATOR, "/operator");
+  const page = await request(SUPPORT, undefined, cookie).then((res) => res.text());
+  expect(page).toMatch(/Alex Mac[^\n]*Dec 15[^\n]*2026/);
+});
+
+it("identifies the outdated Mac when two Macs share a name", async () => {
+  await env.DB.prepare("UPDATE macs SET account_id = 1 WHERE id = 'jamie'").run();
+  await heartbeat("legacy", "MacBook Pro", "1.0.0");
+  await heartbeat("jamie", "MacBook Pro", "1.10.0");
+  await worker.scheduled({ cron: "0 * * * *" } as ScheduledController, testEnv);
+  const cookie = await signIn(env.MONITORED_USER_EMAIL);
+  const page = await request("/dashboard", undefined, cookie).then((res) => res.text());
+  const coverageTable = page.split("<h2>Coverage</h2>")[1].split("</table>")[0];
+  const macLabels = [...coverageTable.matchAll(/<tr><td>(.*?)<\/td>/g)].map((row) => row[1]);
+  const noticeLabel = /<p class="note">(.*?): Update available/.exec(page)?.[1];
+  expect(macLabels).toHaveLength(2);
+  expect(macLabels.filter((label) => label === noticeLabel)).toHaveLength(1);
+});
+
+it("distinguishes last Heartbeats a year apart on the Operator support page", async () => {
+  now = Date.parse("2025-12-15T18:00:00Z") / 1000;
+  await heartbeat("jamie", "Jamie Mac", "1.1.0");
+  now = START;
+  await heartbeat("legacy", "Alex Mac", "1.1.0");
+  const cookie = await signIn(OPERATOR, "/operator");
+  const page = await request(SUPPORT, undefined, cookie).then(res => res.text());
+  const older = page.match(/Jamie Mac<\/td><td>(.*?)<\/td>/)?.[1];
+  const newer = page.match(/Alex Mac<\/td><td>(.*?)<\/td>/)?.[1];
+  expect(older).toBeDefined();
+  expect(newer).toBeDefined();
+  expect(older).not.toEqual(newer);
 });

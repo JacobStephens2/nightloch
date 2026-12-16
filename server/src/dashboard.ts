@@ -8,7 +8,7 @@ import { MONITOR_LABELS } from "./episodes";
 import { LATEST_HEARTBEATS_CTE } from "./heartbeats";
 import { escapeHtml, htmlPage, redirect } from "./html";
 import { handleAcceptInvitation, handleInvite, invitationLanding, renderPartners } from "./invitations";
-import { macSupportDetails } from "./macs";
+import { MacSupportDetails, macSupportDetails } from "./macs";
 import { latestReleaseVersion } from "./releases";
 import { coverageBetween, formatDurationMinutes } from "./report";
 import { Env, EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, MonitorSnapshot } from "./types";
@@ -70,10 +70,12 @@ function formatEasternDateTime(epochSec: number): string {
 
 async function renderOperatorMacs(request: Request, env: Env, nowSec: number): Promise<Response> {
   if (!(await isOperator(request, env, nowSec))) return redirect(OPERATOR_LOGIN_PATH);
-  const macs = await macSupportDetails(env.DB);
+  const macs = await macSupportDetails(env.DB, "all");
   const rows = macs.map((mac) => {
-    const lastHeartbeat = mac.last_heartbeat_at === null ? "No Heartbeats yet" : formatEasternDateTime(mac.last_heartbeat_at);
-    return `<tr><td>Account ${mac.account_id}</td><td>${escapeHtml(mac.mac_name)}</td><td>${escapeHtml(lastHeartbeat)}</td><td>${escapeHtml(mac.agent_version ?? "Unknown")}</td></tr>`;
+    const lastHeartbeat = mac.last_heartbeat_at === null
+      ? "Last Heartbeat unavailable"
+      : formatEastern(mac.last_heartbeat_at, { ...DAY, year: "numeric", ...TIME, timeZoneName: "short" });
+    return `<tr><td>Account ${mac.account_id}</td><td>${escapeHtml(mac.mac_label)}</td><td>${escapeHtml(lastHeartbeat)}</td><td>${escapeHtml(mac.agent_version ?? "Unknown")}</td></tr>`;
   }).join("\n");
   return htmlPage("Mac support", `<h1>Mac support</h1>
 <p><a href="${ACCESS_REQUESTS_PATH}">Access Requests</a></p>
@@ -82,13 +84,11 @@ async function renderOperatorMacs(request: Request, env: Env, nowSec: number): P
 ${rows || '<tr><td colspan="4" class="muted">No registered Macs.</td></tr>'}</table>`);
 }
 
-async function renderUpdateNotices(db: D1Database, accountId: number): Promise<string> {
-  const latest = await latestReleaseVersion(db);
+function renderUpdateNotices(macs: MacSupportDetails[], latest: string | null): string {
   if (!latest) return "";
-  const macs = await macSupportDetails(db, accountId);
   return macs
     .filter((mac) => mac.agent_version !== null && lt(mac.agent_version, latest))
-    .map((mac) => `<p class="note">${escapeHtml(mac.mac_name)}: Update available (Nightloch ${escapeHtml(latest)}).</p>`)
+    .map((mac) => `<p class="note">${escapeHtml(mac.mac_label)}: Update available (Nightloch ${escapeHtml(latest)}).</p>`)
     .join("\n");
 }
 
@@ -218,6 +218,9 @@ ${sections}`;
 
 async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number): Promise<Response> {
   const { accountId } = viewer;
+  const supportMacs = await macSupportDetails(env.DB, accountId);
+  const macLabels = new Map(supportMacs.filter((mac) => mac.last_heartbeat_at !== null)
+    .map((mac) => [mac.mac_id, mac.mac_label]));
   const { results: macs } = await env.DB.prepare(
     `${LATEST_HEARTBEATS_CTE}
      SELECT mac_id, mac_name, received_at, monitors_json
@@ -307,7 +310,7 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
       const time = c
         ? `Awake about ${hours(c.awake_m)}<br>Asleep or off ${hours(c.sleep_m)}<br>${c.offline_m > 0 ? `Offline ${hours(c.offline_m)}<br>` : ""}<span class="${c.gap_m > 0 ? "bad" : "ok"}">Unexplained ${hours(c.gap_m)}</span>`
         : "";
-      return `<tr><td>${escapeHtml(m.mac_name)}</td><td>${escapeHtml(formatEasternDateTime(m.received_at))}<br><span class="muted">${escapeHtml(state)}</span></td><td>${time}</td><td>${renderChecks(parseMonitors(m.monitors_json), lostFor(m.mac_id))}</td></tr>`;
+      return `<tr><td>${escapeHtml(macLabels.get(m.mac_id) ?? m.mac_name)}</td><td>${escapeHtml(formatEasternDateTime(m.received_at))}<br><span class="muted">${escapeHtml(state)}</span></td><td>${time}</td><td>${renderChecks(parseMonitors(m.monitors_json), lostFor(m.mac_id))}</td></tr>`;
     })
     .join("");
 
@@ -317,7 +320,7 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
 <p>Monitored User: ${escapeHtml(viewer.monitoredUserEmail || "Address unavailable")}</p>
 <form method="post" action="${accountPath(accountId, "/logout")}" class="muted">Signed in as ${escapeHtml(viewer.email)} · <a href="${accountPath(accountId, "/dashboard/emails")}">Emails sent</a> · <a href="${SIGN_IN_FORM_PATH}">Request another sign-in link</a> · <button type="submit">Sign out</button></form>
 <div class="note">${headline}</div>
-${await renderUpdateNotices(env.DB, accountId)}
+${renderUpdateNotices(supportMacs, await latestReleaseVersion(env.DB))}
 <h2>Needs a conversation (last ${EPISODE_WINDOW_DAYS} days)</h2>
 ${conversation.length > 0 ? renderEpisodes(conversation, showMac, lastCell) : `<p class="muted">${talked.length > 0 ? "Nothing waiting." : "Nothing recorded."}</p>`}
 ${talked.length > 0 ? `<details><summary>Talked about <span class="tag">${talked.length}</span></summary>${renderEpisodes(talked, showMac, lastCell)}</details>` : ""}

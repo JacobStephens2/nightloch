@@ -10,20 +10,28 @@ export interface Mac {
   mac_name: string;
 }
 
-interface MacSupportDetails {
+export interface MacSupportDetails {
+  mac_id: string;
   account_id: number;
-  mac_name: string;
+  mac_label: string;
   last_heartbeat_at: number | null;
   agent_version: string | null;
 }
 
-export async function macSupportDetails(db: D1Database, accountId?: number): Promise<MacSupportDetails[]> {
-  const where = accountId === undefined ? "" : "WHERE account_id = ?";
+export async function macSupportDetails(db: D1Database, scope: number | "all"): Promise<MacSupportDetails[]> {
+  const where = scope === "all" ? "" : "WHERE account_id = ?";
+  // Include the registered ID only when the name is ambiguous within the Account.
   const query = db.prepare(
-    `SELECT account_id, COALESCE(last_heartbeat_mac_name, id) AS mac_name, last_heartbeat_at, agent_version
-     FROM macs ${where} ORDER BY account_id, mac_name, id`
+    `WITH support AS (
+       SELECT id AS mac_id, account_id, COALESCE(last_heartbeat_mac_name, id) AS mac_name, last_heartbeat_at, agent_version
+       FROM macs ${where}
+     )
+     SELECT mac_id, account_id, last_heartbeat_at, agent_version,
+            CASE WHEN COUNT(*) OVER (PARTITION BY account_id, mac_name) > 1
+                 THEN mac_name || ' (' || mac_id || ')' ELSE mac_name END AS mac_label
+     FROM support ORDER BY account_id, mac_name, mac_id`
   );
-  return (await (accountId === undefined ? query : query.bind(accountId)).all<MacSupportDetails>()).results;
+  return (await (scope === "all" ? query : query.bind(scope)).all<MacSupportDetails>()).results;
 }
 
 export async function authenticateMac(request: Request, rawBody: string, env: Env, nowSec: number) {
