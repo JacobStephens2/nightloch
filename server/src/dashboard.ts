@@ -225,9 +225,14 @@ function departurePresentation(endsAt: number | null, nowSec: number, label: str
   return { status: `${label} ends ${time}`, canCancel: endsAt > nowSec };
 }
 
-function accountDepartureForm(accountId: number, action: "confirm" | "start" | "cancel", departureId?: string): string {
-  const label = { confirm: "Delete Account", start: "Start Departure", cancel: "Cancel Departure" }[action];
-  return `<form method="post" action="${accountPath(accountId, ACCOUNT_DEPARTURE_PATH)}">
+function departureForm(
+  accountId: number, action: "confirm" | "start" | "cancel", { macId, departureId }: { macId?: string; departureId?: string } = {}
+): string {
+  const isMac = macId !== undefined;
+  const path = isMac ? DEPARTURE_PATH : ACCOUNT_DEPARTURE_PATH;
+  const label = { confirm: isMac ? "Remove Mac" : "Delete Account", start: "Start Departure", cancel: "Cancel Departure" }[action];
+  return `<form${isMac ? ' class="inline"' : ""} method="post" action="${accountPath(accountId, path)}">
+${isMac ? `<input type="hidden" name="macId" value="${escapeHtml(macId)}">` : ""}
 ${departureId ? `<input type="hidden" name="departureId" value="${escapeHtml(departureId)}">` : ""}
 <button type="submit" name="action" value="${action}">${label}</button></form>`;
 }
@@ -247,7 +252,7 @@ async function handleAccountDeparture(request: Request, env: Env, viewer: Dashbo
     return htmlPage("Delete Account", `<h1>Delete your Account?</h1>
 <p>This starts a 7-day Departure and emails your Partners. Your Macs keep reporting and Alerts continue. You can cancel from the Dashboard before the 7 days end.</p>
 <p>After the Departure, Nightloch will email your Partners a final notice and permanently delete your Account and its data. Your Macs will stop being able to report.</p>
-${accountDepartureForm(accountId, "start")}${back}`, 200, SAME_ORIGIN_FORMS);
+${departureForm(accountId, "start")}${back}`, 200, SAME_ORIGIN_FORMS);
   }
   if (action !== "start" && action !== "cancel") {
     return htmlPage("Account Departure", `<h1>Invalid Departure request</h1>${back}`, 400);
@@ -267,22 +272,13 @@ ${accountDepartureForm(accountId, "start")}${back}`, 200, SAME_ORIGIN_FORMS);
 async function renderAccountDeparture(db: D1Database, viewer: DashboardViewer, nowSec: number): Promise<string> {
   const { accountId, isMonitoredUser } = viewer;
   const departure = await activeAccountDeparture(db, accountId);
-  if (!departure) return isMonitoredUser ? accountDepartureForm(accountId, "confirm") : "";
+  if (!departure) return isMonitoredUser ? departureForm(accountId, "confirm") : "";
   const { status, canCancel } = departurePresentation(departure.endsAt, nowSec, "Account Departure");
   return `<section class="note" aria-labelledby="account-departure-heading">
 <h2 id="account-departure-heading">Account Departure</h2>
 <p>${status}${canCancel ? "" : ". Waiting to send the final notice."}</p>
-${isMonitoredUser && canCancel ? accountDepartureForm(accountId, "cancel", departure.id) : ""}
+${isMonitoredUser && canCancel ? departureForm(accountId, "cancel", { departureId: departure.id }) : ""}
 </section>`;
-}
-
-function departureForm(mac: MacSupportDetails, action: "confirm" | "start" | "cancel"): string {
-  const label = { confirm: "Remove Mac", start: "Start Departure", cancel: "Cancel Departure" }[action];
-  const departureId = action === "cancel" ? mac.departure?.id : undefined;
-  return `<form class="inline" method="post" action="${accountPath(mac.account_id, DEPARTURE_PATH)}">
-<input type="hidden" name="macId" value="${escapeHtml(mac.mac_id)}">
-${departureId ? `<input type="hidden" name="departureId" value="${escapeHtml(departureId)}">` : ""}
-<button type="submit" name="action" value="${action}">${label}</button></form>`;
 }
 
 async function handleMacDeparture(request: Request, env: Env, viewer: DashboardViewer, deps: AuthDeps): Promise<Response> {
@@ -313,7 +309,7 @@ async function handleMacDeparture(request: Request, env: Env, viewer: DashboardV
   if (action === "confirm") {
     return htmlPage("Remove Mac", `<h1>Remove ${escapeHtml(mac.mac_label)}?</h1>
 <p>This starts a 7-day Departure and emails your Partners. The Mac keeps reporting and Alerts continue during the Departure. You can cancel from the Dashboard before the 7 days end.</p>
-${departureForm(mac, "start")}${back}`);
+${departureForm(accountId, "start", { macId })}${back}`);
   }
 
   const id = await startMacDeparture(env.DB, accountId, macId, mac.mac_label, deps.nowSec);
@@ -336,8 +332,8 @@ function renderMacs(viewer: DashboardViewer, macs: MacSupportDetails[], nowSec: 
     const status = presentation ? `<br>${presentation.status}` : "";
     let action = "";
     if (viewer.isMonitoredUser) {
-      if (departure === null) action = departureForm(mac, "confirm");
-      else if (presentation?.canCancel) action = departureForm(mac, "cancel");
+      if (departure === null) action = departureForm(accountId, "confirm", { macId: mac.mac_id });
+      else if (presentation?.canCancel) action = departureForm(accountId, "cancel", { macId: mac.mac_id, departureId: departure.id });
     }
     return `<tr><td>${escapeHtml(mac.mac_label)}${status}</td><td>${added}</td>${viewer.isMonitoredUser ? `<td>${action}</td>` : ""}</tr>`;
   }).join("");

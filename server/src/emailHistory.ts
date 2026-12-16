@@ -1,8 +1,10 @@
-import { accountPath } from "./accounts";
+import { accountPath, FIRST_ACCOUNT_ID } from "./accounts";
 import { escapeHtml, htmlPage } from "./html";
 import { Clock, EmailMessage, MailSender } from "./types";
 
 export const EMAIL_HISTORY_DAYS = 90;
+// Account IDs are positive. Access Requests belong to the service and survive any Account's Departure.
+export const ACCESS_REQUEST_EMAIL_HISTORY_SCOPE = 0;
 const EMAIL_HISTORY_LIMIT = 200;
 
 /**
@@ -90,12 +92,14 @@ function addresses(json: string): string {
 export async function renderEmailHistory(
   db: D1Database, accountId: number, formatTime: (epochSec: number) => string
 ): Promise<Response> {
+  // Account #1 has always shown redacted Access Request mail to its Monitored User and Partners.
+  const accessRequestScope = accountId === FIRST_ACCOUNT_ID ? ACCESS_REQUEST_EMAIL_HISTORY_SCOPE : accountId;
   const { results } = await db
     .prepare(
       `SELECT sent_at, to_json, cc_json, subject, text, error FROM sent_emails
-       WHERE account_id = ? ORDER BY sent_at DESC, id DESC LIMIT ${EMAIL_HISTORY_LIMIT}`
+       WHERE account_id IN (?, ?) ORDER BY sent_at DESC, id DESC LIMIT ${EMAIL_HISTORY_LIMIT}`
     )
-    .bind(accountId)
+    .bind(accountId, accessRequestScope)
     .all<SentEmailRow>();
 
   const items = results

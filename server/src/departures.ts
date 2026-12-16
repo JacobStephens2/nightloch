@@ -164,13 +164,9 @@ async function completeAccountDeparture(
 async function settleAccountStartNotice(
   db: D1Database, id: string, leasedUntil: number, nowSec: number, endsAt: number, recipients: string
 ): Promise<void> {
-  // A registered Mac keeps reporting until someone receives the start notice.
-  // An Account without Macs may leave even if there are no Partners to tell.
   await db.prepare(
     `WITH acknowledged AS MATERIALIZED (
        SELECT d.id FROM account_departures d WHERE d.id = ?2 AND ${ALL_PARTNERS_NOTIFIED}
-        AND (d.outcome = 'cancelled' OR ?1 <> '[]'
-          OR NOT EXISTS (SELECT 1 FROM macs WHERE account_id = d.account_id))
      )
      UPDATE account_departures SET ends_at = ?4,
        start_notified = id IN (SELECT id FROM acknowledged),
@@ -259,15 +255,17 @@ export async function deliverAccountDepartureNotices(
     // The seven days start once all current Partners have been told.
     const endsAt = phase === "started" && notice.outcome === null
       ? nowSec + DEPARTURE_SECONDS : notice.ends_at;
-    const text = phase === "started"
+    const detail = phase === "started"
       ? startNoticeText(
         "the Account",
         `Account deletion can take place as early as ${departureEndTime(endsAt)}. Check the Dashboard for the deadline.`,
         notice.outcome === "cancelled"
       )
       : phase === "cancelled"
-        ? "The Monitored User cancelled the Departure for the Account. The Account remains active."
+        ? `The Monitored User cancelled the Account Departure. Its earliest deletion date was ${departureEndTime(notice.ends_at)}. Check the Dashboard for any current Departure.`
         : "The Account Departure completed. Nightloch will now permanently delete the Account and revoke its signing keys.";
+    // The ID also distinguishes Departures whose displayed dates are the same.
+    const text = `${detail}\n\nDeparture ID: ${notice.id}`;
     try {
       const sent = await mailSenderFor(notice.account_id).notifyPartners("Nightloch: Account Departure", text, {
         audience: notice,

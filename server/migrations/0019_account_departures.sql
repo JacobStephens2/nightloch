@@ -21,6 +21,11 @@ CREATE TABLE operator_fallback (
   email TEXT NOT NULL
 );
 
+-- Move existing redacted Access Request records into the reserved service scope.
+UPDATE sent_emails SET account_id = 0
+WHERE account_id = 1 AND subject = 'Nightloch access request'
+  AND text = 'Someone asked for access on nightloch.com. Their details went only to this email''s recipient.';
+
 -- Delete legacy tables without cascading foreign keys in the same transaction as the Account.
 -- The Operator's sign-in uses Account #1 as a storage scope, independently of that Account.
 CREATE TRIGGER delete_account_data BEFORE DELETE ON accounts BEGIN
@@ -102,7 +107,8 @@ WHEN NEW.is_operator = 0 AND NOT EXISTS (SELECT 1 FROM accounts WHERE id = NEW.a
   SELECT RAISE(IGNORE);
 END;
 
+-- Scope 0 is reserved for service-level Access Request mail.
 CREATE TRIGGER require_sent_email_account BEFORE INSERT ON sent_emails
-WHEN NOT EXISTS (SELECT 1 FROM accounts WHERE id = NEW.account_id) BEGIN
+WHEN NEW.account_id <> 0 AND NOT EXISTS (SELECT 1 FROM accounts WHERE id = NEW.account_id) BEGIN
   SELECT RAISE(IGNORE);
 END;

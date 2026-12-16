@@ -304,9 +304,13 @@ it("emails a Partner who accepts during the start notice before starting the sev
 });
 
 it("keeps a Mac reporting until a Partner receives the Account Departure start notice", async () => {
-  const { advance, change, checkIn, dashboard, notices, scheduled, signIn } = setup();
+  let startNoticeCanSend = false;
+  const { advance, change, checkIn, dashboard, notices, scheduled, signIn } = setup(async ({ subject, text }) => {
+    if (subject === SUBJECT && text.includes("started a 7-day Departure") && !startNoticeCanSend) {
+      throw new Error("Temporary start email failure");
+    }
+  });
   const monitoredUserSession = await signIn(MONITORED_USER);
-  await env.DB.prepare("UPDATE partners SET active = 0 WHERE account_id = 2").run();
 
   expect((await change("start", monitoredUserSession)).status).toBe(303);
   expect((await checkIn()).status).toBe(200);
@@ -317,7 +321,7 @@ it("keeps a Mac reporting until a Partner receives the Account Departure start n
   expect((await checkIn()).status).toBe(200);
   expect(await (await dashboard(monitoredUserSession)).text()).toContain("Waiting to email Partners");
 
-  await env.DB.prepare("UPDATE partners SET active = 1 WHERE account_id = 2").run();
+  startNoticeCanSend = true;
   advance(300);
   await scheduled();
   expect(notices()).toHaveLength(1);
@@ -406,4 +410,80 @@ it("emails a Partner who joins before a queued cancellation is sent", async () =
   advance(300);
   await scheduled();
   expect(notices().some(({ to, text }) => to.includes(newPartner) && text.includes("cancelled"))).toBe(true);
+});
+
+it("completes an Account Departure with a Mac and no active Partners", async () => {
+  const { advance, change, checkIn, scheduled, signIn } = setup();
+  const session = await signIn(MONITORED_USER);
+  await env.DB.prepare("DELETE FROM partners WHERE account_id = 2").run();
+
+  expect((await change("start", session)).status).toBe(303);
+  advance(WEEK);
+  await scheduled();
+
+  expect((await checkIn()).status).toBe(401);
+});
+
+it("records Access Request emails sent after Account #1 leaves", async () => {
+  const { advance, change, post, scheduled, signIn } = setup(undefined, null);
+  const session = await signIn(OPERATOR);
+  expect((await change("start", session, "", "/dashboard/account-departure")).status).toBe(303);
+  advance(WEEK);
+  await scheduled();
+
+  expect((await post("https://nightloch.com/request-access", {
+    name: "Another Monitored User",
+    email: "other@example.com",
+  })).status).toBe(200);
+  const stored = await env.DB.prepare(
+    "SELECT text FROM sent_emails WHERE subject = 'Nightloch access request'"
+  ).first<string>("text");
+  expect(stored).toContain("Someone asked for access");
+  expect(stored).not.toContain("other@example.com");
+});
+
+it("spec regression: starts an Account Departure with a Mac and no current Partners", async () => {
+  await env.DB.prepare("UPDATE partners SET active = 0 WHERE account_id = 2").run();
+  const { advance, change, checkIn, dashboard, scheduled, signIn } = setup();
+  const session = await signIn(MONITORED_USER);
+
+  expect((await change("start", session)).status).toBe(303);
+  expect((await checkIn()).status).toBe(200);
+  advance(WEEK);
+  await scheduled();
+
+  expect((await dashboard(session)).headers.get("Location")).toBe("/login?new=1");
+  expect((await checkIn()).status).toBe(401);
+});
+
+it("spec regression: identifies the cancelled Departure when a newer Departure is active", async () => {
+  let deliverCancellation = false;
+  const { advance, change, dashboard, notices, scheduled, signIn } = setup(async ({ subject, text }) => {
+    if (subject === SUBJECT && text.includes("cancelled") && !deliverCancellation) {
+      throw new Error("Temporary cancellation email failure");
+    }
+  });
+  const session = await signIn(MONITORED_USER);
+  expect((await change("start", session)).status).toBe(303);
+  const earlierNotice = notices()[0].text;
+  const earlierDeadline = earlierNotice.match(/as early as (.+?)\. Check the Dashboard/)![1];
+  const firstDashboard = await (await dashboard(session)).text();
+  const firstId = firstDashboard.match(/name="departureId" value="([^"]+)"/)![1];
+  expect(earlierNotice).toContain(`Departure ID: ${firstId}`);
+  expect((await change("cancel", session, firstId)).status).toBe(303);
+
+  advance(60);
+  expect((await change("start", session)).status).toBe(303);
+  expect(notices()[1].text).not.toContain(earlierDeadline);
+  expect(notices()[1].text).not.toContain(`Departure ID: ${firstId}`);
+  deliverCancellation = true;
+  advance(300);
+  await scheduled();
+
+  const active = await (await dashboard(session)).text();
+  expect(active).toContain('datetime="2026-12-23T18:31:00.000Z"');
+  const cancellation = notices().at(-1)!.text;
+  expect(cancellation).toContain("cancelled");
+  expect(cancellation).toContain(earlierDeadline);
+  expect(cancellation).toContain(`Departure ID: ${firstId}`);
 });

@@ -1,8 +1,7 @@
-import { FIRST_ACCOUNT_ID } from "./accounts";
 import { pruneAccessRequests } from "./accessRequests";
 import { checkConfigChanges } from "./config";
 import { pruneAuth } from "./auth";
-import { pruneEmailHistory } from "./emailHistory";
+import { ACCESS_REQUEST_EMAIL_HISTORY_SCOPE, pruneEmailHistory, RecordingMailSender } from "./emailHistory";
 import { handleSiteRequest, SITE_HOST, SITE_WWW_HOST } from "./site";
 import { handleDashboardRequest } from "./dashboard";
 import { deliveryFor } from "./delivery";
@@ -129,7 +128,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       if (url.hostname === SITE_HOST) {
         return handleSiteRequest(request, env, {
           nowSec: Math.floor(getClock().now().getTime() / 1000),
-          mailSender: getMailSender(env, FIRST_ACCOUNT_ID),
+          mailSender: new RecordingMailSender(env.DB, getMailTransport(env), getClock(), ACCESS_REQUEST_EMAIL_HISTORY_SCOPE),
         });
       }
       if (request.method === "GET" && url.pathname === "/health") {
