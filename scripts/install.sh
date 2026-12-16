@@ -3,6 +3,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "${REPO_ROOT}/scripts/launchd.sh"
+source "${REPO_ROOT}/scripts/enrollment.sh"
 BIN_DIR="/usr/local/libexec"
 SECRET_DIR="/etc/nightloch"
 SECRET_FILE="${SECRET_DIR}/hmac.key"
@@ -24,8 +25,10 @@ fi
 echo "==> Building release binaries (nightlochd, nightloch-agent)..."
 sudo -u "$TARGET_USER" swift build --package-path "${REPO_ROOT}/agent" -c release
 
+prepare_credentials "$SECRET_FILE" "$SERVER_URL"
+
 BUILD_DIR="${REPO_ROOT}/agent/.build/release"
-mkdir -p "$BIN_DIR" "$SECRET_DIR"
+mkdir -p "$BIN_DIR"
 
 install -m 0755 -o root -g wheel "${BUILD_DIR}/nightlochd" "${BIN_DIR}/nightlochd"
 install -m 0755 -o root -g wheel "${BUILD_DIR}/nightloch-agent" "${BIN_DIR}/nightloch-agent"
@@ -40,20 +43,6 @@ codesign --force --sign - --identifier com.nightloch.daemon \
   -r='designated => identifier "com.nightloch.daemon"' "${BIN_DIR}/nightlochd"
 codesign --force --sign - --identifier com.nightloch.agent \
   -r='designated => identifier "com.nightloch.agent"' "${BIN_DIR}/nightloch-agent"
-
-if [[ ! -f "$SECRET_FILE" ]]; then
-  echo "==> Generating per-Mac HMAC key at ${SECRET_FILE}..."
-  umask 077
-  openssl rand -hex 32 > "$SECRET_FILE"
-  chown root:wheel "$SECRET_FILE"
-  chmod 0600 "$SECRET_FILE"
-  echo "    IMPORTANT: Sync this key to the Worker secret HMAC_SECRET via:"
-  echo "    sudo cat ${SECRET_FILE} | tr -d '\\r\\n' | ./scripts/wrangler secret put HMAC_SECRET --config server/wrangler.toml"
-else
-  chown root:wheel "$SECRET_FILE"
-  chmod 0600 "$SECRET_FILE"
-  echo "==> Reusing existing HMAC key at ${SECRET_FILE}"
-fi
 
 echo "==> Installing LaunchDaemon (${DAEMON_PLIST})..."
 cat > "$DAEMON_PLIST" <<PLIST
