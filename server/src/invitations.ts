@@ -1,4 +1,4 @@
-import { monitoredUserEmail, normalizeEmail } from "./accounts";
+import { FIRST_ACCOUNT_ID, monitoredUserEmail, normalizeEmail } from "./accounts";
 import { AuthDeps, currentSessionEmail, isValidEmail, startSession } from "./auth";
 import { randomToken, sha256Hex, TOKEN_PATTERN } from "./crypto";
 import { DEFAULT_FROM_EMAIL, getActivePartnerEmails, sendEmailToRecipients } from "./email";
@@ -41,7 +41,8 @@ async function inviteRefusal(env: Env, name: string, email: string): Promise<str
     return `Give a name (up to ${MAX_NAME_LENGTH} characters) and an email address.`;
   }
   if (mailbox(email) === mailbox(await monitoredUserEmail(env))) return "You can't be your own Partner.";
-  const { results } = await env.DB.prepare("SELECT email, active FROM partners").all<{ email: string; active: number }>();
+  const { results } = await env.DB.prepare("SELECT email, active FROM partners WHERE account_id = ?")
+    .bind(FIRST_ACCOUNT_ID).all<{ email: string; active: number }>();
   const match = results.find((p) => mailbox(p.email) === mailbox(email));
   if (match) {
     return match.active
@@ -74,7 +75,7 @@ export async function handleInvite(request: Request, env: Env, deps: AuthDeps): 
     await sendEmailToRecipients(
       env,
       deps.mailSender,
-      await getActivePartnerEmails(env.DB),
+      await getActivePartnerEmails(env.DB, deps.mailSender.accountId),
       `Nightloch: ${name} was invited as a Partner`,
       `${monitored} invited ${name} (${email}) to be a Partner.
 
@@ -90,7 +91,8 @@ If you don't know who this is, ask about it.`
   // A new invitation to the same address replaces any earlier link.
   const token = randomToken();
   await env.DB.batch([
-    env.DB.prepare("DELETE FROM invitations WHERE email = ? AND accepted_at IS NULL").bind(email),
+    env.DB.prepare("DELETE FROM invitations WHERE account_id = ? AND email = ? AND accepted_at IS NULL")
+      .bind(FIRST_ACCOUNT_ID, email),
     env.DB.prepare(
       "INSERT INTO invitations (token_hash, name, email, invited_at, expires_at, accepted_at) VALUES (?, ?, ?, ?, ?, NULL)"
     ).bind(await sha256Hex(token), name, email, deps.nowSec, deps.nowSec + INVITATION_TTL_SECONDS),
@@ -148,10 +150,10 @@ export async function handleAcceptInvitation(request: Request, env: Env, deps: A
   const tokenHash = await sha256Hex(token);
   const row = await env.DB.prepare(
     `UPDATE invitations SET accepted_at = ?
-     WHERE token_hash = ? AND accepted_at IS NULL AND expires_at > ?
+     WHERE account_id = ? AND token_hash = ? AND accepted_at IS NULL AND expires_at > ?
      RETURNING name, email`
   )
-    .bind(deps.nowSec, tokenHash, deps.nowSec)
+    .bind(deps.nowSec, FIRST_ACCOUNT_ID, tokenHash, deps.nowSec)
     .first<{ name: string; email: string }>();
   if (!row) return invalid;
   // Rules may have changed since the invitation was sent, e.g. the address was added another way.
@@ -161,7 +163,7 @@ export async function handleAcceptInvitation(request: Request, env: Env, deps: A
     await sendEmailToRecipients(
       env,
       deps.mailSender,
-      [...(await getActivePartnerEmails(env.DB)), row.email],
+      [...(await getActivePartnerEmails(env.DB, deps.mailSender.accountId)), row.email],
       `Nightloch: ${row.name} is now a Partner`,
       `${row.name} (${row.email}) accepted the invitation and is now a Partner. They'll get the same Alerts and Reports as everyone else.`
     );
@@ -182,12 +184,12 @@ export async function handleAcceptInvitation(request: Request, env: Env, deps: A
 /** The Partners section of the dashboard: who's a Partner, who's invited, and the invite form for the Monitored User. */
 export async function renderPartners(env: Env, viewer: string, nowSec: number): Promise<string> {
   const { results: partners } = await env.DB.prepare(
-    "SELECT name, email FROM partners WHERE active = 1 ORDER BY is_primary DESC, id ASC"
-  ).all<{ name: string; email: string }>();
+    "SELECT name, email FROM partners WHERE account_id = ? AND active = 1 ORDER BY is_primary DESC, id ASC"
+  ).bind(FIRST_ACCOUNT_ID).all<{ name: string; email: string }>();
   const { results: invited } = await env.DB.prepare(
-    "SELECT name, email, invited_at, expires_at FROM invitations WHERE accepted_at IS NULL AND expires_at > ? ORDER BY invited_at"
+    "SELECT name, email, invited_at, expires_at FROM invitations WHERE account_id = ? AND accepted_at IS NULL AND expires_at > ? ORDER BY invited_at"
   )
-    .bind(nowSec)
+    .bind(FIRST_ACCOUNT_ID, nowSec)
     .all<{ name: string; email: string; invited_at: number; expires_at: number }>();
 
   const rows = [

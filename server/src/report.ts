@@ -1,7 +1,9 @@
 import { DASHBOARD_URL, Delivery } from "./delivery";
 import { getActivePartnerEmails, sendEmailToRecipients } from "./email";
+import { LATEST_HEARTBEATS_CTE } from "./heartbeats";
 import { Interval } from "./intervals";
-import { BLIND_SPOTS, Env, MailSender } from "./types";
+import { Mac } from "./macs";
+import { AccountMailSender, BLIND_SPOTS, Env } from "./types";
 
 export type CoverageBucket =
   | "awake_minutes"
@@ -12,7 +14,7 @@ export type CoverageBucket =
 /** Rounds to minutes once per hour, so many short intervals don't add up to too much. */
 export async function addCoverage(
   db: D1Database,
-  macName: string,
+  mac: Mac,
   intervals: Interval[],
   bucket: CoverageBucket
 ): Promise<void> {
@@ -30,17 +32,18 @@ export async function addCoverage(
     const minutes = Math.max(1, Math.round(seconds / 60));
     await db
       .prepare(
-        `INSERT INTO coverage_rollups (mac_name, hour_start, ${bucket})
-         VALUES (?, ?, ?)
-         ON CONFLICT(mac_name, hour_start) DO UPDATE SET
+        `INSERT INTO coverage_rollups (mac_id, account_id, mac_name, hour_start, ${bucket})
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(mac_id, hour_start) DO UPDATE SET
            ${bucket} = MIN(60, coverage_rollups.${bucket} + excluded.${bucket})`
       )
-      .bind(macName, hourStart, minutes)
+      .bind(mac.mac_id, mac.account_id, mac.mac_name, hourStart, minutes)
       .run();
   }
 }
 
 export interface Coverage {
+  mac_id: string;
   mac_name: string;
   awake_m: number;
   sleep_m: number;
@@ -49,31 +52,32 @@ export interface Coverage {
 }
 
 /** Coverage per Mac. Includes Heartbeat Gaps still open, which aren't in the rollups yet. */
-export async function coverageBetween(db: D1Database, startSec: number, endSec: number): Promise<Coverage[]> {
+export async function coverageBetween(db: D1Database, accountId: number, startSec: number, endSec: number): Promise<Coverage[]> {
   const { results: rows } = await db
     .prepare(
-      `SELECT mac_name,
+      `SELECT mac_id, MAX(mac_name) AS mac_name,
               COALESCE(SUM(awake_minutes), 0) AS awake_m,
               COALESCE(SUM(explained_sleep_minutes), 0) AS sleep_m,
               COALESCE(SUM(offline_minutes), 0) AS offline_m,
               COALESCE(SUM(unexplained_gap_minutes), 0) AS gap_m
        FROM coverage_rollups
-       WHERE hour_start >= ? AND hour_start <= ?
-       GROUP BY mac_name`
+       WHERE account_id = ? AND hour_start >= ? AND hour_start <= ?
+       GROUP BY mac_id`
     )
-    .bind(Math.floor(startSec / 3600) * 3600, endSec)
+    .bind(accountId, Math.floor(startSec / 3600) * 3600, endSec)
     .all<Coverage>();
   const { results: openGaps } = await db
-    .prepare("SELECT mac_name, gap_started_at FROM gap_state WHERE gap_started_at IS NOT NULL")
-    .all<{ mac_name: string; gap_started_at: number }>();
+    .prepare("SELECT mac_id, mac_name, gap_started_at FROM gap_state WHERE account_id = ? AND gap_started_at IS NOT NULL")
+    .bind(accountId)
+    .all<{ mac_id: string; mac_name: string; gap_started_at: number }>();
 
   for (const gap of openGaps) {
     const minutes = Math.max(0, Math.round((endSec - Math.max(gap.gap_started_at, startSec)) / 60));
-    const row = rows.find((r) => r.mac_name === gap.mac_name);
+    const row = rows.find((r) => r.mac_id === gap.mac_id);
     if (row) {
       row.gap_m += minutes;
     } else {
-      rows.push({ mac_name: gap.mac_name, awake_m: 0, sleep_m: 0, offline_m: 0, gap_m: minutes });
+      rows.push({ mac_id: gap.mac_id, mac_name: gap.mac_name, awake_m: 0, sleep_m: 0, offline_m: 0, gap_m: minutes });
     }
   }
   return rows;
@@ -81,6 +85,8 @@ export async function coverageBetween(db: D1Database, startSec: number, endSec: 
 
 /** Far enough back to catch up if the hourly run was missed for a day. */
 const ROLLUP_WINDOW_SECONDS = 48 * 3600;
+/** Longer than a Cron Trigger can run, so an interrupted delivery can be retried. */
+const REPORT_CLAIM_SECONDS = 20 * 60;
 export const HEARTBEAT_RETENTION_DAYS = 14;
 export const REPORT_HISTORY_DAYS = 365;
 
@@ -91,30 +97,21 @@ export const REPORT_HISTORY_DAYS = 365;
 export async function rollupAndPrune(db: D1Database, nowSec: number): Promise<void> {
   const heartbeatCutoff = nowSec - HEARTBEAT_RETENTION_DAYS * 86_400;
   const windowStart = Math.floor((nowSec - ROLLUP_WINDOW_SECONDS) / 3600) * 3600;
-  const { results: hourlyRows } = await db
+  // Keep the number of D1 queries independent of the number of Macs and hours.
+  await db
     .prepare(
-      `SELECT mac_name,
+      `INSERT INTO coverage_rollups (mac_id, account_id, mac_name, hour_start, awake_minutes)
+       SELECT mac_id, account_id, MAX(mac_name),
               CAST(received_at / 3600 AS INTEGER) * 3600 AS hour_start,
-              MIN(60, COUNT(*)) AS mins
+              MIN(60, COUNT(*))
        FROM heartbeats
        WHERE received_at >= ? OR received_at < ?
-       GROUP BY +mac_name, hour_start` // The + keeps SQLite from walking the whole mac_name index.
+       GROUP BY +mac_id, account_id, hour_start
+       ON CONFLICT(mac_id, hour_start) DO UPDATE SET awake_minutes = excluded.awake_minutes
+       WHERE excluded.awake_minutes > coverage_rollups.awake_minutes` // The + keeps SQLite from walking the whole Mac index.
     )
     .bind(windowStart, heartbeatCutoff)
-    .all<{ mac_name: string; hour_start: number; mins: number }>();
-
-  for (const row of hourlyRows) {
-    await db
-      .prepare(
-        `INSERT INTO coverage_rollups (mac_name, hour_start, awake_minutes)
-         VALUES (?, ?, ?)
-         ON CONFLICT(mac_name, hour_start) DO UPDATE SET
-           awake_minutes = excluded.awake_minutes
-         WHERE excluded.awake_minutes > coverage_rollups.awake_minutes`
-      )
-      .bind(row.mac_name, row.hour_start, row.mins)
-      .run();
-  }
+    .run();
 
   await db.prepare("DELETE FROM heartbeats WHERE received_at < ?").bind(heartbeatCutoff).run();
   await db.prepare("DELETE FROM offline_periods WHERE ended_at < ?").bind(heartbeatCutoff).run();
@@ -165,33 +162,83 @@ export function formatDurationMinutes(seconds: number): string {
   return rem === 0 ? `${hrs}h` : `${hrs}h ${rem}m`;
 }
 
-export async function maybeSendWeeklyReport(
-  db: D1Database,
+export async function maybeSendWeeklyReports(
   env: Env,
-  mailSender: MailSender,
+  accounts: number[],
+  mailSenderFor: (accountId: number) => AccountMailSender,
   nowDate: Date
-): Promise<boolean> {
+): Promise<void> {
+  const db = env.DB;
   const nowSec = Math.floor(nowDate.getTime() / 1000);
   const ny = getNewYorkTimeParts(nowDate);
   if (ny.weekday !== "Sun" || ny.hour < 20) {
-    return false;
+    return;
   }
 
-  const existing = await db
-    .prepare("SELECT last_sent_week_key FROM report_state WHERE id = 1")
-    .first<{ last_sent_week_key: string }>();
-  if (existing?.last_sent_week_key === ny.weekKey) {
-    return false;
+  const { results: unavailable } = await db.prepare(
+    `SELECT account_id FROM report_state WHERE week_key = ? AND (sent_at IS NOT NULL OR claim_expires_at > ?)`
+  ).bind(ny.weekKey, nowSec)
+    .all<{ account_id: number }>();
+  const unavailableAccounts = new Set(unavailable.map((row) => row.account_id));
+  let rolledUp = nowDate.getUTCMinutes() === 0;
+  for (const accountId of accounts) {
+    if (unavailableAccounts.has(accountId)) continue;
+
+    const mailSender = mailSenderFor(accountId);
+    const recipients = await getActivePartnerEmails(db, mailSender.accountId);
+    if (recipients.length === 0) continue;
+
+    // The hourly rollup may not have run since the last Heartbeats.
+    if (!rolledUp) {
+      await rollupAndPrune(db, nowSec);
+      rolledUp = true;
+    }
+    await deliverWeeklyReport(env, mailSender, recipients, ny.weekKey, nowSec);
   }
+}
 
-  const recipients = await getActivePartnerEmails(db);
-  if (recipients.length === 0) {
-    return false;
+async function deliverWeeklyReport(
+  env: Env,
+  mailSender: AccountMailSender,
+  recipients: string[],
+  weekKey: string,
+  nowSec: number
+): Promise<void> {
+  const db = env.DB;
+  const { accountId } = mailSender;
+  const claimExpiresAt = nowSec + REPORT_CLAIM_SECONDS;
+  const claim = await db.prepare(
+    `INSERT INTO report_state (account_id, week_key, claim_expires_at) VALUES (?, ?, ?)
+     ON CONFLICT(account_id) DO UPDATE SET week_key = excluded.week_key, sent_at = NULL,
+       claim_expires_at = excluded.claim_expires_at
+     WHERE report_state.week_key <> excluded.week_key
+        OR (report_state.sent_at IS NULL AND COALESCE(report_state.claim_expires_at, 0) <= ?)`
+  ).bind(accountId, weekKey, claimExpiresAt, nowSec).run();
+  if (claim.meta.changes === 0) return;
+
+  let sentAt: number | null = null;
+  try {
+    await sendWeeklyReport(env, mailSender, recipients, weekKey, nowSec);
+    sentAt = nowSec;
+  } catch (err) {
+    console.error("could not send the weekly Report for Account", accountId, err);
   }
+  // Release failed attempts for the next run. Only update this invocation's claim.
+  await db.prepare(
+    `UPDATE report_state SET sent_at = ?, claim_expires_at = NULL
+     WHERE account_id = ? AND week_key = ? AND claim_expires_at = ?`
+  ).bind(sentAt, accountId, weekKey, claimExpiresAt).run();
+}
 
-  // The hourly rollup may not have run since the last Heartbeats.
-  await rollupAndPrune(db, nowSec);
-
+async function sendWeeklyReport(
+  env: Env,
+  mailSender: AccountMailSender,
+  recipients: string[],
+  weekKey: string,
+  nowSec: number
+): Promise<void> {
+  const db = env.DB;
+  const { accountId } = mailSender;
   const weekEndSec = nowSec;
   const weekStartSec = weekEndSec - 7 * 86_400;
 
@@ -199,10 +246,10 @@ export async function maybeSendWeeklyReport(
     .prepare(
       `SELECT mac_name, signal, subject, started_at, last_seen_at, ended_at, delivery
        FROM episodes
-       WHERE started_at <= ? AND (ended_at IS NULL OR ended_at >= ?)
+       WHERE account_id = ? AND started_at <= ? AND (ended_at IS NULL OR ended_at >= ?)
        ORDER BY started_at ASC`
     )
-    .bind(weekEndSec, weekStartSec)
+    .bind(accountId, weekEndSec, weekStartSec)
     .all<{
       mac_name: string;
       signal: string;
@@ -218,11 +265,19 @@ export async function maybeSendWeeklyReport(
   const emailedEpisodes = episodes.filter((ep) => ep.delivery !== "dashboard");
   const dashboardOnlyCount = episodes.length - emailedEpisodes.length;
 
-  const coverageRows = await coverageBetween(db, weekStartSec, weekEndSec);
+  const coverageRows = await coverageBetween(db, accountId, weekStartSec, weekEndSec);
+
+  const { results: latest } = await db
+    .prepare(`${LATEST_HEARTBEATS_CTE} SELECT mac_id, mac_name FROM latest WHERE account_id = ?`)
+    .bind(accountId)
+    .all<Pick<Mac, "mac_id" | "mac_name">>();
+  const currentNames = new Map(latest.map((mac) => [mac.mac_id, mac.mac_name]));
+  const currentName = (mac: Pick<Mac, "mac_id" | "mac_name">) => currentNames.get(mac.mac_id) ?? mac.mac_name;
 
   const { results: monitors } = await db
-    .prepare("SELECT mac_name, monitor_key, is_healthy FROM monitor_states ORDER BY mac_name, monitor_key")
-    .all<{ mac_name: string; monitor_key: string; is_healthy: number }>();
+    .prepare("SELECT mac_id, mac_name, monitor_key, is_healthy FROM monitor_states WHERE account_id = ? ORDER BY mac_name, monitor_key")
+    .bind(accountId)
+    .all<Pick<Mac, "mac_id" | "mac_name"> & { monitor_key: string; is_healthy: number }>();
 
   const episodeLines =
     emailedEpisodes.length === 0
@@ -240,20 +295,20 @@ export async function maybeSendWeeklyReport(
       ? ["  Awake & reporting: 0.0h | Explained sleep/shutdown: 0.0h | Offline: 0.0h | Unexplained gaps: 0.0h"]
       : coverageRows.map(
           (c) =>
-            `  - ${c.mac_name}: Awake & reporting ${(c.awake_m / 60).toFixed(1)}h | Explained sleep/shutdown ${(c.sleep_m / 60).toFixed(1)}h | Offline ${(c.offline_m / 60).toFixed(1)}h | Unexplained gaps ${(c.gap_m / 60).toFixed(1)}h`
+            `  - ${currentName(c)}: Awake & reporting ${(c.awake_m / 60).toFixed(1)}h | Explained sleep/shutdown ${(c.sleep_m / 60).toFixed(1)}h | Offline ${(c.offline_m / 60).toFixed(1)}h | Unexplained gaps ${(c.gap_m / 60).toFixed(1)}h`
         );
 
   const monitorLines =
     monitors.length === 0
       ? ["  No monitors recorded yet"]
       : monitors.map(
-          (m) => `  - [${m.mac_name}] ${m.monitor_key}: ${m.is_healthy === 1 ? "healthy" : "UNHEALTHY"}`
+          (m) => `  - [${currentName(m)}] ${m.monitor_key}: ${m.is_healthy === 1 ? "healthy" : "UNHEALTHY"}`
         );
 
   const blindSpotLines = BLIND_SPOTS.map((spot) => `  - ${spot}`);
 
   const body = [
-    `Nightloch Weekly Report (${ny.weekKey})`,
+    `Nightloch Weekly Report (${weekKey})`,
     "",
     "Alert Episodes:",
     ...episodeLines,
@@ -275,17 +330,7 @@ export async function maybeSendWeeklyReport(
     env,
     mailSender,
     recipients,
-    `Weekly Accountability Report (${ny.weekKey})`,
+    `Weekly Accountability Report (${weekKey})`,
     body
   );
-
-  await db
-    .prepare(
-      `INSERT INTO report_state (id, last_sent_week_key, sent_at) VALUES (1, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET last_sent_week_key = excluded.last_sent_week_key, sent_at = excluded.sent_at`
-    )
-    .bind(ny.weekKey, nowSec)
-    .run();
-
-  return true;
 }

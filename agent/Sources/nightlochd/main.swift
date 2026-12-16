@@ -53,24 +53,12 @@ func startSocketListener(socketPath: String, onReport: @escaping @Sendable (User
     }
 }
 
-func makeURLRequest(for signed: SignedRequest, baseURL: URL) -> URLRequest? {
-    guard let url = URL(string: signed.path, relativeTo: baseURL) else { return nil }
-    var req = URLRequest(url: url)
-    req.httpMethod = "POST"
-    req.timeoutInterval = 10
-    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    req.setValue(String(signed.timestamp), forHTTPHeaderField: "X-Nightloch-Timestamp")
-    req.setValue(signed.signatureHex, forHTTPHeaderField: "X-Nightloch-Signature")
-    req.httpBody = signed.body
-    return req
-}
-
 func sendSignedRequest(_ signed: SignedRequest, baseURL: URL) async -> Data? {
     await postSignedRequest(signed, baseURL: baseURL).data
 }
 
 func postSignedRequest(_ signed: SignedRequest, baseURL: URL) async -> (outcome: SendOutcome, data: Data?) {
-    guard let req = makeURLRequest(for: signed, baseURL: baseURL) else { return (.failed, nil) }
+    guard let req = signed.urlRequest(baseURL: baseURL) else { return (.failed, nil) }
     do {
         let (data, response) = try await URLSession.shared.data(for: req)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
@@ -86,7 +74,7 @@ func postSignedRequest(_ signed: SignedRequest, baseURL: URL) async -> (outcome:
 }
 
 func sendSignedRequestSync(_ signed: SignedRequest, baseURL: URL) -> Bool {
-    guard let req = makeURLRequest(for: signed, baseURL: baseURL) else { return false }
+    guard let req = signed.urlRequest(baseURL: baseURL) else { return false }
     let sem = DispatchSemaphore(value: 0)
     final class Box: @unchecked Sendable {
         var ok = false
@@ -123,7 +111,7 @@ if let envSecret = env["NIGHTLOCH_HMAC_SECRET"], !envSecret.isEmpty {
     exit(1)
 }
 
-let engine = AgentEngine(secretKey: secretKey)
+let engine = AgentEngine(secretKey: secretKey, macID: env["NIGHTLOCH_MAC_ID"])
 let macName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
 let hardwareSerial = MacOSProbe.readHardwareSerial()
 

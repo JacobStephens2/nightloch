@@ -1,8 +1,8 @@
-import { monitoredUserEmail, normalizeEmail } from "./accounts";
+import { FIRST_ACCOUNT_ID, monitoredUserEmail, normalizeEmail } from "./accounts";
 import { randomToken, sha256Hex, TOKEN_PATTERN } from "./crypto";
 import { DEFAULT_FROM_EMAIL, getActivePartnerEmails } from "./email";
 import { escapeHtml, htmlPage, redirect } from "./html";
-import { Env, MailSender } from "./types";
+import { AccountMailSender, Env } from "./types";
 
 export const LOGIN_TOKEN_TTL_SECONDS = 15 * 60;
 export const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60;
@@ -11,7 +11,7 @@ const LOGIN_TOKEN_TTL_MINUTES = LOGIN_TOKEN_TTL_SECONDS / 60;
 
 export interface AuthDeps {
   nowSec: number;
-  mailSender: MailSender;
+  mailSender: AccountMailSender;
 }
 
 function sessionCookie(value: string, maxAgeSeconds: number): string {
@@ -47,8 +47,8 @@ function sessionTokenFrom(request: Request): string | null {
 export async function currentSessionEmail(request: Request, env: Env, nowSec: number): Promise<string | null> {
   const token = sessionTokenFrom(request);
   if (!token) return null;
-  const row = await env.DB.prepare("SELECT email FROM sessions WHERE session_hash = ? AND expires_at > ?")
-    .bind(await sha256Hex(token), nowSec)
+  const row = await env.DB.prepare("SELECT email FROM sessions WHERE account_id = ? AND session_hash = ? AND expires_at > ?")
+    .bind(FIRST_ACCOUNT_ID, await sha256Hex(token), nowSec)
     .first<{ email: string }>();
   if (!row) return null;
   return (await allowedEmails(env)).includes(row.email) ? row.email : null;
@@ -61,8 +61,8 @@ export async function currentSessionEmail(request: Request, env: Env, nowSec: nu
 export async function partnerName(env: Env, email: string): Promise<string | null> {
   const monitored = await monitoredUserEmail(env);
   if (!monitored || email === monitored) return null;
-  const row = await env.DB.prepare("SELECT name FROM partners WHERE active = 1 AND LOWER(TRIM(email)) = ?")
-    .bind(email)
+  const row = await env.DB.prepare("SELECT name FROM partners WHERE account_id = ? AND active = 1 AND LOWER(TRIM(email)) = ?")
+    .bind(FIRST_ACCOUNT_ID, email)
     .first<{ name: string }>();
   return row?.name ?? null;
 }
@@ -136,10 +136,10 @@ export async function handleAuth(request: Request, env: Env, deps: AuthDeps): Pr
   // Consume atomically so a link works exactly once.
   const row = await env.DB.prepare(
     `UPDATE login_tokens SET used_at = ?
-     WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?
+     WHERE account_id = ? AND token_hash = ? AND used_at IS NULL AND expires_at > ?
      RETURNING email`
   )
-    .bind(deps.nowSec, await sha256Hex(token), deps.nowSec)
+    .bind(deps.nowSec, FIRST_ACCOUNT_ID, await sha256Hex(token), deps.nowSec)
     .first<{ email: string }>();
   if (!row || !(await allowedEmails(env)).includes(row.email)) return invalid;
 
@@ -159,7 +159,8 @@ export async function startSession(env: Env, email: string, nowSec: number): Pro
 export async function handleLogout(request: Request, env: Env): Promise<Response> {
   const token = sessionTokenFrom(request);
   if (token) {
-    await env.DB.prepare("DELETE FROM sessions WHERE session_hash = ?").bind(await sha256Hex(token)).run();
+    await env.DB.prepare("DELETE FROM sessions WHERE account_id = ? AND session_hash = ?")
+      .bind(FIRST_ACCOUNT_ID, await sha256Hex(token)).run();
   }
   return redirect("/login", { "Set-Cookie": sessionCookie("", 0) });
 }
