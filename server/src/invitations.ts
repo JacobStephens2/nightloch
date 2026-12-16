@@ -8,6 +8,8 @@ import { Env } from "./types";
 export const INVITATION_TTL_SECONDS = 7 * 86_400;
 const INVITATION_TTL_DAYS = INVITATION_TTL_SECONDS / 86_400;
 export const MAX_NAME_LENGTH = 80;
+const PRIVACY_URL = "https://nightloch.com/privacy";
+const WATCHDOG_GUIDE_URL = "https://github.com/JacobStephens2/nightloch/blob/main/docs/partner-watchdog-guide.md";
 
 /** The mailbox an address delivers to: no "+tag", and no dots for Gmail. */
 function mailbox(email: string): string {
@@ -100,6 +102,10 @@ ${monitored} has invited you to be one of their accountability Partners in Night
 
 Nightloch watches their Mac for signs that its accountability software was stopped or got around: Tor, content hidden from screen capture, Monitors that stop, and long silences. As a Partner you'd get an email Alert when one of those happens, a weekly Report, and a dashboard showing what needs a conversation. You'd never see their screen.
 
+Privacy: ${PRIVACY_URL}
+
+You can also set up an optional Watchdog in your own account: ${WATCHDOG_GUIDE_URL}
+
 To accept, open this link and press the button:
 
 ${origin}/invite?token=${token}
@@ -119,6 +125,7 @@ export function invitationLanding(token: string): Response {
     "Accept invitation",
     `<h1>Nightloch</h1>
 <p>Accepting makes you a Partner. You'll get email Alerts and a weekly Report, and you can sign in to the dashboard.</p>
+<p>Read the <a href="${PRIVACY_URL}">Privacy page</a> and see how to set up an <a href="${WATCHDOG_GUIDE_URL}">optional Watchdog</a>.</p>
 <form method="post" action="/invite">
   <input type="hidden" name="token" value="${escapeHtml(token)}">
   <button type="submit">Accept and open the dashboard</button>

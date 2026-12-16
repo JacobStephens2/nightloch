@@ -93,10 +93,10 @@ beforeEach(async () => {
 
 async function accountData(accountId: number): Promise<Record<string, number>> {
   const tables = [
-    "access_requests", "account_departures", "accounts", "config_alerts", "config_baseline",
-    "coverage_rollups", "enrollment_codes", "episodes", "gap_state", "heartbeats", "invitations",
-    "login_tokens", "mac_departures", "macs", "monitor_states", "offline_periods", "partners",
-    "power_notices", "report_state", "sent_emails", "sessions", "uninstall_state",
+    "access_requests", "account_departures", "accounts", "config_alerts", "account_config_baseline",
+    "mac_coverage_rollups", "enrollment_codes", "episodes", "mac_gap_state", "heartbeats", "invitations",
+    "login_tokens", "mac_departures", "macs", "mac_monitor_states", "mac_offline_periods", "partners",
+    "mac_power_notices", "account_report_state", "sent_emails", "sessions", "mac_uninstall_state",
   ];
   const counts = await env.DB.batch<{ count: number }>(tables.map((table) =>
     env.DB.prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE ${
@@ -169,12 +169,12 @@ it("keeps the Account usable until Partners receive the final notice, then refus
     env.DB.prepare("INSERT INTO invitations (token_hash, account_id, name, email, invited_at, expires_at) VALUES ('pending-invite', 2, 'Jo', 'jo@example.com', ?, ?)").bind(NOW, NOW + 2 * WEEK),
     env.DB.prepare("INSERT INTO enrollment_codes (code_hash, account_id, expires_at) VALUES ('pending-code', 2, ?)").bind(NOW + 2 * WEEK),
     env.DB.prepare("INSERT INTO episodes (mac_id, account_id, mac_name, signal, subject, started_at, last_seen_at) VALUES (?, 2, 'Workshop Mac', 'monitor_down', 'EverAccountable', ?, ?)").bind(MAC, NOW, NOW),
-    env.DB.prepare("INSERT OR REPLACE INTO gap_state (mac_id, account_id, mac_name, gap_started_at) VALUES (?, 2, 'Workshop Mac', ?)").bind(MAC, NOW),
-    env.DB.prepare("INSERT OR REPLACE INTO power_notices (mac_id, account_id, mac_name, kind, received_at) VALUES (?, 2, 'Workshop Mac', 'sleep', ?)").bind(MAC, NOW),
-    env.DB.prepare("INSERT OR REPLACE INTO uninstall_state (mac_id, account_id, mac_name, uninstalled_at) VALUES (?, 2, 'Workshop Mac', ?)").bind(MAC, NOW),
-    env.DB.prepare("INSERT INTO offline_periods (mac_id, account_id, mac_name, started_at, ended_at, agent_started_at) VALUES (?, 2, 'Workshop Mac', ?, ?, ?)").bind(MAC, NOW, NOW + 60, NOW),
-    env.DB.prepare("INSERT OR REPLACE INTO coverage_rollups (mac_id, account_id, mac_name, hour_start, awake_minutes) VALUES (?, 2, 'Workshop Mac', ?, 15)").bind(MAC, NOW),
-    env.DB.prepare("INSERT OR REPLACE INTO report_state (account_id, week_key, sent_at) VALUES (2, '2026-12-13', ?)").bind(NOW),
+    env.DB.prepare("INSERT OR REPLACE INTO mac_gap_state (mac_id, account_id, mac_name, gap_started_at) VALUES (?, 2, 'Workshop Mac', ?)").bind(MAC, NOW),
+    env.DB.prepare("INSERT OR REPLACE INTO mac_power_notices (mac_id, account_id, mac_name, kind, received_at) VALUES (?, 2, 'Workshop Mac', 'sleep', ?)").bind(MAC, NOW),
+    env.DB.prepare("INSERT OR REPLACE INTO mac_uninstall_state (mac_id, account_id, mac_name, uninstalled_at) VALUES (?, 2, 'Workshop Mac', ?)").bind(MAC, NOW),
+    env.DB.prepare("INSERT INTO mac_offline_periods (mac_id, account_id, mac_name, started_at, ended_at, agent_started_at) VALUES (?, 2, 'Workshop Mac', ?, ?, ?)").bind(MAC, NOW, NOW + 60, NOW),
+    env.DB.prepare("INSERT OR REPLACE INTO mac_coverage_rollups (mac_id, account_id, mac_name, hour_start, awake_minutes) VALUES (?, 2, 'Workshop Mac', ?, 15)").bind(MAC, NOW),
+    env.DB.prepare("INSERT OR REPLACE INTO account_report_state (account_id, week_key, sent_at) VALUES (2, '2026-12-13', ?)").bind(NOW),
     env.DB.prepare("INSERT INTO config_alerts (account_id, body, email_retry_at) VALUES (2, 'Pending Alert', ?)").bind(NOW + 2 * WEEK),
   ]);
   expect(Object.entries(await accountData(2)).filter(([, count]) => count === 0)).toEqual([]);

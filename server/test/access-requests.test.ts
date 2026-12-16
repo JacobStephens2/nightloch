@@ -167,24 +167,25 @@ it.each([
   { stored: "\tRobin@Example.org\n", firstAccount: false, email: "robin@example.org" },
   { stored: "Élodie@example.org", firstAccount: false, email: "élodie@example.org" },
 ])("recognizes the legacy Monitored User address $stored during approval", async ({ stored, firstAccount, email }) => {
+  const { fetch, sent, signIn } = setup();
+  expect((await fetch("https://nightloch.com/request-access", { name: "Robin", email })).status).toBe(200);
+  const operator = await signIn(OPERATOR, "/operator/login");
+  const id = approvalId(await (await fetch(REQUESTS, undefined, operator)).text());
+
   if (firstAccount) {
     await env.DB.prepare("UPDATE accounts SET monitored_user_email = ? WHERE id = 1").bind(stored).run();
   } else {
     await env.DB.prepare("INSERT INTO accounts (monitored_user_email, created_at) VALUES (?, 1)").bind(stored).run();
   }
-  const { fetch, sent, signIn } = setup();
   await signIn(email);
   expect(sent.filter((message) => message.to.includes(email))).toHaveLength(1);
 
-  expect((await fetch("https://nightloch.com/request-access", { name: "Robin", email })).status).toBe(200);
-  const operator = await signIn(OPERATOR, "/operator/login");
   const page = await (await fetch(REQUESTS, undefined, operator)).text();
   expect(page).toContain("Already has an Account");
   expect(page).not.toContain('name="id"');
 
-  const id = await env.DB.prepare("SELECT id FROM access_requests WHERE email = ?").bind(email).first<number>("id");
   const before = sent.length;
-  expect((await fetch(REQUESTS, { id: String(id) }, operator)).status).toBe(303);
+  expect((await fetch(REQUESTS, { id }, operator)).status).toBe(303);
   expect(sent).toHaveLength(before);
   await fetch("/login", { email });
   expect(sent.slice(before)).toHaveLength(1);

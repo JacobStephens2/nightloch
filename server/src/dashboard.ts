@@ -202,21 +202,23 @@ function talkedCell(e: EpisodeRow, viewer: DashboardViewer, nowSec: number): str
   return viewer.partnerName !== null ? talkedForm(e, viewer.accountId, false) : `<span class="muted">Waiting for a Partner to confirm you talked</span>`;
 }
 
-function renderEpisodes(episodes: EpisodeRow[], showMac: boolean, nowSec: number, lastCell?: (e: EpisodeRow) => string): string {
+type MacLabel = (mac: Pick<EpisodeRow, "mac_id" | "mac_name">) => string;
+
+function renderEpisodes(episodes: EpisodeRow[], macLabel: MacLabel | undefined, nowSec: number, lastCell?: (e: EpisodeRow) => string): string {
   const rows = episodes
     .map(
       (e) => `<tr>
 <td>${formatWhen(e, nowSec)}</td>
 <td>${escapeHtml(e.explained ? "Mac was offline" : signalLabel(e.signal))}<br><span class="muted">${escapeHtml(e.detail ?? "")}</span></td>
-<td>${escapeHtml(e.subject)}</td>${showMac ? `\n<td>${escapeHtml(e.mac_name)}</td>` : ""}
+<td>${escapeHtml(e.subject)}</td>${macLabel ? `\n<td>${escapeHtml(macLabel(e))}</td>` : ""}
 <td><span class="tag">${e.delivery === "dashboard" ? "Dashboard only" : "Emailed"}</span></td>${lastCell ? `\n<td>${lastCell(e)}</td>` : ""}
 </tr>`
     )
     .join("");
-  return `<table><tr><th>When</th><th>What</th><th>App / check</th>${showMac ? "<th>Mac</th>" : ""}<th>Delivery</th>${lastCell ? "<th>Conversation</th>" : ""}</tr>${rows}</table>`;
+  return `<table><tr><th>When</th><th>What</th><th>App / check</th>${macLabel ? "<th>Mac</th>" : ""}<th>Delivery</th>${lastCell ? "<th>Conversation</th>" : ""}</tr>${rows}</table>`;
 }
 
-function renderFalseAlarms(episodes: EpisodeRow[], showMac: boolean, nowSec: number): string {
+function renderFalseAlarms(episodes: EpisodeRow[], macLabel: MacLabel | undefined, nowSec: number): string {
   if (episodes.length === 0) return "";
   const groups = new Map<string, EpisodeRow[]>();
   for (const e of episodes) {
@@ -226,7 +228,7 @@ function renderFalseAlarms(episodes: EpisodeRow[], showMac: boolean, nowSec: num
   const sections = [...groups]
     .map(
       ([reason, rows]) =>
-        `<details><summary>${escapeHtml(reason)} <span class="tag">${rows.length}</span></summary>${renderEpisodes(rows, showMac, nowSec)}</details>`
+        `<details><summary>${escapeHtml(reason)} <span class="tag">${rows.length}</span></summary>${renderEpisodes(rows, macLabel, nowSec)}</details>`
     )
     .join("");
   return `<h2>Known false alarms (${episodes.length})</h2>
@@ -379,23 +381,23 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
   ).bind(accountId).all<MacRow>();
 
   const { results: gaps } = await env.DB.prepare(
-    `SELECT mac_name, gap_started_at, alert_sent_at FROM gap_state
+    `SELECT mac_id, mac_name, gap_started_at, alert_sent_at FROM mac_gap_state
      WHERE account_id = ? AND alert_sent_at IS NOT NULL AND departure_ended_at IS NULL`
-  ).bind(accountId).all<{ mac_name: string; gap_started_at: number | null; alert_sent_at: number }>();
+  ).bind(accountId).all<Pick<MacRow, "mac_id" | "mac_name"> & { gap_started_at: number | null; alert_sent_at: number }>();
 
   const { results: uninstalls } = await env.DB.prepare(
-    "SELECT mac_name, uninstalled_at FROM uninstall_state WHERE account_id = ?"
+    "SELECT mac_name, uninstalled_at FROM mac_uninstall_state WHERE account_id = ?"
   ).bind(accountId).all<{ mac_name: string; uninstalled_at: number }>();
 
   // Checks the server last recorded as failing, per Mac.
   const { results: failingChecks } = await env.DB.prepare(
-    "SELECT mac_id, monitor_key FROM monitor_states WHERE account_id = ? AND is_healthy = 0"
+    "SELECT mac_id, monitor_key FROM mac_monitor_states WHERE account_id = ? AND is_healthy = 0"
   ).bind(accountId).all<{ mac_id: string; monitor_key: string }>();
   const lostFor = (macId: string) =>
     new Set(failingChecks.filter((r) => r.mac_id === macId).map((r) => r.monitor_key));
 
   const { results: sleeps } = await env.DB.prepare(
-    "SELECT mac_id, kind, received_at FROM power_notices WHERE account_id = ? AND kind != 'wake'"
+    "SELECT mac_id, kind, received_at FROM mac_power_notices WHERE account_id = ? AND kind != 'wake'"
   ).bind(accountId).all<{ mac_id: string; kind: string; received_at: number }>();
 
   // The order decides what the limit drops: false alarms first, Tor and outages last.
@@ -421,18 +423,20 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
   const other = open.filter((e) => !needsConversation(e));
   const falseAlarms = episodes.filter((e) => e.false_alarm !== null);
   const showMac = new Set([...macs, ...episodes].map((r) => r.mac_id)).size > 1;
+  const macLabel: MacLabel = ({ mac_id, mac_name }) => macLabels.get(mac_id) ?? mac_name;
+  const episodeMacLabel = showMac ? macLabel : undefined;
 
   const problems = [
     ...uninstalls.map((u) => `Nightloch was uninstalled from ${u.mac_name} on ${formatEasternDateTime(u.uninstalled_at)}`),
-    ...gaps.map((g) => `No Heartbeats from ${g.mac_name} since ${formatEasternDateTime(g.gap_started_at ?? g.alert_sent_at)}`),
+    ...gaps.map((g) => `No Heartbeats from ${macLabel(g)} since ${formatEasternDateTime(g.gap_started_at ?? g.alert_sent_at)}`),
     ...macs.flatMap((m) => {
       const monitors = parseMonitors(m.monitors_json);
       const lost = lostFor(m.mac_id);
       return CHECKS.flatMap((key) =>
         monitors[key] === false
-          ? [`${MONITOR_LABELS[key]} is failing on ${m.mac_name}`]
+          ? [`${MONITOR_LABELS[key]} is failing on ${macLabel(m)}`]
           : isLost(monitors, key, lost)
-            ? [`${MONITOR_LABELS[key]} can no longer be checked on ${m.mac_name}`]
+            ? [`${MONITOR_LABELS[key]} can no longer be checked on ${macLabel(m)}`]
             : []
       );
     }),
@@ -462,7 +466,7 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
       const time = c
         ? `Awake about ${hours(c.awake_m)}<br>Asleep or off ${hours(c.sleep_m)}<br>${c.offline_m > 0 ? `Offline ${hours(c.offline_m)}<br>` : ""}<span class="${c.gap_m > 0 ? "bad" : "ok"}">Unexplained ${hours(c.gap_m)}</span>`
         : "";
-      return `<tr><td>${escapeHtml(macLabels.get(m.mac_id) ?? m.mac_name)}</td><td>${escapeHtml(formatEasternDateTime(m.received_at))}<br><span class="muted">${escapeHtml(state)}</span></td><td>${time}</td><td>${renderChecks(parseMonitors(m.monitors_json), lostFor(m.mac_id))}</td></tr>`;
+      return `<tr><td>${escapeHtml(macLabel(m))}</td><td>${escapeHtml(formatEasternDateTime(m.received_at))}<br><span class="muted">${escapeHtml(state)}</span></td><td>${time}</td><td>${renderChecks(parseMonitors(m.monitors_json), lostFor(m.mac_id))}</td></tr>`;
     })
     .join("");
 
@@ -474,15 +478,15 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
 <div class="note">${headline}</div>
 ${renderUpdateNotices(supportMacs, await latestReleaseVersion(env.DB))}
 <h2>Needs a conversation (last ${EPISODE_WINDOW_DAYS} days)</h2>
-${conversation.length > 0 ? renderEpisodes(conversation, showMac, nowSec, lastCell) : `<p class="muted">${talked.length > 0 ? "Nothing waiting." : "Nothing recorded."}</p>`}
-${talked.length > 0 ? `<details><summary>Talked about <span class="tag">${talked.length}</span></summary>${renderEpisodes(talked, showMac, nowSec, lastCell)}</details>` : ""}
-${other.length > 0 ? `<h2>Other detections</h2>\n${renderEpisodes(other, showMac, nowSec)}` : ""}
+${conversation.length > 0 ? renderEpisodes(conversation, episodeMacLabel, nowSec, lastCell) : `<p class="muted">${talked.length > 0 ? "Nothing waiting." : "Nothing recorded."}</p>`}
+${talked.length > 0 ? `<details><summary>Talked about <span class="tag">${talked.length}</span></summary>${renderEpisodes(talked, episodeMacLabel, nowSec, lastCell)}</details>` : ""}
+${other.length > 0 ? `<h2>Other detections</h2>\n${renderEpisodes(other, episodeMacLabel, nowSec)}` : ""}
 <h2>Coverage</h2>
 <table><tr><th>Mac</th><th>Last Heartbeat</th><th>Last ${COVERAGE_WINDOW_DAYS} days</th><th>Checks</th></tr>${macRows || `<tr><td colspan="4" class="muted">No Heartbeats yet.</td></tr>`}</table>
 ${renderMacs(viewer, supportMacs, nowSec, enrollmentCode)}
 ${await renderPartners(env, viewer, nowSec)}
 ${await renderAccountDeparture(env.DB, viewer, nowSec)}
-${renderFalseAlarms(falseAlarms, showMac, nowSec)}
+${renderFalseAlarms(falseAlarms, episodeMacLabel, nowSec)}
 ${deliveryNote(env)}
 <p class="muted">Times are Eastern. Episodes based on sightings close after ${EPISODE_CLOSE_MINUTES} minutes without a new sighting.${episodes.length === EPISODE_LIMIT ? ` Only ${EPISODE_LIMIT} entries are shown; older false alarms are left out first.` : ""}</p>`,
     200,

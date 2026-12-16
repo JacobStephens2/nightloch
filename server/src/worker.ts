@@ -74,7 +74,7 @@ function preparePowerNotice(
 ): D1PreparedStatement {
   return db
     .prepare(
-      `INSERT INTO power_notices (mac_id, account_id, mac_name, kind, received_at)
+      `INSERT INTO mac_power_notices (mac_id, account_id, mac_name, kind, received_at)
        SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM macs WHERE id = ?1)
        ON CONFLICT(mac_id) DO UPDATE SET mac_name = excluded.mac_name, kind = excluded.kind, received_at = excluded.received_at`
     )
@@ -83,7 +83,7 @@ function preparePowerNotice(
 
 async function uninstalledSince(db: D1Database, macId: string, sinceSec: number): Promise<boolean> {
   const row = await db
-    .prepare("SELECT 1 FROM uninstall_state WHERE mac_id = ? AND uninstalled_at >= ?")
+    .prepare("SELECT 1 FROM mac_uninstall_state WHERE mac_id = ? AND uninstalled_at >= ?")
     .bind(macId, sinceSec)
     .first();
   return row !== null;
@@ -96,7 +96,7 @@ async function uninstalledSince(db: D1Database, macId: string, sinceSec: number)
  */
 async function unconfirmedSilence(db: D1Database, macId: string, nowSec: number): Promise<number | null> {
   const notice = await db
-    .prepare("SELECT kind FROM power_notices WHERE mac_id = ? AND kind != 'wake'")
+    .prepare("SELECT kind FROM mac_power_notices WHERE mac_id = ? AND kind != 'wake'")
     .bind(macId)
     .first();
   if (!notice) {
@@ -176,7 +176,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         }
 
         const existingGap = await env.DB.prepare(
-          "SELECT alert_sent_at, gap_started_at FROM gap_state WHERE mac_id = ? AND departure_ended_at IS NULL"
+          "SELECT alert_sent_at, gap_started_at FROM mac_gap_state WHERE mac_id = ? AND departure_ended_at IS NULL"
         )
           .bind(mac.mac_id)
           .first<{ alert_sent_at: number | null; gap_started_at: number | null }>();
@@ -186,10 +186,10 @@ export function createWorker(overrides: WorkerOverrides = {}) {
 
         await recordHeartbeat(env.DB, mac, payload, nowSec);
 
-        await env.DB.prepare("DELETE FROM uninstall_state WHERE mac_id = ?")
+        await env.DB.prepare("DELETE FROM mac_uninstall_state WHERE mac_id = ?")
           .bind(mac.mac_id)
           .run();
-        await env.DB.prepare("DELETE FROM power_notices WHERE mac_id = ?")
+        await env.DB.prepare("DELETE FROM mac_power_notices WHERE mac_id = ?")
           .bind(mac.mac_id)
           .run();
 
@@ -340,7 +340,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         // can then close only a Gap that is still open when it revokes the Mac.
         const settled = [
           preparePowerNotice(env.DB, mac, "wake", nowSec),
-          env.DB.prepare("DELETE FROM gap_state WHERE mac_id = ? AND departure_ended_at IS NULL").bind(mac.mac_id),
+          env.DB.prepare("DELETE FROM mac_gap_state WHERE mac_id = ? AND departure_ended_at IS NULL").bind(mac.mac_id),
         ];
         let covered = true;
         if (
@@ -376,14 +376,14 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         }
 
         await env.DB.prepare(
-          `INSERT INTO uninstall_state (mac_id, account_id, mac_name, uninstalled_at) VALUES (?, ?, ?, ?)
+          `INSERT INTO mac_uninstall_state (mac_id, account_id, mac_name, uninstalled_at) VALUES (?, ?, ?, ?)
            ON CONFLICT(mac_id) DO UPDATE SET mac_name = excluded.mac_name, uninstalled_at = excluded.uninstalled_at`
         )
           .bind(mac.mac_id, mac.account_id, mac.mac_name, nowSec)
           .run();
 
         const openGap = await env.DB.prepare(
-          "SELECT gap_started_at FROM gap_state WHERE mac_id = ? AND departure_ended_at IS NULL"
+          "SELECT gap_started_at FROM mac_gap_state WHERE mac_id = ? AND departure_ended_at IS NULL"
         )
           .bind(mac.mac_id)
           .first<{ gap_started_at: number | null }>();
@@ -393,7 +393,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
             "Heartbeats stopped, then Nightloch was uninstalled", undefined, "started"
           );
         } else if (openGap) {
-          await env.DB.prepare("DELETE FROM gap_state WHERE mac_id = ? AND departure_ended_at IS NULL")
+          await env.DB.prepare("DELETE FROM mac_gap_state WHERE mac_id = ? AND departure_ended_at IS NULL")
             .bind(mac.mac_id)
             .run();
         }
@@ -440,9 +440,9 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           EXISTS (SELECT 1 FROM mac_departures WHERE outcome IS NULL AND start_notified = 1 AND ends_at <= ?1) AS completion_due,
           EXISTS (SELECT 1 FROM mac_departures WHERE notice_retry_at <= ?1) AS notice_due,
           EXISTS (SELECT 1 FROM account_departures WHERE ${ACCOUNT_DEPARTURE_NOTICE_DUE}) AS account_notice_due,
-          EXISTS (SELECT 1 FROM gap_state WHERE departure_ended_at IS NOT NULL AND email_retry_at <= ?1) AS gap_alert_due`
+          EXISTS (SELECT 1 FROM mac_gap_state WHERE departure_ended_at IS NOT NULL AND email_retry_at <= ?1) AS gap_alert_due`
         ).bind(nowSec),
-        ...(hourly ? [env.DB.prepare("DELETE FROM gap_state WHERE departure_ended_at < ? AND email_retry_at IS NULL")
+        ...(hourly ? [env.DB.prepare("DELETE FROM mac_gap_state WHERE departure_ended_at < ? AND email_retry_at IS NULL")
           .bind(nowSec - REPORT_HISTORY_DAYS * 86_400)] : []),
       ]);
       if (departureWork.completion_due) {

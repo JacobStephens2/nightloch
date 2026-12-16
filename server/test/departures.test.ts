@@ -70,7 +70,7 @@ function setup(deliver?: (message: EmailMessage) => Promise<void>) {
   const advance = (seconds: number) => { now += seconds * 1000; };
   const scheduled = () => worker.scheduled({ cron: "* * * * *" } as ScheduledController, env);
   const notices = () => sent.filter((message) => message.subject === SUBJECT);
-  return { advance, change, checkIn, dashboard, notices, scheduled, sent, signIn };
+  return { advance, change, checkIn, dashboard, notices, post, request, scheduled, sent, signIn };
 }
 
 beforeAll(async () => {
@@ -79,11 +79,12 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   await env.DB.batch([
-    ...["mac_departures", "heartbeats", "episodes", "gap_state", "monitor_states", "sessions", "login_tokens", "sent_emails"]
+    ...["mac_departures", "heartbeats", "episodes", "mac_gap_state", "mac_monitor_states", "sessions", "login_tokens", "sent_emails"]
       .map((table) => env.DB.prepare(`DELETE FROM ${table}`)),
     env.DB.prepare("DELETE FROM macs WHERE id <> 'legacy'"),
     env.DB.prepare("INSERT OR IGNORE INTO macs (id, account_id) VALUES ('legacy', 1)"),
     env.DB.prepare("INSERT OR REPLACE INTO accounts (id, monitored_user_email, created_at) VALUES (2, ?, 1)").bind(MONITORED),
+    env.DB.prepare("DELETE FROM partners WHERE account_id = 2"),
     env.DB.prepare(`INSERT OR REPLACE INTO partners (account_id, name, email, active) VALUES
       (1, 'Pat', 'pat@example.com', 1), (2, 'Sam', ?, 1), (2, 'Jo', ?, 1), (2, 'Former Partner', 'former@example.com', 0)`)
       .bind(PARTNER, OTHER_PARTNER),
@@ -106,6 +107,30 @@ it("starts a seven-day Mac Departure and tells every active Partner on that Acco
     expect(html).toContain("Departure ends");
     expect(html).toContain('datetime="2026-12-22T15:01:00.000Z"');
   }
+});
+
+it("emails a Partner who accepts during the Mac Departure start notice", async () => {
+  const newPartner = "new-partner@example.com";
+  let token = "";
+  let acceptance: Response | undefined;
+  const { advance, change, notices, post, scheduled, sent, signIn } = setup(async (message) => {
+    if (message.subject === SUBJECT && message.text.includes("started a 7-day Departure") && !acceptance) {
+      acceptance = await post("/invite", { token });
+    }
+  });
+
+  const session = await signIn(MONITORED);
+  expect((await post(`${DASHBOARD}/invite`, { name: "New Partner", email: newPartner }, session)).status)
+    .toBe(303);
+  token = sent.at(-1)!.text.match(/\/invite\?token=([a-f0-9]{64})/)![1];
+
+  expect((await change("start", session)).status).toBe(303);
+  expect(acceptance?.status).toBe(303);
+  advance(6 * 60);
+  await scheduled();
+
+  const startNotices = notices().filter(({ text }) => text.includes("started a 7-day Departure"));
+  expect(startNotices.some(({ to }) => to.includes(newPartner))).toBe(true);
 });
 
 it("cancels a Departure, tells the Partners and leaves the Mac reporting past the old deadline", async () => {
@@ -268,11 +293,15 @@ it("preserves a Dashboard-only Heartbeat Gap when the Mac is removed", async () 
   expect(await (await dashboard(monitoredUserCookie)).text()).toContain(`No Heartbeats from ${MAC_NAME}`);
   advance(9 * 60);
   await scheduled();
-  const episode = await env.DB.prepare(
-    "SELECT started_at, ended_at, delivery FROM episodes WHERE mac_id = ? AND signal = 'heartbeat_gap'"
-  ).bind(MAC_ID).first();
-  expect(episode).toMatchObject({ started_at: NOW / 1000 + WEEK - 20 * 60, ended_at: NOW / 1000 + WEEK, delivery: "dashboard" });
+  const episode = gapEpisodeRows(await (await dashboard(monitoredUserCookie)).text());
+  expect(episode).toHaveLength(1);
+  expect(episode[0]).toContain("(20m)");
+  expect(episode[0]).toContain("Dashboard only");
 });
+
+function gapEpisodeRows(html: string): string[] {
+  return (html.match(/<tr>[\s\S]*?<\/tr>/g) ?? []).filter((row) => row.includes(">No Heartbeats</td>"));
+}
 
 it("preserves the Heartbeat Gap that is ongoing when a Mac Departure completes", async () => {
   const { advance, change, checkIn, dashboard, scheduled, signIn } = setup();
@@ -285,10 +314,9 @@ it("preserves the Heartbeat Gap that is ongoing when a Mac Departure completes",
   expect(await (await dashboard(partnerCookie)).text()).toContain("No Heartbeats from Workshop Mac");
   advance(60);
   await scheduled();
-  const episode = await env.DB.prepare(
-    "SELECT started_at, ended_at, delivery FROM episodes WHERE account_id = 2 AND mac_id = ? AND signal = 'heartbeat_gap'"
-  ).bind(MAC_ID).first();
-  expect(episode).toMatchObject({ started_at: NOW / 1000, ended_at: NOW / 1000 + WEEK });
+  const episodes = gapEpisodeRows(await (await dashboard(partnerCookie)).text());
+  expect(episodes).toHaveLength(1);
+  expect(episodes[0]).toContain("Dec 15, 10:01 AM – Dec 22, 10:01 AM EST (168h)");
 });
 
 it("checks Heartbeat Gaps when the Departure notice lease fails", async () => {
@@ -313,28 +341,22 @@ it("checks Heartbeat Gaps when the Departure notice lease fails", async () => {
 });
 
 it("does not acknowledge the start notice when there was no Partner to notify", async () => {
-  const { change, notices, signIn } = setup();
+  const { change, dashboard, notices, signIn } = setup();
   const monitoredUserCookie = await signIn(MONITORED);
   await env.DB.prepare("UPDATE partners SET active = 0 WHERE account_id = 2").run();
   await change("start", monitoredUserCookie);
   expect(notices()).toHaveLength(0);
-  const departure = await env.DB.prepare(
-    "SELECT start_notified FROM mac_departures WHERE account_id = 2 AND mac_id = ?"
-  ).bind(MAC_ID).first<{ start_notified: number }>();
-  expect(departure?.start_notified ?? 0).toBe(0);
+  expect(await (await dashboard(monitoredUserCookie)).text()).toContain("Waiting to email Partners");
 });
 
 it("keeps the Heartbeat Gap when a check-in closes it as Departure revokes the Mac", async () => {
-  const { advance, change, checkIn, scheduled, signIn } = setup();
+  const { advance, change, checkIn, dashboard, scheduled, signIn } = setup();
   const monitoredUserCookie = await signIn(MONITORED);
   expect((await checkIn()).status).toBe(200);
   expect((await change("start", monitoredUserCookie)).status).toBe(303);
   advance(WEEK - 60);
   await scheduled();
-  const open = await env.DB.prepare(
-    "SELECT alert_sent_at FROM gap_state WHERE mac_id = ? AND departure_ended_at IS NULL"
-  ).bind(MAC_ID).first<{ alert_sent_at: number }>();
-  expect(open?.alert_sent_at).toBeTruthy();
+  expect(await (await dashboard(monitoredUserCookie)).text()).toContain(`No Heartbeats from ${MAC_NAME}`);
 
   // The check-in deletes the open Gap before it writes the Episode. Completion can revoke the
   // Mac in that gap, and the Episode insert then matches no Mac, so neither side keeps the record.
@@ -348,7 +370,7 @@ it("keeps the Heartbeat Gap when a check-in closes it as Departure revokes the M
       if (property === "prepare") {
         return (sql: string) => {
           const statement = target.prepare(sql);
-          if (!sql.includes("DELETE FROM gap_state") || !sql.includes("departure_ended_at IS NULL")) return statement;
+          if (!sql.includes("DELETE FROM mac_gap_state") || !sql.includes("departure_ended_at IS NULL")) return statement;
           return {
             bind(...values: unknown[]) {
               const bound = statement.bind(...values);
@@ -391,8 +413,48 @@ it("keeps the Heartbeat Gap when a check-in closes it as Departure revokes the M
     releaseCheckIn();
   }
   expect((await closing).status).toBe(200);
-  expect(await env.DB.prepare("SELECT id FROM macs WHERE id = ?").bind(MAC_ID).first()).toBeNull();
-  expect(await env.DB.prepare(
-    "SELECT COUNT(*) AS count FROM episodes WHERE account_id = 2 AND mac_id = ? AND signal = 'heartbeat_gap'"
-  ).bind(MAC_ID).first<number>("count")).toBe(1);
+  expect((await checkIn()).status).toBe(401);
+  const html = await (await dashboard(monitoredUserCookie)).text();
+  expect(gapEpisodeRows(html)).toHaveLength(1);
+});
+
+it("identifies same-named Macs in the Episodes table and Gap summary", async () => {
+  const { advance, checkIn, dashboard, post, request, scheduled, signIn } = setup();
+  const owner = await signIn(MONITORED);
+  const codeReply = await post(`${DASHBOARD}/enrollment-code`, {}, owner);
+  const code = (await codeReply.text()).match(/<pre>([a-f0-9]{64})<\/pre>/)?.[1];
+  expect(code).toBeDefined();
+  const enrolled = await request("/v1/enroll", {
+    method: "POST", body: JSON.stringify({ code, macName: MAC_NAME }),
+  });
+  expect(enrolled.status).toBe(201);
+  const { macId, signingKey } = await enrolled.json<{ macId: string; signingKey: string }>();
+  expect((await checkIn(macId, signingKey, false)).status).toBe(200);
+  expect((await checkIn(MAC_ID, KEY, false)).status).toBe(200);
+  advance(11 * 60);
+  expect((await checkIn()).status).toBe(200);
+  await scheduled();
+  const page = await (await dashboard(owner)).text();
+  expect(page).toContain(`${MAC_NAME} (${MAC_ID})`);
+  expect(page).toContain(`${MAC_NAME} (${macId})`);
+  const episodeRows = page.split("<h2>Coverage</h2>")[0];
+  expect.soft(episodeRows).toContain(`<td>${MAC_NAME} (${MAC_ID})</td>`);
+  expect.soft(episodeRows).toContain(`<td>${MAC_NAME} (${macId})</td>`);
+  expect.soft(page).toContain(`No Heartbeats from ${MAC_NAME} (${macId})`);
+});
+
+it("closes the Monitor Episode when the Mac finishes Departure", async () => {
+  const { advance, change, checkIn, dashboard, scheduled, signIn } = setup();
+  const owner = await signIn(MONITORED);
+  expect((await checkIn(MAC_ID, KEY, false)).status).toBe(200);
+  expect((await change("start", owner)).status).toBe(303);
+  advance(WEEK);
+  await scheduled();
+  expect((await checkIn()).status).toBe(401);
+  const page = await (await dashboard(owner)).text();
+  expect(page).toContain("EverAccountable");
+  const rows = page.match(/<tr>[\s\S]*?<\/tr>/g)!;
+  const episode = rows.find((row) => row.includes("Stopped or became unhealthy"))!;
+  expect(episode).toBeDefined();
+  expect(episode).not.toContain("Ongoing");
 });

@@ -3,7 +3,7 @@ import { Mac } from "./macs";
 import { EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, MonitorSnapshot } from "./types";
 
 /** Episodes written on a check transition stay open until recovery. */
-const RECOVERY_SIGNALS = ["nightloch_health", "monitor_down"] as const;
+export const RECOVERY_SIGNALS = ["nightloch_health", "monitor_down"] as const;
 type RecoverySignal = (typeof RECOVERY_SIGNALS)[number];
 
 export function endsOnRecovery(signal: EpisodeSignal): boolean {
@@ -178,7 +178,7 @@ export async function processMonitorTransitions(
   for (const key of keys) {
     const reported = monitors[key] !== undefined && monitors[key] !== null;
     const existing = await db
-      .prepare("SELECT is_healthy FROM monitor_states WHERE mac_id = ? AND monitor_key = ?")
+      .prepare("SELECT is_healthy FROM mac_monitor_states WHERE mac_id = ? AND monitor_key = ?")
       .bind(mac.mac_id, key)
       .first<{ is_healthy: number }>();
     // Never checked yet (e.g. no Full Disk Access): nothing to say. A check that used to
@@ -191,7 +191,7 @@ export async function processMonitorTransitions(
     if (!existing) {
       await db
         .prepare(
-          "INSERT INTO monitor_states (mac_id, account_id, mac_name, monitor_key, is_healthy, changed_at) VALUES (?, ?, ?, ?, ?, ?)"
+          "INSERT INTO mac_monitor_states (mac_id, account_id, mac_name, monitor_key, is_healthy, changed_at) VALUES (?, ?, ?, ?, ?, ?)"
         )
         .bind(mac.mac_id, mac.account_id, mac.mac_name, key, currentHealthy ? 1 : 0, nowSec)
         .run();
@@ -205,7 +205,7 @@ export async function processMonitorTransitions(
     if (wasHealthy !== currentHealthy) {
       await db
         .prepare(
-          "UPDATE monitor_states SET mac_name = ?, is_healthy = ?, changed_at = ? WHERE mac_id = ? AND monitor_key = ?"
+          "UPDATE mac_monitor_states SET mac_name = ?, is_healthy = ?, changed_at = ? WHERE mac_id = ? AND monitor_key = ?"
         )
         .bind(mac.mac_name, currentHealthy ? 1 : 0, nowSec, mac.mac_id, key)
         .run();

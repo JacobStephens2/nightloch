@@ -34,11 +34,11 @@ export function prepareCoverage(
   if (secondsByHour.size === 0) return [];
   const hours = Array.from(secondsByHour, ([hourStart, seconds]) => [hourStart, Math.max(1, Math.round(seconds / 60))]);
   return [db.prepare(
-    `INSERT INTO coverage_rollups (mac_id, account_id, mac_name, hour_start, ${bucket})
+    `INSERT INTO mac_coverage_rollups (mac_id, account_id, mac_name, hour_start, ${bucket})
      SELECT ?1, ?2, ?3, json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?4)
      WHERE EXISTS (SELECT 1 FROM macs WHERE id = ?1)${extraPredicate}
      ON CONFLICT(mac_id, hour_start) DO UPDATE SET
-       ${bucket} = MIN(60, coverage_rollups.${bucket} + excluded.${bucket})`
+       ${bucket} = MIN(60, mac_coverage_rollups.${bucket} + excluded.${bucket})`
   ).bind(mac.mac_id, mac.account_id, mac.mac_name, JSON.stringify(hours))];
 }
 
@@ -60,14 +60,14 @@ export async function coverageBetween(db: D1Database, accountId: number, startSe
               COALESCE(SUM(explained_sleep_minutes), 0) AS sleep_m,
               COALESCE(SUM(offline_minutes), 0) AS offline_m,
               COALESCE(SUM(unexplained_gap_minutes), 0) AS gap_m
-       FROM coverage_rollups
+       FROM mac_coverage_rollups
        WHERE account_id = ? AND hour_start >= ? AND hour_start <= ?
        GROUP BY mac_id`
     )
     .bind(accountId, Math.floor(startSec / 3600) * 3600, endSec)
     .all<Coverage>();
   const { results: gaps } = await db.prepare(
-    `SELECT mac_id, mac_name, gap_started_at, departure_ended_at FROM gap_state
+    `SELECT mac_id, mac_name, gap_started_at, departure_ended_at FROM mac_gap_state
      WHERE account_id = ? AND gap_started_at IS NOT NULL AND (departure_ended_at IS NULL OR departure_ended_at > ?)`
   ).bind(accountId, startSec)
     .all<{ mac_id: string; mac_name: string; gap_started_at: number; departure_ended_at: number | null }>();
@@ -102,7 +102,7 @@ export async function rollupAndPrune(db: D1Database, nowSec: number): Promise<vo
   const historyCutoff = nowSec - REPORT_HISTORY_DAYS * 86_400;
   await db.batch([
     db.prepare(
-      `INSERT INTO coverage_rollups (mac_id, account_id, mac_name, hour_start, awake_minutes)
+      `INSERT INTO mac_coverage_rollups (mac_id, account_id, mac_name, hour_start, awake_minutes)
        SELECT mac_id, account_id, MAX(mac_name),
               CAST(received_at / 3600 AS INTEGER) * 3600 AS hour_start,
               MIN(60, COUNT(*))
@@ -110,13 +110,13 @@ export async function rollupAndPrune(db: D1Database, nowSec: number): Promise<vo
        WHERE received_at >= ? OR received_at < ?
        GROUP BY +mac_id, account_id, hour_start
        ON CONFLICT(mac_id, hour_start) DO UPDATE SET awake_minutes = excluded.awake_minutes
-       WHERE excluded.awake_minutes > coverage_rollups.awake_minutes` // The + keeps SQLite from walking the whole Mac index.
+       WHERE excluded.awake_minutes > mac_coverage_rollups.awake_minutes` // The + keeps SQLite from walking the whole Mac index.
     ).bind(windowStart, heartbeatCutoff),
     db.prepare("DELETE FROM heartbeats WHERE received_at < ?").bind(heartbeatCutoff),
-    db.prepare("DELETE FROM offline_periods WHERE ended_at < ?").bind(heartbeatCutoff),
-    db.prepare("DELETE FROM coverage_rollups WHERE hour_start < ?").bind(historyCutoff),
+    db.prepare("DELETE FROM mac_offline_periods WHERE ended_at < ?").bind(heartbeatCutoff),
+    db.prepare("DELETE FROM mac_coverage_rollups WHERE hour_start < ?").bind(historyCutoff),
     db.prepare("DELETE FROM episodes WHERE ended_at IS NOT NULL AND ended_at < ?").bind(historyCutoff),
-    db.prepare("DELETE FROM monitor_states WHERE changed_at < ?").bind(historyCutoff),
+    db.prepare("DELETE FROM mac_monitor_states WHERE changed_at < ?").bind(historyCutoff),
   ]);
 }
 
@@ -172,7 +172,7 @@ export async function sendWeeklyReports(
     `SELECT id FROM accounts
      WHERE EXISTS (SELECT 1 FROM partners WHERE account_id = accounts.id AND active = 1)
        AND NOT EXISTS (
-         SELECT 1 FROM report_state WHERE account_id = accounts.id AND week_key = ?
+         SELECT 1 FROM account_report_state WHERE account_id = accounts.id AND week_key = ?
            AND (sent_at IS NOT NULL OR claim_expires_at > ?)
        )
      ORDER BY id`
@@ -199,11 +199,11 @@ async function deliverWeeklyReport(
 ): Promise<void> {
   const claimExpiresAt = nowSec + REPORT_CLAIM_SECONDS;
   const claim = await db.prepare(
-    `INSERT INTO report_state (account_id, week_key, claim_expires_at) VALUES (?, ?, ?)
+    `INSERT INTO account_report_state (account_id, week_key, claim_expires_at) VALUES (?, ?, ?)
      ON CONFLICT(account_id) DO UPDATE SET week_key = excluded.week_key, sent_at = NULL,
        claim_expires_at = excluded.claim_expires_at
-     WHERE report_state.week_key <> excluded.week_key
-        OR (report_state.sent_at IS NULL AND COALESCE(report_state.claim_expires_at, 0) <= ?)`
+     WHERE account_report_state.week_key <> excluded.week_key
+        OR (account_report_state.sent_at IS NULL AND COALESCE(account_report_state.claim_expires_at, 0) <= ?)`
   ).bind(accountId, weekKey, claimExpiresAt, nowSec).run();
   if (claim.meta.changes === 0) return;
 
@@ -216,7 +216,7 @@ async function deliverWeeklyReport(
   }
   // Release failed attempts for the next run. Only update this invocation's claim.
   await db.prepare(
-    `UPDATE report_state SET sent_at = ?, claim_expires_at = NULL
+    `UPDATE account_report_state SET sent_at = ?, claim_expires_at = NULL
      WHERE account_id = ? AND week_key = ? AND claim_expires_at = ?`
   ).bind(sentAt, accountId, weekKey, claimExpiresAt).run();
 }
@@ -264,7 +264,7 @@ async function sendWeeklyReport(
   const currentName = (mac: Pick<Mac, "mac_id" | "mac_name">) => currentNames.get(mac.mac_id) ?? mac.mac_name;
 
   const { results: monitors } = await db
-    .prepare("SELECT mac_id, mac_name, monitor_key, is_healthy FROM monitor_states WHERE account_id = ? ORDER BY mac_name, monitor_key")
+    .prepare("SELECT mac_id, mac_name, monitor_key, is_healthy FROM mac_monitor_states WHERE account_id = ? ORDER BY mac_name, monitor_key")
     .bind(accountId)
     .all<Pick<Mac, "mac_id" | "mac_name"> & { monitor_key: string; is_healthy: number }>();
 

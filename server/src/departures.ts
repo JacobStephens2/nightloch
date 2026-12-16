@@ -1,6 +1,7 @@
 import { FIRST_ACCOUNT_ID, normalizeEmail } from "./accounts";
 import { deliveryFor } from "./delivery";
 import { EMAIL_DELIVERY_LEASE_SECONDS, MailSenderForAccount, partnerAudienceColumns } from "./email";
+import { RECOVERY_SIGNALS } from "./episodes";
 import { formatEastern } from "./time";
 import { Env } from "./types";
 
@@ -23,6 +24,7 @@ interface DepartureNotice {
 interface MacDepartureNotice extends DepartureNotice {
   outcome: "cancelled" | "completed" | null;
   mac_label: string;
+  notice_recipients: string;
 }
 
 interface AccountDepartureNotice extends DepartureNotice {
@@ -119,10 +121,14 @@ export async function completeMacDepartures(env: Env, nowSec: number): Promise<v
       `INSERT INTO episodes (mac_id, account_id, mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery, explained)
        SELECT mac_id, account_id, mac_name, 'heartbeat_gap', 'No Heartbeats',
               'Heartbeats stopped before the Mac completed its Departure', gap_started_at, ?, ?, ?, 0
-       FROM gap_state WHERE mac_id IN (${due}) AND gap_started_at IS NOT NULL AND departure_ended_at IS NULL`
+       FROM mac_gap_state WHERE mac_id IN (${due}) AND gap_started_at IS NOT NULL AND departure_ended_at IS NULL`
     ).bind(nowSec, nowSec, deliveryFor(env, "heartbeat_gap"), nowSec),
-    db.prepare(`UPDATE gap_state SET departure_ended_at = ? WHERE mac_id IN (${due})`).bind(nowSec, nowSec),
-    ...["uninstall_state", "monitor_states", "power_notices"].map((table) =>
+    db.prepare(`UPDATE mac_gap_state SET departure_ended_at = ? WHERE mac_id IN (${due})`).bind(nowSec, nowSec),
+    db.prepare(
+      `UPDATE episodes SET ended_at = MAX(last_seen_at, ?)
+       WHERE mac_id IN (${due}) AND ended_at IS NULL AND signal IN (${RECOVERY_SIGNALS.map(() => "?").join(", ")})`
+    ).bind(nowSec, nowSec, ...RECOVERY_SIGNALS),
+    ...["mac_uninstall_state", "mac_monitor_states", "mac_power_notices"].map((table) =>
       db.prepare(`DELETE FROM ${table} WHERE mac_id IN (${due})`).bind(nowSec)
     ),
     db.prepare(`DELETE FROM macs WHERE id IN (${due})`).bind(nowSec),
@@ -161,14 +167,15 @@ async function completeAccountDeparture(
   ]);
 }
 
-async function settleAccountStartNotice(
-  db: D1Database, id: string, leasedUntil: number, nowSec: number, endsAt: number, recipients: string
+async function settleStartNotice(
+  db: D1Database, table: "account_departures" | "mac_departures",
+  id: string, leasedUntil: number, nowSec: number, endsAt: number, recipients: string
 ): Promise<void> {
   await db.prepare(
     `WITH acknowledged AS MATERIALIZED (
-       SELECT d.id FROM account_departures d WHERE d.id = ?2 AND ${ALL_PARTNERS_NOTIFIED}
+       SELECT d.id FROM ${table} d WHERE d.id = ?2 AND ${ALL_PARTNERS_NOTIFIED}
      )
-     UPDATE account_departures SET ends_at = ?4,
+     UPDATE ${table} SET ends_at = ?4,
        start_notified = id IN (SELECT id FROM acknowledged),
        notice_recipients = CASE WHEN id IN (SELECT id FROM acknowledged) THEN '[]' ELSE ?1 END,
        notice_retry_at = CASE
@@ -196,35 +203,33 @@ export async function deliverMacDepartureNotices(
        SELECT id FROM mac_departures WHERE notice_retry_at <= ?2 AND (?3 IS NULL OR id = ?3)
        ORDER BY notice_retry_at, id LIMIT ${NOTICE_BATCH_SIZE}
      )
-     RETURNING id, account_id, ends_at, outcome, start_notified, mac_label`
+     RETURNING id, account_id, ends_at, outcome, start_notified, mac_label, notice_recipients`
   ).bind(leasedUntil, nowSec, departureId ?? null).all<MacDepartureNotice>();
 
   for (const notice of results) {
     const phase = notice.start_notified ? notice.outcome : "started";
     if (phase === null) continue;
     const endsAt = notice.outcome === null ? nowSec + DEPARTURE_SECONDS : notice.ends_at;
+    const notified = new Set<string>(JSON.parse(notice.notice_recipients));
     const text = phase === "started"
-      ? startNoticeText(notice.mac_label, `Removal is scheduled for ${departureEndTime(endsAt)}.`, notice.outcome === "cancelled")
+      ? startNoticeText(notice.mac_label, `Removal can take place as early as ${departureEndTime(endsAt)}. Check the Dashboard for the deadline.`, notice.outcome === "cancelled")
       : phase === "cancelled"
         ? `The Monitored User cancelled the Departure for ${notice.mac_label}. The Mac remains on the Account.`
         : `The Departure for ${notice.mac_label} completed. The Mac was removed from the Account and its signing key was revoked.`;
     try {
       const sent = await mailSenderFor(notice.account_id).notifyPartners("Nightloch: Mac Departure", text, {
+        alreadyNotified: phase === "started" ? notified : undefined,
         idempotencyScope: `mac-departure/${notice.id}/${phase}`,
       });
-      if (phase === "started" && !sent) continue;
+      for (const email of sent?.to ?? []) notified.add(email);
+      if (phase === "started" && notified.size === 0) continue;
     } catch (err) {
       console.error("could not send Mac Departure notice", err);
       continue;
     }
 
     if (phase === "started") {
-      // A cancellation that arrived during delivery still needs its own notice.
-      await db.prepare(
-        `UPDATE mac_departures SET start_notified = 1, ends_at = ?,
-         notice_retry_at = CASE WHEN outcome IS NULL THEN NULL ELSE ? END
-         WHERE id = ? AND notice_retry_at = ?`
-      ).bind(endsAt, nowSec, notice.id, leasedUntil).run();
+      await settleStartNotice(db, "mac_departures", notice.id, leasedUntil, nowSec, endsAt, JSON.stringify([...notified]));
     } else {
       await db.prepare("DELETE FROM mac_departures WHERE id = ? AND notice_retry_at = ?")
         .bind(notice.id, leasedUntil).run();
@@ -280,7 +285,7 @@ export async function deliverAccountDepartureNotices(
 
     const recipients = JSON.stringify([...notified]);
     if (phase === "started") {
-      await settleAccountStartNotice(db, notice.id, leasedUntil, nowSec, endsAt, recipients);
+      await settleStartNotice(db, "account_departures", notice.id, leasedUntil, nowSec, endsAt, recipients);
     } else if (phase === "completed") {
       await completeAccountDeparture(env, notice, leasedUntil, nowSec, recipients);
     } else {

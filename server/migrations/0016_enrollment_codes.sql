@@ -9,7 +9,7 @@ UPDATE macs SET first_reported_at = (
     SELECT (SELECT received_at FROM heartbeats WHERE mac_id = macs.id AND account_id = macs.account_id
             ORDER BY received_at, id LIMIT 1) AS recorded_at
     UNION ALL
-    SELECT (SELECT hour_start + 3599 FROM coverage_rollups WHERE mac_id = macs.id AND account_id = macs.account_id
+    SELECT (SELECT hour_start + 3599 FROM mac_coverage_rollups WHERE mac_id = macs.id AND account_id = macs.account_id
             ORDER BY hour_start LIMIT 1)
   )
 );

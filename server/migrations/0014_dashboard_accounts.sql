@@ -3,7 +3,7 @@
 CREATE INDEX partners_active_login_email ON partners (email COLLATE NOCASE) WHERE active = 1;
 CREATE INDEX partners_active_legacy_email ON partners ((email GLOB '*[^!-~]*')) WHERE active = 1;
 
-ALTER TABLE gap_state ADD COLUMN email_retry_at INTEGER;
+ALTER TABLE mac_gap_state ADD COLUMN email_retry_at INTEGER;
 
 CREATE TABLE config_alerts (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

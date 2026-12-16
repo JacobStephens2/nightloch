@@ -52,7 +52,7 @@ async function offlineIntervals(
 ): Promise<Interval[]> {
   const { results } = await db
     .prepare(
-      `SELECT started_at, ended_at FROM offline_periods
+      `SELECT started_at, ended_at FROM mac_offline_periods
        WHERE mac_id = ? AND started_at < ? AND ended_at > ? AND (agent_started_at <= ? OR agent_started_at >= ?)`
     )
     .bind(macId, gap[1], gap[0], gap[0], bootedAt ?? gap[1])
@@ -93,10 +93,14 @@ export async function explainGap(
 /** Which open Gap row the Episode may consume. Departure completion closes that row in the same transaction as revocation. */
 export type OpenGapGuard = "alerted" | "started";
 
+function activeGapCondition(guard: OpenGapGuard): string {
+  const ready = guard === "alerted" ? "alert_sent_at IS NOT NULL" : "gap_started_at IS NOT NULL";
+  return `departure_ended_at IS NULL AND ${ready}`;
+}
+
 function openGapPredicate(guard: OpenGapGuard | undefined): string {
   if (!guard) return "";
-  const ready = guard === "alerted" ? "alert_sent_at IS NOT NULL" : "gap_started_at IS NOT NULL";
-  return ` AND EXISTS (SELECT 1 FROM gap_state WHERE mac_id = ?1 AND departure_ended_at IS NULL AND ${ready})`;
+  return ` AND EXISTS (SELECT 1 FROM mac_gap_state WHERE mac_id = ?1 AND ${activeGapCondition(guard)})`;
 }
 
 /**
@@ -150,11 +154,10 @@ export async function recordClosedGap(
   explanation: GapExplanation | undefined,
   guard: OpenGapGuard
 ): Promise<boolean> {
-  const ready = guard === "alerted" ? "alert_sent_at IS NOT NULL" : "gap_started_at IS NOT NULL";
   const [episode] = await env.DB.batch([
     ...prepareGapRecord(env, mac, gap, detail, explanation, guard),
     env.DB.prepare(
-      `DELETE FROM gap_state WHERE mac_id = ? AND departure_ended_at IS NULL AND ${ready}`
+      `DELETE FROM mac_gap_state WHERE mac_id = ? AND ${activeGapCondition(guard)}`
     ).bind(mac.mac_id),
   ]);
   return episode.meta.changes === 1;
@@ -179,7 +182,7 @@ export async function storeOfflinePeriods(db: D1Database, mac: Mac, payload: Off
   // One statement however many periods there are: D1 limits queries per request.
   await db
     .prepare(
-      `INSERT OR REPLACE INTO offline_periods (mac_id, account_id, mac_name, started_at, ended_at, agent_started_at)
+      `INSERT OR REPLACE INTO mac_offline_periods (mac_id, account_id, mac_name, started_at, ended_at, agent_started_at)
        SELECT ?, ?, ?, json_extract(value, '$[0]'), json_extract(value, '$[1]'), ? FROM json_each(?)`
     )
     .bind(mac.mac_id, mac.account_id, mac.mac_name, agentStartedAt, JSON.stringify(rows))
@@ -193,23 +196,23 @@ export function prepareOpenHeartbeatGaps(env: Env, nowSec: number): D1PreparedSt
   const emailGaps = deliveryFor(env, "heartbeat_gap") === "email";
   return db.prepare(
     `${LATEST_HEARTBEATS_CTE}
-     INSERT INTO gap_state (mac_id, account_id, mac_name, alert_sent_at, gap_started_at, email_retry_at)
+     INSERT INTO mac_gap_state (mac_id, account_id, mac_name, alert_sent_at, gap_started_at, email_retry_at)
      SELECT latest.mac_id, latest.account_id, latest.mac_name, ?, COALESCE(notice.received_at, latest.received_at), ?
      FROM latest
-     LEFT JOIN power_notices notice
+     LEFT JOIN mac_power_notices notice
        ON notice.mac_id = latest.mac_id
        AND notice.received_at >= latest.received_at
      WHERE (notice.kind IS NULL OR notice.kind = 'wake')
        AND COALESCE(notice.received_at, latest.received_at) < ?
        AND NOT EXISTS (
-         SELECT 1 FROM uninstall_state uninstalled
+         SELECT 1 FROM mac_uninstall_state uninstalled
          WHERE uninstalled.mac_id = latest.mac_id
            AND uninstalled.uninstalled_at >= latest.received_at
        )
      ON CONFLICT(mac_id) DO UPDATE SET
        mac_name = excluded.mac_name, alert_sent_at = excluded.alert_sent_at, gap_started_at = excluded.gap_started_at,
        email_retry_at = excluded.email_retry_at
-     WHERE gap_state.alert_sent_at IS NULL AND gap_state.departure_ended_at IS NULL`
+     WHERE mac_gap_state.alert_sent_at IS NULL AND mac_gap_state.departure_ended_at IS NULL`
   ).bind(nowSec, emailGaps ? nowSec : null, nowSec - HEARTBEAT_GAP_THRESHOLD_SECONDS);
 }
 
@@ -223,15 +226,15 @@ export async function deliverHeartbeatGapAlerts(
   const leasedUntil = nowSec + EMAIL_DELIVERY_LEASE_SECONDS;
   const current = scope === "current";
   const { results: pending } = await db.prepare(
-    `UPDATE gap_state SET email_retry_at = ?
+    `UPDATE mac_gap_state SET email_retry_at = ?
      WHERE rowid IN (
-       SELECT rowid FROM gap_state WHERE email_retry_at <= ? AND departure_ended_at IS ${current ? "NULL" : "NOT NULL"}
+       SELECT rowid FROM mac_gap_state WHERE email_retry_at <= ? AND departure_ended_at IS ${current ? "NULL" : "NOT NULL"}
        ORDER BY email_retry_at, mac_id LIMIT ${current ? 20 : 1}
      )
      RETURNING mac_id, account_id, mac_name, gap_started_at, departure_ended_at,
-       (SELECT monitored_user_email FROM accounts WHERE id = gap_state.account_id) AS monitored_user_email,
+       (SELECT monitored_user_email FROM accounts WHERE id = mac_gap_state.account_id) AS monitored_user_email,
        (SELECT json_group_array(email ORDER BY is_primary DESC, id)
-        FROM partners WHERE account_id = gap_state.account_id AND active = 1) AS partner_emails`
+        FROM partners WHERE account_id = mac_gap_state.account_id AND active = 1) AS partner_emails`
   ).bind(leasedUntil, nowSec).all<{
     mac_id: string;
     account_id: number;
@@ -265,7 +268,7 @@ export async function deliverHeartbeatGapAlerts(
       retryAt = nowSec;
     }
     completed.push(db.prepare(
-      `UPDATE gap_state SET email_retry_at = ?
+      `UPDATE mac_gap_state SET email_retry_at = ?
        WHERE mac_id = ? AND gap_started_at = ? AND email_retry_at = ?`
     ).bind(retryAt, gap.mac_id, gap.gap_started_at, leasedUntil));
   }

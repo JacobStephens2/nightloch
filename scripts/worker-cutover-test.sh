@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Exercise the actual previous Worker against the new schema before switching Workers.
+set -euo pipefail
+repo=$(cd "$(dirname "$0")/.." && pwd)
+previous_worker=${1:-3d6c0436314c132b8a7e14fc5288187585320a37}
+fixture=$(mktemp -d "${TMPDIR:-/tmp}/nightloch-cutover-test.XXXXXX")
+trap 'rm -rf "$fixture"' EXIT
+
+mkdir -p "$fixture/server/test" "$fixture/old"
+git -C "$repo" archive "$previous_worker" server/src | tar -x -C "$fixture/old"
+mv "$fixture/old/server/src" "$fixture/server/previous"
+cp -R "$repo/server/src" "$repo/server/migrations" "$fixture/server/"
+cp "$repo/server/"{package.json,vitest.config.ts,wrangler.toml,account-cutover.sql} "$fixture/server/"
+cp -R "$repo/contracts" "$fixture/"
+ln -s "$repo/server/node_modules" "$fixture/server/node_modules"
+
+cat > "$fixture/server/test/spec-rollout.test.ts" <<'EOF'
+import { applyD1Migrations, env } from "cloudflare:test";
+import { beforeAll, expect, it } from "vitest";
+import heartbeat from "../../contracts/heartbeat.json";
+import notice from "../../contracts/notice-sleep.json";
+import cleanup from "../account-cutover.sql?raw";
+import { createWorker as createPreviousWorker } from "../previous/worker";
+import { signPayload } from "../src/hmac";
+import { EmailMessage } from "../src/types";
+import { createWorker } from "../src/worker";
+
+const origin = "https://app.nightloch.com";
+const partner = "partner@example.com";
+const sent: EmailMessage[] = [];
+let now = 1797418800;
+const overrides = {
+  clock: { now: () => new Date(now * 1000) },
+  mailSender: { async send(message: EmailMessage) { sent.push(message); } },
+  onionooFetcher: async () => '{"relays":[]}',
+};
+const previous = createPreviousWorker(overrides);
+const current = createWorker(overrides);
+const minute = { cron: "* * * * *" } as ScheduledController;
+let cookie: string;
+
+async function signedPost(worker: typeof previous | typeof current, path: string, payload: object) {
+  const body = JSON.stringify(payload);
+  return worker.fetch(new Request(origin + path, {
+    method: "POST", body,
+    headers: {
+      "X-Nightloch-Timestamp": String(now),
+      "X-Nightloch-Signature": await signPayload(env.HMAC_SECRET, now, body),
+    },
+  }), env);
+}
+
+beforeAll(async () => {
+  // Set up an existing deployment and obtain a real Dashboard session before migration.
+  await applyD1Migrations(env.DB, env.TEST_MIGRATIONS.slice(0, 12));
+  await env.DB.prepare("INSERT INTO partners (name, email) VALUES ('Existing Partner', ?)").bind(partner).run();
+  await previous.fetch(new Request(origin + "/login", { method: "POST", body: new URLSearchParams({ email: partner }) }), env);
+  const token = sent.pop()!.text.match(/\/auth\?token=([a-f0-9]{64})/)![1];
+  const response = await previous.fetch(new Request(origin + "/auth", {
+    method: "POST", body: new URLSearchParams({ token }),
+  }), env);
+  expect(response.status).toBe(303);
+  cookie = response.headers.get("Set-Cookie")!.split(";")[0];
+  expect((await signedPost(previous, "/v1/heartbeat", heartbeat)).status).toBe(200);
+  await previous.scheduled(minute, env);
+  sent.length = 0;
+  await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
+});
+
+it("continues accepting legacy sleep notices after migrations and before Worker deployment", async () => {
+  now += 60;
+  expect((await signedPost(previous, "/v1/heartbeat", heartbeat)).status).toBe(200);
+  expect((await signedPost(previous, "/v1/notice", { ...notice, macName: heartbeat.macName })).status).toBe(200);
+});
+
+it("continues scheduled Gap checks after migrations and before Worker deployment", async () => {
+  await expect(previous.scheduled(minute, env)).resolves.toBeUndefined();
+  expect(sent).toEqual([]);
+});
+
+it("preserves a sleep notice and the existing session after the switch and cleanup", async () => {
+  const statements = cleanup.replace(/^--.*$/gm, "").split(";").map((sql) => sql.trim()).filter(Boolean);
+  await env.DB.batch(statements.map((sql) => env.DB.prepare(sql)));
+  now += 20 * 60;
+  await current.scheduled(minute, env);
+  const dashboard = await current.fetch(new Request(origin + "/dashboard", { headers: { Cookie: cookie } }), env);
+  expect(dashboard.status).toBe(200);
+  const page = await dashboard.text();
+  expect(page).toContain("Asleep since");
+  expect(page).not.toContain("No Heartbeats from");
+  expect((await signedPost(current, "/v1/heartbeat", heartbeat)).status).toBe(200);
+  expect(sent).toEqual([]);
+});
+EOF
+
+cd "$fixture/server"
+npm test -- test/spec-rollout.test.ts

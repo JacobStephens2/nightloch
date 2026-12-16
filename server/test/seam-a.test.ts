@@ -13,6 +13,7 @@ import wakeContract from "../../contracts/wake.json";
 import { signPayload } from "../src/hmac";
 import { BLIND_SPOTS, Clock, EmailMessage, Env, MailSender } from "../src/types";
 import { createWorker } from "../src/worker";
+import { meterD1 } from "./meter-d1";
 
 class FakeClock implements Clock {
   constructor(private epochSeconds: number) {}
@@ -85,14 +86,14 @@ describe("Seam A: Nightloch Worker + D1", () => {
         "DELETE FROM heartbeats;",
         "DELETE FROM episodes;",
         "DELETE FROM tor_relay_state;",
-        "DELETE FROM gap_state;",
-        "DELETE FROM monitor_states;",
-        "DELETE FROM power_notices;",
-        "DELETE FROM uninstall_state;",
+        "DELETE FROM mac_gap_state;",
+        "DELETE FROM mac_monitor_states;",
+        "DELETE FROM mac_power_notices;",
+        "DELETE FROM mac_uninstall_state;",
         "DELETE FROM config_alerts;",
-        "DELETE FROM config_baseline;",
-        "DELETE FROM coverage_rollups;",
-        "DELETE FROM report_state;",
+        "DELETE FROM account_config_baseline;",
+        "DELETE FROM mac_coverage_rollups;",
+        "DELETE FROM account_report_state;",
         "DELETE FROM mac_departures;",
         "DELETE FROM account_departures;",
         "DELETE FROM operator_fallback;",
@@ -772,7 +773,7 @@ describe("Seam A: Nightloch Worker + D1", () => {
     expect(remainingOld?.cnt).toBe(0);
 
     const rollups = await env.DB
-      .prepare("SELECT COUNT(*) AS cnt FROM coverage_rollups")
+      .prepare("SELECT COUNT(*) AS cnt FROM mac_coverage_rollups")
       .first<{ cnt: number }>();
     expect(rollups?.cnt).toBeGreaterThanOrEqual(2);
 
@@ -832,49 +833,20 @@ describe("Seam A: Nightloch Worker + D1", () => {
     ).bind(sunday - 60, sunday).run();
     await env.DB.prepare(
       `WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 20)
-       INSERT INTO gap_state (mac_id, account_id, mac_name, alert_sent_at, gap_started_at, email_retry_at, departure_ended_at)
+       INSERT INTO mac_gap_state (mac_id, account_id, mac_name, alert_sent_at, gap_started_at, email_retry_at, departure_ended_at)
        SELECT 'departed-' || i, 2, 'Departed Mac ' || i, ?, ?, ?, ? FROM n`
     ).bind(sunday - 1200, sunday - 1800, sunday, sunday - 300).run();
     await env.DB.prepare(`INSERT INTO account_departures (id, account_id, ends_at, start_notified)
       VALUES ('first-account-departure', 1, ?, 1), ('second-account-departure', 2, ?, 1)`)
       .bind(sunday, sunday).run();
-    let queries = 0;
-    const counted = async <T>(call: () => T) => {
-      if (++queries > 50) throw new Error("D1 Free query limit exceeded");
-      return call();
-    };
-    const raw = new WeakMap<D1PreparedStatement, D1PreparedStatement>();
-    const wrap = (statement: D1PreparedStatement): D1PreparedStatement => {
-      const wrapped = new Proxy(statement, {
-        get(target, method) {
-          if (method === "bind") return (...args: unknown[]) => wrap(target.bind(...args));
-          const callable = Reflect.get(target, method, target);
-          if (method === "first" || method === "all" || method === "run" || method === "raw") {
-            return (...args: unknown[]) => counted(() => Reflect.apply(callable, target, args));
-          }
-          return typeof callable === "function" ? callable.bind(target) : callable;
-        },
-      });
-      raw.set(wrapped, statement);
-      return wrapped;
-    };
-    const db = new Proxy(env.DB, {
-      get(target, method) {
-        if (method === "prepare") return (sql: string) => wrap(target.prepare(sql));
-        if (method === "batch") {
-          return (stmts: D1PreparedStatement[]) => counted(() => target.batch(stmts.map((stmt) => raw.get(stmt) ?? stmt)));
-        }
-        if (method === "exec") return (sql: string) => counted(() => target.exec(sql));
-        const callable = Reflect.get(target, method, target);
-        return typeof callable === "function" ? callable.bind(target) : callable;
-      },
-    });
-    await expect(worker.scheduled({} as ScheduledController, makeWorkerEnv({ DB: db }))).resolves.toBeUndefined();
+    const budget = meterD1(env.DB, 50);
+    await expect(worker.scheduled({} as ScheduledController, makeWorkerEnv({ DB: budget.db }))).resolves.toBeUndefined();
     expect(mail.sent.filter((message) => message.subject === "Nightloch: Mac Departure")).toHaveLength(2);
     expect(mail.sent.filter((message) => message.subject === "Nightloch: Account Departure")).toHaveLength(2);
-    expect(await env.DB.prepare("SELECT COUNT(*) AS count FROM accounts").first("count")).toBe(0);
     expect(mail.sent.filter((message) => message.text.includes("before the Mac completed its Departure"))).toHaveLength(1);
-    expect(queries).toBeLessThanOrEqual(50);
+    expect(budget.calls).toBeLessThanOrEqual(50);
+    expect((await signedPost(worker, "/v1/heartbeat", heartbeatContract, sunday)).status).toBe(401);
+    expect((await signedPost(worker, "/v1/heartbeat", heartbeatContract, sunday, "synthetic-other-key", makeWorkerEnv(), "other-mac")).status).toBe(401);
     expect(mail.sent.filter((message) => message.subject.startsWith("Weekly Accountability Report")).map(({ to, cc }) => [to, cc])).toEqual([
       [["partner@example.com"], [env.MONITORED_USER_EMAIL]],
       [["other-partner@example.com"], ["other-user@example.com"]],
@@ -885,9 +857,10 @@ describe("Seam A: Nightloch Worker + D1", () => {
     const deadline = Date.parse("2026-12-16T01:11:00Z") / 1000;
     const lastHeartbeat = deadline - 20 * 60;
     const clock = new FakeClock(lastHeartbeat);
+    const mail = new FakeMailSender();
     const worker = createWorker({
       clock,
-      mailSender: new FakeMailSender(),
+      mailSender: mail,
       onionooFetcher: async () => '{"relays":[]}',
     });
     const workerEnv = makeWorkerEnv({ DASHBOARD_ONLY_SIGNALS: "heartbeat_gap" });
@@ -913,7 +886,7 @@ describe("Seam A: Nightloch Worker + D1", () => {
         if (property === "prepare") {
           return (sql: string) => {
             const statement = target.prepare(sql);
-            if (!sql.includes("INSERT INTO power_notices")) return statement;
+            if (!sql.includes("INSERT INTO mac_power_notices")) return statement;
             return {
               bind(...values: unknown[]) {
                 const bound = statement.bind(...values);
@@ -965,10 +938,20 @@ describe("Seam A: Nightloch Worker + D1", () => {
     const response = await wake;
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ covered: true });
-    const unexplained = await env.DB.prepare(
-      "SELECT COUNT(*) AS count FROM episodes WHERE mac_id = 'legacy' AND signal = 'heartbeat_gap' AND explained = 0"
-    ).first<number>("count");
-    expect(unexplained).toBe(0);
+    const origin = "https://app.nightloch.com";
+    await worker.fetch(new Request(`${origin}/login`, {
+      method: "POST", body: new URLSearchParams({ email: "partner@example.com" }),
+    }), workerEnv);
+    const token = mail.sent.at(-1)!.text.match(/\/auth\?token=([a-f0-9]{64})/)![1];
+    const session = await worker.fetch(new Request(`${origin}/auth`, {
+      method: "POST", body: new URLSearchParams({ token }),
+    }), workerEnv);
+    expect(session.status).toBe(303);
+    const page = await worker.fetch(new Request(`${origin}/dashboard`, {
+      headers: { Cookie: session.headers.get("Set-Cookie")!.split(";")[0] },
+    }), workerEnv);
+    expect(page.status).toBe(200);
+    expect(await page.text()).not.toContain(">No Heartbeats</td>");
   });
 
   it("sends one weekly Report while scheduled calls overlap", async () => {

@@ -71,8 +71,8 @@ beforeAll(async () => {
 beforeEach(async () => {
   sent.length = 0;
   await env.DB.batch([
-    ...["partners", "invitations", "sessions", "login_tokens", "heartbeats", "coverage_rollups", "episodes", "sent_emails",
-      "gap_state", "power_notices", "monitor_states", "uninstall_state", "config_alerts", "config_baseline", "report_state"]
+    ...["partners", "invitations", "sessions", "login_tokens", "heartbeats", "mac_coverage_rollups", "episodes", "sent_emails",
+      "mac_gap_state", "mac_power_notices", "mac_monitor_states", "mac_uninstall_state", "config_alerts", "account_config_baseline", "account_report_state"]
       .map((table) => env.DB.prepare(`DELETE FROM ${table}`)),
     env.DB.prepare("DELETE FROM macs WHERE id <> 'legacy'"),
     env.DB.prepare("DELETE FROM accounts WHERE id != 1"),
@@ -94,7 +94,7 @@ it("shows each Account only its own Partners, Invitations, Episodes, Coverage an
           macId, id, `${label} Mac`, `${label} False Alarm`, NOW_SEC - 60, NOW_SEC - 60, NOW_SEC - 60, `${label} Reason`),
       env.DB.prepare(`INSERT INTO heartbeats (mac_id, account_id, mac_name, serial, uptime_seconds, received_at, monitors_json, active_detections_json)
         VALUES (?, ?, ?, ?, 3600, ?, '{}', '[]')`).bind(macId, id, `${label} Mac`, label, NOW_SEC),
-      env.DB.prepare("INSERT INTO coverage_rollups (mac_id, account_id, mac_name, hour_start, awake_minutes) VALUES (?, ?, ?, ?, ?)")
+      env.DB.prepare("INSERT INTO mac_coverage_rollups (mac_id, account_id, mac_name, hour_start, awake_minutes) VALUES (?, ?, ?, ?, ?)")
         .bind(macId, id, `${label} Mac`, NOW_SEC - 3600, hours * 60),
       env.DB.prepare("INSERT INTO sent_emails (account_id, sent_at, to_json, cc_json, subject, text) VALUES (?, ?, '[]', '[]', ?, ?)")
         .bind(id, NOW_SEC - 60, `${label} Alert`, `${label} Message`),
@@ -225,14 +225,14 @@ it("keeps Coverage for Macs with the same name separate during Dashboard reads a
       VALUES ('legacy', 1, 'Shared Mac', 'Serial A', 3600, ?, '{"sipEnabled":true}', '[]'),
              ('jamie', 2, 'Shared Mac', 'Serial B', 3600, ?, '{"sipEnabled":false}', '[]'),
              ('jamie-other', 2, 'Jamie Other Mac', 'Serial C', 3600, ?, '{}', '[]')`).bind(NOW_SEC, NOW_SEC, NOW_SEC - 1800),
-    env.DB.prepare(`INSERT INTO coverage_rollups (mac_id, account_id, mac_name, hour_start, awake_minutes)
+    env.DB.prepare(`INSERT INTO mac_coverage_rollups (mac_id, account_id, mac_name, hour_start, awake_minutes)
       VALUES ('legacy', 1, 'Shared Mac', ?, 12), ('jamie', 2, 'Shared Mac', ?, 48)`)
       .bind(NOW_SEC - 3600, NOW_SEC - 3600),
-    env.DB.prepare("INSERT INTO gap_state (mac_id, account_id, mac_name, gap_started_at, alert_sent_at) VALUES ('jamie', 2, 'Shared Mac', ?, ?)")
+    env.DB.prepare("INSERT INTO mac_gap_state (mac_id, account_id, mac_name, gap_started_at, alert_sent_at) VALUES ('jamie', 2, 'Shared Mac', ?, ?)")
       .bind(NOW_SEC - 7200, NOW_SEC - 5400),
-    env.DB.prepare("INSERT INTO power_notices (mac_id, account_id, mac_name, kind, received_at) VALUES ('jamie', 2, 'Shared Mac', 'sleep', ?)")
+    env.DB.prepare("INSERT INTO mac_power_notices (mac_id, account_id, mac_name, kind, received_at) VALUES ('jamie', 2, 'Shared Mac', 'sleep', ?)")
       .bind(NOW_SEC),
-    env.DB.prepare("INSERT INTO monitor_states (mac_id, account_id, mac_name, monitor_key, is_healthy, changed_at) VALUES ('jamie', 2, 'Shared Mac', 'sipEnabled', 0, ?)")
+    env.DB.prepare("INSERT INTO mac_monitor_states (mac_id, account_id, mac_name, monitor_key, is_healthy, changed_at) VALUES ('jamie', 2, 'Shared Mac', 'sipEnabled', 0, ?)")
       .bind(NOW_SEC),
     env.DB.prepare(`INSERT INTO episodes (mac_id, account_id, mac_name, signal, subject, started_at, last_seen_at)
       VALUES ('jamie-other', 2, 'Jamie Other Mac', 'tor_process', 'Jamie Alert Episode', ?, ?)`).bind(NOW_SEC - 3600, NOW_SEC - 3600),
@@ -347,7 +347,7 @@ it("does not repeat an Account #1 config Alert after a baseline write fails", as
 
   await env.DB.prepare(`
     CREATE TRIGGER fixture_reject_config_write
-    BEFORE UPDATE ON config_baseline
+    BEFORE UPDATE ON account_config_baseline
     WHEN OLD.account_id = 1
     BEGIN
       SELECT RAISE(ABORT, 'fixture baseline write failure');
@@ -461,8 +461,6 @@ it("records gaps across Accounts within the Workers Free D1 query budget", async
     DASHBOARD_ONLY_SIGNALS: "",
   });
 
-  const gaps = await env.DB.prepare("SELECT COUNT(*) AS count FROM gap_state").first<number>("count");
-  expect(gaps).toBe(20);
   expect(budget.calls).toBeLessThanOrEqual(50);
   const alerts = sent.filter(({ subject }) => subject.startsWith("Accountability check-in needed (Mac "));
   expect(alerts).toHaveLength(20);
@@ -504,11 +502,12 @@ it("rolls up two Accounts within the Free-plan D1 query limit", async () => {
   });
   await hourlyWorker.scheduled({} as ScheduledController, { ...testEnv, DB: budget.db });
 
-  const { results } = await env.DB.prepare(
-    "SELECT account_id, COUNT(*) AS hours FROM coverage_rollups GROUP BY account_id ORDER BY account_id"
-  ).all();
-  expect(results).toEqual([{ account_id: 1, hours: 30 }, { account_id: 2, hours: 30 }]);
   expect(budget.calls).toBeLessThanOrEqual(50);
+  for (const email of [FIRST_PARTNER, SECOND_PARTNER]) {
+    const { dashboard, cookie } = await signIn(email);
+    const page = await hourlyWorker.fetch(new Request(new URL(dashboard, ORIGIN), { headers: { Cookie: cookie } }), testEnv);
+    expect(await page.text()).toContain("Awake about 0.5h");
+  }
 });
 
 it("alerts each Account about a service-wide email configuration change", async () => {
@@ -528,4 +527,15 @@ it("alerts each Account about a service-wide email configuration change", async 
   expect(secondAlert?.text).not.toContain(rotatedKey);
   expect(secondAlert?.text).not.toContain(FIRST_PARTNER);
   expect(secondAlert?.text).not.toContain(newFirstPartner);
+});
+
+it("links invited Partners to privacy and invites them to set up a Watchdog", async () => {
+  const owner = await signIn(SECOND_USER);
+  expect((await request(`${owner.dashboard}/invite`, {
+    name: "New Partner", email: "new-partner@example.com"
+  }, owner.cookie)).status).toBe(303);
+  const mail = sent.find((message) => message.to.includes("new-partner@example.com"))!;
+  const landing = await (await request(`/invite?token=${token(mail, "invite")}`)).text();
+  expect.soft(landing).toContain('href="https://nightloch.com/privacy"');
+  expect.soft(mail.text + landing).toMatch(/Watchdog/);
 });

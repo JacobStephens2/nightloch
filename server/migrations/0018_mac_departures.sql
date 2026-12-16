@@ -14,5 +14,5 @@ CREATE INDEX idx_mac_departures_due ON mac_departures (ends_at) WHERE outcome IS
 CREATE INDEX idx_mac_departures_notice ON mac_departures (notice_retry_at) WHERE notice_retry_at IS NOT NULL;
 
 -- A Gap can still have an Alert waiting for delivery when the Mac leaves.
-ALTER TABLE gap_state ADD COLUMN departure_ended_at INTEGER;
-CREATE INDEX idx_gap_state_departure_ended ON gap_state (departure_ended_at) WHERE departure_ended_at IS NOT NULL;
+ALTER TABLE mac_gap_state ADD COLUMN departure_ended_at INTEGER;
+CREATE INDEX idx_gap_state_departure_ended ON mac_gap_state (departure_ended_at) WHERE departure_ended_at IS NOT NULL;

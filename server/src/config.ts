@@ -90,7 +90,7 @@ export async function checkConfigChanges(
   const { results: accounts } = await db.prepare(
     `SELECT accounts.id, monitored_user_email, config_hash, snapshot_json,
             (SELECT json_group_array(email) FROM partners WHERE account_id = accounts.id AND active = 1) AS partner_emails
-     FROM accounts LEFT JOIN config_baseline ON config_baseline.account_id = accounts.id
+     FROM accounts LEFT JOIN account_config_baseline ON account_config_baseline.account_id = accounts.id
      ORDER BY accounts.id`
   ).all<{
     id: number;
@@ -120,10 +120,10 @@ export async function checkConfigChanges(
 
     // Advance the baseline and queue its notification atomically, before any external delivery.
     updates.push(db.prepare(
-      `INSERT INTO config_baseline (account_id, config_hash, snapshot_json, updated_at) VALUES (?, ?, ?, ?)
+      `INSERT INTO account_config_baseline (account_id, config_hash, snapshot_json, updated_at) VALUES (?, ?, ?, ?)
        ON CONFLICT(account_id) DO UPDATE SET config_hash = excluded.config_hash,
          snapshot_json = excluded.snapshot_json, updated_at = excluded.updated_at
-       WHERE config_baseline.config_hash = ?`
+       WHERE account_config_baseline.config_hash = ?`
     ).bind(id, configHash, snapshotJson, nowSec, account.config_hash));
 
     if (account.snapshot_json) {

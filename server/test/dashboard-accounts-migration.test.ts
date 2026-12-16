@@ -11,8 +11,9 @@ const legacySession = "a".repeat(64);
 const legacyEmail = "legacy@example.com";
 const redactedAccessRequest = "Someone asked for access on nightloch.com. Their details went only to this email's recipient.";
 const mail: EmailMessage[] = [];
+let now = NOW;
 const worker = createWorker({
-  clock: { now: () => NOW },
+  clock: { now: () => now },
   mailSender: { async send(message) { mail.push(message); } },
   onionooFetcher: async () => JSON.stringify({ relays: [] }),
 });
@@ -40,7 +41,7 @@ beforeAll(async () => {
   await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
 });
 
-async function dashboardAfterSignIn(email: string): Promise<Response> {
+async function signIn(email: string) {
   const start = mail.length;
   const login = await worker.fetch(new Request(ORIGIN + "/login", {
     method: "POST", body: new URLSearchParams({ email }),
@@ -53,8 +54,13 @@ async function dashboardAfterSignIn(email: string): Promise<Response> {
     method: "POST", body: new URLSearchParams({ token: token! }), redirect: "manual",
   }), env);
   expect(signIn.status).toBe(303);
-  return worker.fetch(new Request(new URL(signIn.headers.get("Location")!, ORIGIN), {
-    headers: { Cookie: signIn.headers.get("Set-Cookie")!.split(";")[0] },
+  return { dashboard: signIn.headers.get("Location")!, cookie: signIn.headers.get("Set-Cookie")!.split(";")[0] };
+}
+
+async function dashboardAfterSignIn(email: string): Promise<Response> {
+  const { dashboard, cookie } = await signIn(email);
+  return worker.fetch(new Request(new URL(dashboard, ORIGIN), {
+    headers: { Cookie: cookie },
     redirect: "manual",
   }), env);
 }
@@ -84,7 +90,13 @@ it("does not resend Account #1's weekly Report after migration", async () => {
 });
 
 it("preserves pre-upgrade Access Request Email History when Account #1 departs", async () => {
-  await env.DB.prepare("DELETE FROM accounts WHERE id = 1").run();
+  const { cookie } = await signIn(env.MONITORED_USER_EMAIL!);
+  const departure = await worker.fetch(new Request(ORIGIN + "/dashboard/account-departure", {
+    method: "POST", body: new URLSearchParams({ action: "start" }), headers: { Cookie: cookie },
+  }), env);
+  expect(departure.status).toBe(303);
+  now = new Date(NOW.getTime() + 7 * 86_400_000);
+  await worker.scheduled({} as ScheduledController, env);
   const { results } = await env.DB.prepare(
     "SELECT account_id, text FROM sent_emails WHERE subject = 'Nightloch access request'"
   ).all();

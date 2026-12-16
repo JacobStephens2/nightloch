@@ -21,6 +21,7 @@ function setup(deliver?: (message: EmailMessage, idempotencyKey?: string) => Pro
   const sent: EmailMessage[] = [];
   const worker = createWorker({
     clock: { now: () => new Date(now) },
+    onionooFetcher: async () => '{"relays":[]}',
     mailSender: {
       async send(message, idempotencyKey?: string) {
         await deliver?.(message, idempotencyKey);
@@ -77,7 +78,8 @@ function setup(deliver?: (message: EmailMessage, idempotencyKey?: string) => Pro
   function advance(seconds: number) {
     now += seconds * 1000;
   }
-  return { advance, checkIn, dashboard, enroll, generateCode, post, sent, signIn };
+  const scheduled = () => worker.scheduled({ cron: "* * * * *" } as ScheduledController, env);
+  return { advance, checkIn, dashboard, enroll, generateCode, post, scheduled, sent, signIn };
 }
 
 beforeAll(async () => {
@@ -291,8 +293,7 @@ it("shows the earliest retained Heartbeat date when the existing Mac's added dat
 });
 
 it("preserves the existing Mac's historical date after Heartbeat retention", async () => {
-  const { rollupAndPrune, HEARTBEAT_RETENTION_DAYS } = await import("../src/report");
-  const { advance, checkIn, dashboard, signIn } = setup();
+  const { advance, checkIn, dashboard, scheduled, signIn } = setup();
   const day = 86400;
   const partner = await signIn(FIRST_PARTNER);
   expect((await checkIn("legacy", env.HMAC_SECRET)).status).toBe(200);
@@ -300,13 +301,14 @@ it("preserves the existing Mac's historical date after Heartbeat retention", asy
   expect((await checkIn("legacy", env.HMAC_SECRET)).status).toBe(200);
   const historicalDate = 'Recorded by <time datetime="2026-12-15T15:00:00.000Z">';
   expect(await (await dashboard(partner, "/dashboard")).text()).toContain(historicalDate);
-  const retentionElapsed = HEARTBEAT_RETENTION_DAYS * day + 1;
+  const retentionElapsed = 14 * day + 1;
   advance(retentionElapsed - day);
-  await rollupAndPrune(env.DB, NOW / 1000 + retentionElapsed);
+  await scheduled();
   expect(await (await dashboard(partner, "/dashboard")).text()).toContain(historicalDate);
   advance(day);
-  await rollupAndPrune(env.DB, NOW / 1000 + retentionElapsed + day);
+  await scheduled();
   const html = await (await dashboard(partner, "/dashboard")).text();
+  expect(html).toContain("No Heartbeats yet.");
   const section = html.match(/<section aria-labelledby="macs-heading">([\s\S]*?)<\/section>/)?.[1];
   expect(section).toContain(MAC_NAME);
 });
@@ -325,15 +327,14 @@ it("distinguishes Macs enrolled with the same name on the same day", async () =>
 });
 
 it("can retry an unexpired code after an abandoned exchange", async () => {
-  const { pruneEnrollmentCodes } = await import("../src/enrollment");
-  const { advance, enroll, generateCode, signIn } = setup();
+  const { advance, enroll, generateCode, scheduled, signIn } = setup();
   const owner = await signIn(MONITORED);
   const code = await generateCode(owner);
   // Represent a Worker request interrupted just after persisting the claim.
   await env.DB.prepare("UPDATE enrollment_codes SET claim_id = ?, claimed_at = ? WHERE account_id = 2")
     .bind(crypto.randomUUID(), NOW / 1000).run();
   advance(2 * 60 * 60);
-  await pruneEnrollmentCodes(env.DB, NOW / 1000 + 2 * 60 * 60);
+  await scheduled();
   expect((await enroll(code)).status).toBe(201);
 });
 
@@ -372,8 +373,7 @@ it("uses matching distinct Mac labels in Macs and Coverage", async () => {
 });
 
 it("keeps the last reported Mac name after raw Heartbeats expire", async () => {
-  const { rollupAndPrune, HEARTBEAT_RETENTION_DAYS } = await import("../src/report");
-  const { advance, checkIn, dashboard, enroll, generateCode, signIn } = setup();
+  const { advance, checkIn, dashboard, enroll, generateCode, scheduled, signIn } = setup();
   const owner = await signIn(MONITORED);
   const response = await enroll(await generateCode(owner), "Original Mac name");
   expect(response.status).toBe(201);
@@ -382,8 +382,8 @@ it("keeps the last reported Mac name after raw Heartbeats expire", async () => {
   const getMacs = async () => (await (await dashboard(owner)).text())
     .match(/<section aria-labelledby="macs-heading">([\s\S]*?)<\/section>/)![1];
   expect(await getMacs()).toContain(`<td>${MAC_NAME}</td>`);
-  const elapsed = HEARTBEAT_RETENTION_DAYS * 86400 + 1;
-  advance(elapsed);
-  await rollupAndPrune(env.DB, NOW / 1000 + elapsed);
+  advance(14 * 86400 + 1);
+  await scheduled();
+  expect(await (await dashboard(owner)).text()).toContain("No Heartbeats yet.");
   expect(await getMacs()).toContain(`<td>${MAC_NAME}</td>`);
 });
