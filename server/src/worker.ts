@@ -7,6 +7,7 @@ import { handleSiteRequest, SITE_HOST, SITE_WWW_HOST } from "./site";
 import { handleDashboardRequest } from "./dashboard";
 import { deliveryFor } from "./delivery";
 import { accountMailSender, AccountMailSender, formatDetectionBody, lateNote, ResendMailSender, sendAlertEmail } from "./email";
+import { handleEnrollment, pruneEnrollmentCodes } from "./enrollment";
 import {
   closeStaleEpisodes,
   isNightlochHealth,
@@ -129,6 +130,9 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       }
       if (request.method === "GET" && url.pathname === "/health") {
         return jsonResponse({ ok: true });
+      }
+      if (request.method === "POST" && url.pathname === "/v1/enroll") {
+        return handleEnrollment(request, env, getClock(), (accountId) => getMailSender(env, accountId));
       }
 
       const dashboardResponse = await handleDashboardRequest(request, env, {
@@ -441,6 +445,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         await pruneAuth(env.DB, nowSec);
         await pruneEmailHistory(env.DB, nowSec);
         await pruneAccessRequests(env.DB, nowSec);
+        await pruneEnrollmentCodes(env.DB, nowSec);
       }
 
       // 6. Send the Sunday 8pm ET Report

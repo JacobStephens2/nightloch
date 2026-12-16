@@ -3,6 +3,7 @@ import { ACCESS_REQUESTS_PATH, authLanding, AuthDeps, currentViewer, DashboardVi
 import { handleOperatorAccessRequests } from "./accessRequests";
 import { Delivery, dashboardOnlySignals, SIGNAL_LABELS } from "./delivery";
 import { renderEmailHistory } from "./emailHistory";
+import { createEnrollmentCode } from "./enrollment";
 import { MONITOR_LABELS } from "./episodes";
 import { LATEST_HEARTBEATS_CTE } from "./heartbeats";
 import { escapeHtml, htmlPage, redirect } from "./html";
@@ -189,7 +190,30 @@ function renderFalseAlarms(episodes: EpisodeRow[], showMac: boolean): string {
 ${sections}`;
 }
 
-async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number): Promise<Response> {
+async function renderMacs(db: D1Database, viewer: DashboardViewer, heartbeats: MacRow[], code?: string): Promise<string> {
+  const { accountId } = viewer;
+  const { results } = await db.prepare("SELECT id, name, added_at FROM macs WHERE account_id = ? ORDER BY added_at, id")
+    .bind(accountId).all<{ id: string; name: string | null; added_at: number | null }>();
+  const latestNames = new Map(heartbeats.map((mac) => [mac.mac_id, mac.mac_name]));
+  const rows = results.map((mac) => {
+    const name = latestNames.get(mac.id) ?? mac.name ?? (mac.id === "legacy" ? "Existing Mac" : "Unnamed Mac");
+    const added = mac.added_at === null
+      ? `<span class="muted">Unknown</span>`
+      : `<time datetime="${new Date(mac.added_at * 1000).toISOString()}">${formatEastern(mac.added_at, { ...DAY, year: "numeric" })}</time>`;
+    return `<tr><td>${escapeHtml(name)}</td><td>${added}</td></tr>`;
+  }).join("");
+  const form = viewer.isMonitoredUser
+    ? `<form method="post" action="${accountPath(accountId, "/dashboard/enrollment-code")}"><button type="submit">Generate Enrollment Code</button></form>`
+    : "";
+  return `<section aria-labelledby="macs-heading">
+<h2 id="macs-heading">Macs</h2>
+<table><tr><th>Mac</th><th>Added</th></tr>${rows || '<tr><td colspan="2" class="muted">No Macs yet.</td></tr>'}</table>
+${code ? `<p>Enter this Enrollment Code in the installer on your Mac. The code works once and expires in 24 hours.</p><pre>${escapeHtml(code)}</pre>` : ""}
+${form}
+</section>`;
+}
+
+async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number, enrollmentCode?: string): Promise<Response> {
   const { accountId } = viewer;
   const { results: macs } = await env.DB.prepare(
     `${LATEST_HEARTBEATS_CTE}
@@ -296,6 +320,7 @@ ${talked.length > 0 ? `<details><summary>Talked about <span class="tag">${talked
 ${other.length > 0 ? `<h2>Other detections</h2>\n${renderEpisodes(other, showMac)}` : ""}
 <h2>Coverage</h2>
 <table><tr><th>Mac</th><th>Last Heartbeat</th><th>Last ${COVERAGE_WINDOW_DAYS} days</th><th>Checks</th></tr>${macRows || `<tr><td colspan="4" class="muted">No Heartbeats yet.</td></tr>`}</table>
+${await renderMacs(env.DB, viewer, macs, enrollmentCode)}
 ${await renderPartners(env, viewer, nowSec)}
 ${renderFalseAlarms(falseAlarms, showMac)}
 ${deliveryNote(env)}
@@ -356,6 +381,7 @@ async function routeDashboardRequest(request: Request, env: Env, deps: AuthDeps)
     case "/dashboard":
     case "/dashboard/emails":
     case "/dashboard/talked":
+    case "/dashboard/enrollment-code":
     case "/dashboard/invite": {
       const read = path === "/dashboard" || path === "/dashboard/emails";
       if (method !== (read ? "GET" : "POST")) return null;
@@ -364,6 +390,17 @@ async function routeDashboardRequest(request: Request, env: Env, deps: AuthDeps)
       if (path === "/dashboard") return renderDashboard(env, viewer, deps.nowSec);
       if (path === "/dashboard/emails") return renderEmailHistory(env.DB, accountId, formatEasternDateTime);
       if (path === "/dashboard/talked") return markTalked(request, env, viewer, deps.nowSec);
+      if (path === "/dashboard/enrollment-code") {
+        const back = `<a href="${accountPath(accountId, "/dashboard")}">Back to the dashboard</a>.`;
+        if (!viewer.isMonitoredUser) {
+          return htmlPage("Enrollment Code unavailable", `<h1>Only the Monitored User can add a Mac</h1><p>${back}</p>`, 403);
+        }
+        const code = await createEnrollmentCode(env.DB, accountId, deps.nowSec);
+        if (!code) {
+          return htmlPage("Enrollment Code unavailable", `<h1>An active Partner is required</h1><p>Nightloch must be able to tell a Partner when a Mac is added. ${back}</p>`, 400);
+        }
+        return renderDashboard(env, viewer, deps.nowSec, code);
+      }
       return handleInvite(request, env, viewer, deps);
     }
     case "/invite":

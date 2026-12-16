@@ -1,0 +1,215 @@
+import { applyD1Migrations, env } from "cloudflare:test";
+import { beforeAll, beforeEach, expect, it } from "vitest";
+import heartbeat from "../../contracts/heartbeat.json";
+import { signPayload } from "../src/hmac";
+import { EmailMessage } from "../src/types";
+import { createWorker } from "../src/worker";
+
+const ORIGIN = "https://app.nightloch.com";
+const NOW = Date.parse("2026-12-15T15:00:00Z");
+const MONITORED = "alex@example.com";
+const PARTNER = "sam@example.com";
+const OTHER_PARTNER = "jo@example.com";
+const FIRST_PARTNER = "pat@example.com";
+const DASHBOARD = "/accounts/2/dashboard";
+const ENROLLMENT_FORM = `${DASHBOARD}/enrollment-code`;
+const MAC_NAME = "Workshop Mac";
+
+function setup(deliver?: (message: EmailMessage) => Promise<void>) {
+  let now = NOW;
+  const sent: EmailMessage[] = [];
+  const worker = createWorker({
+    clock: { now: () => new Date(now) },
+    mailSender: {
+      async send(message) {
+        await deliver?.(message);
+        sent.push(message);
+      },
+    },
+  });
+  function request(path: string, init?: RequestInit) {
+    return worker.fetch(new Request(new URL(path, ORIGIN), init), env);
+  }
+  function post(path: string, form: Record<string, string>, cookie?: string) {
+    return request(path, {
+      method: "POST",
+      headers: cookie ? { Cookie: cookie } : {},
+      body: new URLSearchParams(form),
+    });
+  }
+  async function signIn(email: string) {
+    expect((await post("/login", { email })).status).toBe(200);
+    const token = sent.pop()!.text.match(/\/auth\?token=([a-f0-9]{64})/)![1];
+    const response = await post("/auth", { token });
+    expect(response.status).toBe(303);
+    return response.headers.get("Set-Cookie")!.split(";")[0];
+  }
+  async function generateCode(cookie: string) {
+    const response = await post(ENROLLMENT_FORM, {}, cookie);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    const code = (await response.text()).match(/<pre>([a-f0-9]{64})<\/pre>/)?.[1];
+    expect(code).toBeDefined();
+    return code!;
+  }
+  function enroll(code: string, macName = MAC_NAME) {
+    return request("/v1/enroll", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code, macName }),
+    });
+  }
+  async function checkIn(macId: string, key: string) {
+    const sec = Math.floor(now / 1000);
+    const body = JSON.stringify({ ...heartbeat, macName: MAC_NAME });
+    return request("/v1/heartbeat", {
+      method: "POST",
+      headers: {
+        "X-Nightloch-Mac-Id": macId,
+        "X-Nightloch-Timestamp": String(sec),
+        "X-Nightloch-Signature": await signPayload(key, sec, body, macId),
+      },
+      body,
+    });
+  }
+  const dashboard = (cookie: string, path = DASHBOARD) => request(path, { headers: { Cookie: cookie } });
+  function advance(seconds: number) {
+    now += seconds * 1000;
+  }
+  return { advance, checkIn, dashboard, enroll, generateCode, post, sent, signIn };
+}
+
+beforeAll(async () => {
+  await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
+});
+
+beforeEach(async () => {
+  await env.DB.batch([
+    ...["enrollment_codes", "heartbeats", "sessions", "login_tokens", "sent_emails"].map((table) => env.DB.prepare(`DELETE FROM ${table}`)),
+    env.DB.prepare("DELETE FROM macs WHERE id <> 'legacy'"),
+    env.DB.prepare("INSERT OR IGNORE INTO accounts (id, monitored_user_email, created_at) VALUES (2, ?, ?)").bind(MONITORED, NOW / 1000),
+    env.DB.prepare("INSERT OR REPLACE INTO partners (account_id, name, email, active) VALUES (1, 'Pat', ?, 1), (2, 'Sam', ?, 1), (2, 'Jo', ?, 1), (2, 'Former Partner', 'former@example.com', 0)")
+      .bind(FIRST_PARTNER, PARTNER, OTHER_PARTNER),
+  ]);
+});
+
+it("enrolls a Mac whose key checks in only for the Account that issued the code", async () => {
+  const { checkIn, dashboard, enroll, generateCode, sent, signIn } = setup();
+  const owner = await signIn(MONITORED);
+  const firstPartner = await signIn(FIRST_PARTNER);
+  expect(await (await dashboard(owner)).text()).toContain(`action="${ENROLLMENT_FORM}"`);
+  const code = await generateCode(owner);
+
+  const response = await enroll(code);
+  expect(response.status).toBe(201);
+  expect(response.headers.get("Cache-Control")).toBe("no-store");
+  const { macId, signingKey } = await response.json<{ macId: string; signingKey: string }>();
+  expect(signingKey).toMatch(/^[a-f0-9]{64}$/);
+  expect(signingKey).not.toBe(code);
+  expect(sent.map(({ to, cc }) => ({ to, cc }))).toEqual([{ to: [PARTNER, OTHER_PARTNER], cc: [MONITORED] }]);
+  expect(sent[0].text).toContain(MAC_NAME);
+  expect(sent[0].text).not.toContain(signingKey);
+  expect(sent[0].text).not.toContain(code);
+
+  expect((await checkIn(macId, signingKey)).status).toBe(200);
+  expect((await checkIn("legacy", signingKey)).status).toBe(401);
+  expect((await checkIn(macId, env.HMAC_SECRET)).status).toBe(401);
+  const ownDashboard = await (await dashboard(owner)).text();
+  expect(ownDashboard).toContain(MAC_NAME);
+  expect(ownDashboard).not.toContain(signingKey);
+  expect(await (await dashboard(firstPartner, "/dashboard")).text()).not.toContain(MAC_NAME);
+});
+
+it("refuses unknown, used and expired Enrollment Codes", async () => {
+  const { advance, enroll, generateCode, sent, signIn } = setup();
+  const owner = await signIn(MONITORED);
+  const code = await generateCode(owner);
+  const expires = await generateCode(owner);
+  expect((await enroll("0".repeat(64))).status).toBe(400);
+
+  advance(24 * 60 * 60 - 1);
+  expect((await enroll(code)).status).toBe(201);
+  expect((await enroll(code)).status).toBe(400);
+  advance(1);
+  expect((await enroll(expires)).status).toBe(400);
+  expect(sent).toHaveLength(1);
+});
+
+it("refuses to issue or exchange a code while that Account has no active Partner", async () => {
+  const { dashboard, enroll, generateCode, post, sent, signIn } = setup();
+  const owner = await signIn(MONITORED);
+  const code = await generateCode(owner);
+  await env.DB.prepare("UPDATE partners SET active = 0 WHERE account_id = 2").run();
+
+  const issue = await post(ENROLLMENT_FORM, {}, owner);
+  expect(issue.status).toBe(400);
+  expect(await issue.text()).toContain("An active Partner is required");
+  expect((await enroll(code)).status).toBe(400);
+  expect(sent).toHaveLength(0);
+  expect(await (await dashboard(owner)).text()).toContain("No Macs yet.");
+});
+
+it("creates no Mac when Partner email fails and lets the installer retry the code", async () => {
+  let fail = false;
+  const { dashboard, enroll, generateCode, signIn } = setup(async () => {
+    if (fail) throw new Error("Simulated mail failure");
+  });
+  const owner = await signIn(MONITORED);
+  const code = await generateCode(owner);
+
+  fail = true;
+  const refused = await enroll(code);
+  expect(refused.status).toBe(503);
+  expect(await refused.json()).not.toHaveProperty("signingKey");
+  expect(await (await dashboard(owner)).text()).toContain("No Macs yet.");
+  expect(await (await dashboard(owner, `${DASHBOARD}/emails`)).text()).toContain("Simulated mail failure");
+
+  fail = false;
+  expect((await enroll(code)).status).toBe(201);
+  expect(await (await dashboard(owner)).text()).toContain(MAC_NAME);
+});
+
+it("waits for the Partner email even when two installers submit the same code", async () => {
+  let notifyStarted!: () => void;
+  let finishMail!: () => void;
+  const started = new Promise<void>((resolve) => { notifyStarted = resolve; });
+  const sending = new Promise<void>((resolve) => { finishMail = resolve; });
+  const { dashboard, enroll, generateCode, sent, signIn } = setup(async (message) => {
+    if (message.text.includes(MAC_NAME)) {
+      notifyStarted();
+      await sending;
+    }
+  });
+  const owner = await signIn(MONITORED);
+  const code = await generateCode(owner);
+
+  const first = enroll(code);
+  try {
+    expect(await Promise.race([started.then(() => "sending"), first.then(() => "responded")])).toBe("sending");
+    expect(await (await dashboard(owner)).text()).toContain("No Macs yet.");
+    expect((await enroll(code, "Second Mac")).status).toBe(400);
+  } finally {
+    finishMail();
+    await first;
+  }
+  expect((await first).status).toBe(201);
+  expect(sent).toHaveLength(1);
+});
+
+it("lists the Mac and added date for the Monitored User and Partner before the first Heartbeat", async () => {
+  const { dashboard, enroll, generateCode, post, signIn } = setup();
+  const owner = await signIn(MONITORED);
+  const partner = await signIn(PARTNER);
+  expect((await post(ENROLLMENT_FORM, {}, partner)).status).toBe(403);
+  expect((await post(ENROLLMENT_FORM, {})).headers.get("Location")).toBe("/login?new=1");
+
+  const code = await generateCode(owner);
+  expect((await enroll(code, "Workshop <Mac>")).status).toBe(201);
+  for (const cookie of [owner, partner]) {
+    const html = await (await dashboard(cookie)).text();
+    expect(html).toContain("Workshop &lt;Mac&gt;");
+    expect(html).toContain('<time datetime="2026-12-15T15:00:00.000Z">Dec 15, 2026</time>');
+    expect(html).not.toContain(code);
+  }
+  expect(await (await dashboard(partner)).text()).not.toContain(`action="${ENROLLMENT_FORM}"`);
+});
