@@ -18,6 +18,8 @@ export interface MacSupportDetails {
   first_reported_at: number | null;
   last_heartbeat_at: number | null;
   agent_version: string | null;
+  departure_id: string | null;
+  departure_ends_at: number | null;
 }
 
 export async function macSupportDetails(db: D1Database, scope: number | "all"): Promise<MacSupportDetails[]> {
@@ -31,12 +33,14 @@ export async function macSupportDetails(db: D1Database, scope: number | "all"): 
               added_at, first_reported_at, last_heartbeat_at, agent_version
        FROM macs ${where}
      )
-     SELECT mac_id, account_id, added_at, first_reported_at, last_heartbeat_at, agent_version,
-            CASE WHEN account_id IN (
+     SELECT support.mac_id, support.account_id, added_at, first_reported_at, last_heartbeat_at, agent_version,
+            d.id AS departure_id, d.ends_at AS departure_ends_at,
+            CASE WHEN support.account_id IN (
                    SELECT account_id FROM support GROUP BY account_id, mac_name HAVING COUNT(*) > 1
                  )
-                 THEN mac_name || ' (' || mac_id || ')' ELSE mac_name END AS mac_label
-     FROM support ORDER BY account_id, mac_name, mac_id`
+                 THEN mac_name || ' (' || support.mac_id || ')' ELSE mac_name END AS mac_label
+     FROM support LEFT JOIN mac_departures d ON d.mac_id = support.mac_id AND d.outcome IS NULL
+     ORDER BY support.account_id, mac_name, support.mac_id`
   );
   return (await (scope === "all" ? query : query.bind(scope)).all<MacSupportDetails>()).results;
 }

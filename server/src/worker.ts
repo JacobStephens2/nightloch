@@ -6,6 +6,7 @@ import { pruneEmailHistory } from "./emailHistory";
 import { handleSiteRequest, SITE_HOST, SITE_WWW_HOST } from "./site";
 import { handleDashboardRequest } from "./dashboard";
 import { deliveryFor } from "./delivery";
+import { completeMacDepartures, deliverDepartureNotices } from "./departures";
 import { accountMailSender, AccountMailSender, formatDetectionBody, lateNote, ResendMailSender, sendAlertEmail } from "./email";
 import { handleEnrollment, pruneEnrollmentCodes } from "./enrollment";
 import {
@@ -414,6 +415,10 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       const nowDate = getClock().now();
       const nowSec = Math.floor(nowDate.getTime() / 1000);
       const mailSenderFor = (accountId: number) => getMailSender(env, accountId);
+
+      // A completed Departure should no longer produce Heartbeat Gap Alerts.
+      await completeMacDepartures(env.DB, nowSec);
+      await deliverDepartureNotices(env.DB, mailSenderFor, nowSec);
 
       // 1. Alert on server config changes (Issue #6)
       try {
