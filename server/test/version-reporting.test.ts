@@ -10,7 +10,11 @@ const SUPPORT = "/operator/macs";
 const OPERATOR = "operator@example.com";
 const SECOND_USER = "jamie@example.com";
 const PARTNER = "partner@example.com";
-const SECOND_MAC_KEY = "faux-second-mac-key";
+const signingKeys = {
+  legacy: env.HMAC_SECRET,
+  jamie: "faux-second-mac-key",
+  unseen: "faux-unseen-key",
+};
 const START = Date.parse("2026-12-15T18:00:00Z") / 1000;
 const testEnv: Env = { ...env, OPERATOR_EMAIL: OPERATOR };
 
@@ -45,20 +49,19 @@ async function signIn(email: string, prefix = "") {
   return response.headers.get("Set-Cookie")!.split(";")[0];
 }
 
-async function heartbeat(macId: string, name: string, version?: unknown) {
+async function heartbeat(macId: keyof typeof signingKeys, name: string, version?: unknown) {
   const body = JSON.stringify({
     ...heartbeatContract,
     macName: name,
     timestamp: new Date(now * 1000).toISOString(),
     agentVersion: version,
   });
-  const key = macId === "legacy" ? env.HMAC_SECRET : SECOND_MAC_KEY;
   const response = await worker.fetch(new Request(ORIGIN + "/v1/heartbeat", {
     method: "POST",
     headers: {
       "X-Nightloch-Mac-Id": macId,
       "X-Nightloch-Timestamp": String(now),
-      "X-Nightloch-Signature": await signPayload(key, now, body, macId),
+      "X-Nightloch-Signature": await signPayload(signingKeys[macId], now, body, macId),
     },
     body,
   }), testEnv);
@@ -69,7 +72,8 @@ beforeAll(async () => {
   await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
   await env.DB.batch([
     env.DB.prepare("INSERT INTO accounts (id, monitored_user_email, created_at) VALUES (2, ?, ?)").bind(SECOND_USER, START),
-    env.DB.prepare("INSERT INTO macs (id, account_id, signing_key) VALUES ('jamie', 2, ?), ('unseen', 2, 'faux-unseen-key')").bind(SECOND_MAC_KEY),
+    env.DB.prepare("INSERT INTO macs (id, account_id, signing_key) VALUES ('jamie', 2, ?), ('unseen', 2, ?)")
+      .bind(signingKeys.jamie, signingKeys.unseen),
     env.DB.prepare("INSERT INTO partners (account_id, name, email) VALUES (1, 'Partner', ?)").bind(PARTNER),
   ]);
 });
@@ -83,7 +87,7 @@ beforeEach(async () => {
     env.DB.prepare("DELETE FROM heartbeats"),
     env.DB.prepare("DELETE FROM latest_release"),
     env.DB.prepare("UPDATE macs SET last_heartbeat_at = NULL, last_heartbeat_mac_name = NULL, agent_version = NULL"),
-    env.DB.prepare("UPDATE macs SET account_id = 2 WHERE id = 'jamie'"),
+    env.DB.prepare("UPDATE macs SET account_id = 2 WHERE id <> 'legacy'"),
   ]);
 });
 
@@ -196,4 +200,25 @@ it("distinguishes last Heartbeats a year apart on the Operator support page", as
   expect(older).toBeDefined();
   expect(newer).toBeDefined();
   expect(older).not.toEqual(newer);
+});
+
+it("keeps Mac support labels unique when a reported name looks like a generated label", async () => {
+  await env.DB.prepare("UPDATE macs SET account_id = 1 WHERE id IN ('jamie', 'unseen')").run();
+  await heartbeat("legacy", "MacBook Pro", "1.0.0");
+  await heartbeat("jamie", "MacBook Pro", "1.10.0");
+  await heartbeat("unseen", "MacBook Pro (legacy)", "1.10.0");
+  const cookie = await signIn(OPERATOR, "/operator");
+  const page = await request(SUPPORT, undefined, cookie).then(response => response.text());
+  const labels = [...page.matchAll(/<td>Account 1<\/td><td>(.*?)<\/td>/g)].map(row => row[1]);
+  expect(labels).toHaveLength(3);
+  expect(new Set(labels).size).toBe(3);
+
+  await worker.scheduled({ cron: "0 * * * *" } as ScheduledController, testEnv);
+  const accountCookie = await signIn(env.MONITORED_USER_EMAIL);
+  const dashboard = await request("/dashboard", undefined, accountCookie).then((res) => res.text());
+  const coverage = dashboard.split("<h2>Coverage</h2>")[1].split("</table>")[0];
+  const outdated = dashboard.match(/<p class="note">(.*?): Update available/)?.[1];
+  expect(outdated).toBe("MacBook Pro (legacy)");
+  expect([...coverage.matchAll(/<tr><td>(.*?)<\/td>/g)].map((row) => row[1]).filter((label) => label === outdated))
+    .toEqual([outdated]);
 });
