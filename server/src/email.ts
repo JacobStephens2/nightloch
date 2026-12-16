@@ -37,7 +37,10 @@ export async function getActivePartnerEmails(db: D1Database, accountId: number):
 }
 
 export interface AccountMailSender extends MailSender {
-  notifyPartners(subject: string, text: string, additionalRecipients?: string[]): Promise<void>;
+  notifyPartners(subject: string, text: string, options?: {
+    additionalRecipients?: string[];
+    alreadyNotified?: ReadonlySet<string>;
+  }): Promise<EmailMessage | null>;
 }
 
 export type MailSenderForAccount = (accountId: number) => AccountMailSender;
@@ -52,17 +55,20 @@ export function accountMailSender(
   const sender = new RecordingMailSender(env.DB, inner, clock, accountId);
   return {
     send: (message) => sender.send(message),
-    async notifyPartners(subject, text, additionalRecipients = []) {
-      const recipients = [...(await getActivePartnerEmails(env.DB, accountId)), ...additionalRecipients];
-      if (recipients.length === 0) return;
+    async notifyPartners(subject, text, { additionalRecipients = [], alreadyNotified } = {}) {
+      const recipients = [...(await getActivePartnerEmails(env.DB, accountId)), ...additionalRecipients]
+        .filter((email) => !alreadyNotified?.has(email));
+      if (recipients.length === 0) return null;
       const monitored = await monitoredUserEmail(env, accountId);
-      await sender.send({
+      const message = {
         from: env.FROM_EMAIL || DEFAULT_FROM_EMAIL,
         to: recipients,
         cc: monitored ? [monitored] : [],
         subject,
         text,
-      });
+      };
+      await sender.send(message);
+      return message;
     },
   };
 }

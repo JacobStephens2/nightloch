@@ -1,10 +1,11 @@
-import { monitoredUserEmail } from "./accounts";
 import { randomToken, sha256Hex, TOKEN_PATTERN } from "./crypto";
-import { DEFAULT_FROM_EMAIL, EMAIL_DELIVERY_LEASE_SECONDS, getActivePartnerEmails, MailSenderForAccount } from "./email";
+import { MailSenderForAccount } from "./email";
 import { Clock, Env } from "./types";
 
 const CODE_TTL_SECONDS = 24 * 60 * 60;
+const CLAIM_RETENTION_SECONDS = 60 * 60;
 const MAX_MAC_NAME_LENGTH = 128;
+const MAX_NOTIFICATION_ROUNDS = 3;
 
 export async function createEnrollmentCode(db: D1Database, accountId: number, nowSec: number): Promise<string | null> {
   const code = randomToken();
@@ -16,7 +17,9 @@ export async function createEnrollmentCode(db: D1Database, accountId: number, no
 }
 
 export async function pruneEnrollmentCodes(db: D1Database, nowSec: number): Promise<void> {
-  await db.prepare("DELETE FROM enrollment_codes WHERE expires_at <= ?").bind(nowSec).run();
+  // Give an exchange that started before expiry time to finish. Discard abandoned claims eventually.
+  await db.prepare("DELETE FROM enrollment_codes WHERE expires_at <= ? AND (claimed_at IS NULL OR claimed_at <= ?)")
+    .bind(nowSec, nowSec - CLAIM_RETENTION_SECONDS).run();
 }
 
 function enrollmentResponse(body: { error: string } | { macId: string; signingKey: string }, status: number): Response {
@@ -45,51 +48,56 @@ export async function handleEnrollment(
   const macId = crypto.randomUUID();
   const startedAt = nowSec();
   const { DB: db } = env;
-  // Lease the code while email is in flight so concurrent requests cannot both send the notice.
+  // Only one exchange can claim a code. A timed-out request might already have reached the mail provider.
   const claim = await db.prepare(
-    `UPDATE enrollment_codes SET claim_id = ?, claim_expires_at = ?
-     WHERE code_hash = ? AND expires_at > ? AND (claim_expires_at IS NULL OR claim_expires_at <= ?)
+    `UPDATE enrollment_codes SET claim_id = ?, claimed_at = ?
+     WHERE code_hash = ? AND expires_at > ? AND claim_id IS NULL
        AND EXISTS (SELECT 1 FROM partners WHERE account_id = enrollment_codes.account_id AND active = 1)
      RETURNING account_id`
-  ).bind(macId, startedAt + EMAIL_DELIVERY_LEASE_SECONDS, codeHash, startedAt, startedAt).first<{ account_id: number }>();
+  ).bind(macId, startedAt, codeHash, startedAt).first<{ account_id: number }>();
   if (!claim) return invalid();
 
   try {
-    const accountId = claim.account_id;
-    const to = await getActivePartnerEmails(db, accountId);
-    const monitored = await monitoredUserEmail(env, accountId);
-    if (!to.length || !monitored) return invalid();
-
-    await mailSenderFor(accountId).send({
-      from: env.FROM_EMAIL || DEFAULT_FROM_EMAIL,
-      to,
-      cc: [monitored],
-      subject: "Nightloch: Mac added to the Account",
-      text: `${monitored} added ${macName} to their Nightloch Account. You can see the Mac on the Dashboard.`,
-    });
-
+    const sender = mailSenderFor(claim.account_id);
+    const notified = new Set<string>();
     const signingKey = randomToken();
-    const addedAt = nowSec();
-    // Create the Mac and consume the code together, only after the provider accepts the email.
-    const [created] = await db.batch([
-      db.prepare(
-        `INSERT INTO macs (id, account_id, signing_key, name, added_at)
-         SELECT ?, account_id, ?, ?, ? FROM enrollment_codes
-         WHERE code_hash = ? AND claim_id = ? AND expires_at > ?
-           AND EXISTS (SELECT 1 FROM partners WHERE account_id = enrollment_codes.account_id AND active = 1)`
-      ).bind(macId, signingKey, macName, addedAt, codeHash, macId, addedAt),
-      db.prepare(
-        "DELETE FROM enrollment_codes WHERE code_hash = ? AND claim_id = ? AND EXISTS (SELECT 1 FROM macs WHERE id = ?)"
-      ).bind(codeHash, macId, macId),
-    ]);
-    if (created.meta.changes !== 1) return invalid();
-    return enrollmentResponse({ macId, signingKey }, 201);
+    for (let round = 0; round < MAX_NOTIFICATION_ROUNDS; round++) {
+      const notice = await sender.notifyPartners(
+        "Nightloch: Mac enrollment",
+        `A request was made to add ${macName} to this Nightloch Account. The Mac will appear on the Dashboard once enrollment finishes.`,
+        { alreadyNotified: notified }
+      );
+      if (notice && !notice.cc.length) return invalid();
+      for (const email of notice?.to ?? []) notified.add(email);
+      if (!notified.size) return invalid();
+
+      // Commit only once every currently active Partner has been told. If an Invitation was just
+      // accepted, tell the new Partner in the next round before creating the Mac.
+      const [created] = await db.batch([
+        db.prepare(
+          `INSERT INTO macs (id, account_id, signing_key, name, added_at)
+           SELECT ?, account_id, ?, ?, ? FROM enrollment_codes
+           WHERE code_hash = ? AND claim_id = ?
+             AND EXISTS (SELECT 1 FROM partners WHERE account_id = enrollment_codes.account_id AND active = 1)
+             AND NOT EXISTS (
+               SELECT 1 FROM partners WHERE account_id = enrollment_codes.account_id AND active = 1
+                 AND email NOT IN (SELECT value FROM json_each(?))
+             )`
+        ).bind(macId, signingKey, macName, nowSec(), codeHash, macId, JSON.stringify([...notified])),
+        db.prepare(
+          "DELETE FROM enrollment_codes WHERE code_hash = ? AND claim_id = ? AND EXISTS (SELECT 1 FROM macs WHERE id = ?)"
+        ).bind(codeHash, macId, macId),
+      ]);
+      if (created.meta.changes === 1) return enrollmentResponse({ macId, signingKey }, 201);
+      if (!notice) return invalid();
+    }
+    return enrollmentResponse({ error: "The active Partners changed during enrollment. Please try again." }, 409);
   } catch (err) {
     console.error("could not enroll a Mac", err);
     return enrollmentResponse({ error: "The Mac could not be added. Please try again later." }, 503);
   } finally {
-    // If enrollment did not finish, the same code can be retried. A stale request cannot release someone else's claim.
-    await db.prepare("UPDATE enrollment_codes SET claim_id = NULL, claim_expires_at = NULL WHERE code_hash = ? AND claim_id = ?")
+    // Release the claim after a handled failure, so the installer can try again with the same code.
+    await db.prepare("UPDATE enrollment_codes SET claim_id = NULL, claimed_at = NULL WHERE code_hash = ? AND claim_id = ?")
       .bind(codeHash, macId).run().catch((err) => console.error("could not release Enrollment Code claim", err));
   }
 }

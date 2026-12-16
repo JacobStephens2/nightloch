@@ -192,14 +192,19 @@ ${sections}`;
 
 async function renderMacs(db: D1Database, viewer: DashboardViewer, heartbeats: MacRow[], code?: string): Promise<string> {
   const { accountId } = viewer;
-  const { results } = await db.prepare("SELECT id, name, added_at FROM macs WHERE account_id = ? ORDER BY added_at, id")
-    .bind(accountId).all<{ id: string; name: string | null; added_at: number | null }>();
+  const { results } = await db.prepare(
+    `SELECT id, name, added_at, CASE WHEN added_at IS NULL THEN (
+       SELECT received_at FROM heartbeats WHERE mac_id = macs.id AND account_id = macs.account_id ORDER BY received_at, id LIMIT 1
+     ) END AS first_heartbeat_at
+     FROM macs WHERE account_id = ? ORDER BY added_at, id`
+  ).bind(accountId).all<{ id: string; name: string | null; added_at: number | null; first_heartbeat_at: number | null }>();
   const latestNames = new Map(heartbeats.map((mac) => [mac.mac_id, mac.mac_name]));
   const rows = results.map((mac) => {
     const name = latestNames.get(mac.id) ?? mac.name ?? (mac.id === "legacy" ? "Existing Mac" : "Unnamed Mac");
-    const added = mac.added_at === null
+    const date = mac.added_at ?? mac.first_heartbeat_at;
+    const added = date === null
       ? `<span class="muted">Unknown</span>`
-      : `<time datetime="${new Date(mac.added_at * 1000).toISOString()}">${formatEastern(mac.added_at, { ...DAY, year: "numeric" })}</time>`;
+      : `${mac.added_at === null ? "Recorded by " : ""}<time datetime="${new Date(date * 1000).toISOString()}">${formatEastern(date, { ...DAY, year: "numeric" })}</time>`;
     return `<tr><td>${escapeHtml(name)}</td><td>${added}</td></tr>`;
   }).join("");
   const form = viewer.isMonitoredUser
