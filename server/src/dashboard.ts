@@ -219,8 +219,10 @@ const DEPARTURE_PATH = "/dashboard/departure";
 const ACCOUNT_DEPARTURE_PATH = "/dashboard/account-departure";
 const SAME_ORIGIN_FORMS = { "Referrer-Policy": "same-origin" };
 
-function departureTime(endsAt: number): string {
-  return `<time datetime="${new Date(endsAt * 1000).toISOString()}">${escapeHtml(departureEndTime(endsAt))}</time>`;
+function departurePresentation(endsAt: number | null, nowSec: number, label: string) {
+  if (endsAt === null) return { status: "Departure requested. Waiting to email Partners.", canCancel: true };
+  const time = `<time datetime="${new Date(endsAt * 1000).toISOString()}">${escapeHtml(departureEndTime(endsAt))}</time>`;
+  return { status: `${label} ends ${time}`, canCancel: endsAt > nowSec };
 }
 
 function accountDepartureForm(accountId: number, action: "confirm" | "start" | "cancel", departureId?: string): string {
@@ -252,11 +254,11 @@ ${accountDepartureForm(accountId, "start")}${back}`, 200, SAME_ORIGIN_FORMS);
   }
   if (action === "start") {
     const id = await startAccountDeparture(env.DB, accountId, deps.nowSec);
-    if (id) await deliverDepartureNotices(env.DB, deps.mailSenderFor, deps.nowSec, "account", id);
+    if (id) await deliverDepartureNotices(env, deps.mailSenderFor, deps.nowSec, "account", id);
   } else {
     const id = form.get("departureId");
     if (typeof id === "string" && await cancelAccountDeparture(env.DB, accountId, id, deps.nowSec)) {
-      await deliverDepartureNotices(env.DB, deps.mailSenderFor, deps.nowSec, "account", id);
+      await deliverDepartureNotices(env, deps.mailSenderFor, deps.nowSec, "account", id);
     }
   }
   return redirect(dashboardPath);
@@ -266,15 +268,11 @@ async function renderAccountDeparture(db: D1Database, viewer: DashboardViewer, n
   const { accountId, isMonitoredUser } = viewer;
   const departure = await activeAccountDeparture(db, accountId);
   if (!departure) return isMonitoredUser ? accountDepartureForm(accountId, "confirm") : "";
-  const { id, endsAt } = departure;
-  const status = endsAt === null
-    ? "Departure requested. Waiting to email Partners."
-    : `Account Departure ends ${departureTime(endsAt)}.${endsAt <= nowSec ? " Waiting to send the final notice." : ""}`;
-  const canCancel = isMonitoredUser && (endsAt === null || endsAt > nowSec);
+  const { status, canCancel } = departurePresentation(departure.endsAt, nowSec, "Account Departure");
   return `<section class="note" aria-labelledby="account-departure-heading">
 <h2 id="account-departure-heading">Account Departure</h2>
-<p>${status}</p>
-${canCancel ? accountDepartureForm(accountId, "cancel", id) : ""}
+<p>${status}${canCancel ? "" : ". Waiting to send the final notice."}</p>
+${isMonitoredUser && canCancel ? accountDepartureForm(accountId, "cancel", departure.id) : ""}
 </section>`;
 }
 
@@ -304,7 +302,7 @@ async function handleMacDeparture(request: Request, env: Env, viewer: DashboardV
   if (action === "cancel") {
     const id = form.get("departureId");
     if (typeof id === "string" && await cancelMacDeparture(env.DB, accountId, macId, id, deps.nowSec)) {
-      await deliverDepartureNotices(env.DB, deps.mailSenderFor, deps.nowSec, "mac", id);
+      await deliverDepartureNotices(env, deps.mailSenderFor, deps.nowSec, "mac", id);
     }
     return redirect(dashboardPath);
   }
@@ -319,7 +317,7 @@ ${departureForm(mac, "start")}${back}`);
   }
 
   const id = await startMacDeparture(env.DB, accountId, macId, mac.mac_label, deps.nowSec);
-  if (id) await deliverDepartureNotices(env.DB, deps.mailSenderFor, deps.nowSec, "mac", id);
+  if (id) await deliverDepartureNotices(env, deps.mailSenderFor, deps.nowSec, "mac", id);
   return redirect(dashboardPath);
 }
 
@@ -334,17 +332,12 @@ function renderMacs(viewer: DashboardViewer, macs: MacSupportDetails[], nowSec: 
       ? `<span class="muted">Unknown</span>`
       : `${mac.added_at === null ? "Recorded by " : ""}<time datetime="${new Date(date * 1000).toISOString()}">${formatEastern(date, { ...DAY, year: "numeric" })}</time>`;
     const { departure } = mac;
-    let status = "";
-    if (departure) {
-      const { endsAt } = departure;
-      status = endsAt === null
-        ? "<br>Departure requested. Waiting to email Partners."
-        : `<br>Departure ends ${departureTime(endsAt)}`;
-    }
+    const presentation = departure ? departurePresentation(departure.endsAt, nowSec, "Departure") : null;
+    const status = presentation ? `<br>${presentation.status}` : "";
     let action = "";
     if (viewer.isMonitoredUser) {
       if (departure === null) action = departureForm(mac, "confirm");
-      else if (departure.endsAt === null || departure.endsAt > nowSec) action = departureForm(mac, "cancel");
+      else if (presentation?.canCancel) action = departureForm(mac, "cancel");
     }
     return `<tr><td>${escapeHtml(mac.mac_label)}${status}</td><td>${added}</td>${viewer.isMonitoredUser ? `<td>${action}</td>` : ""}</tr>`;
   }).join("");

@@ -18,10 +18,10 @@ const DASHBOARD = "/accounts/2/dashboard";
 const DEPARTURE = `${DASHBOARD}/account-departure`;
 const SUBJECT = "Nightloch: Account Departure";
 
-function setup(deliver?: (message: EmailMessage) => Promise<void>) {
+function setup(deliver?: (message: EmailMessage) => Promise<void>, operatorEmail: string | null = OPERATOR) {
   let now = NOW;
   const sent: EmailMessage[] = [];
-  const settings = { ...env, MONITORED_USER_EMAIL: OPERATOR, OPERATOR_EMAIL: OPERATOR };
+  const settings = { ...env, MONITORED_USER_EMAIL: OPERATOR, OPERATOR_EMAIL: operatorEmail ?? undefined };
   const worker = createWorker({
     clock: { now: () => new Date(now * 1000) },
     onionooFetcher: async () => '{"relays":[]}',
@@ -71,7 +71,7 @@ function setup(deliver?: (message: EmailMessage) => Promise<void>) {
   const advance = (seconds: number) => { now += seconds; };
   const scheduled = () => worker.scheduled({ cron: "* * * * *" } as ScheduledController, settings);
   const notices = () => sent.filter(({ subject }) => subject === SUBJECT);
-  return { advance, change, checkIn, dashboard, notices, post, scheduled, signIn, tokenFor };
+  return { advance, change, checkIn, dashboard, notices, post, scheduled, signIn, tokenFor, sent };
 }
 
 beforeAll(async () => {
@@ -80,9 +80,14 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   await env.DB.batch([
-    env.DB.prepare("INSERT OR IGNORE INTO accounts (id, monitored_user_email, created_at) VALUES (2, ?, ?)").bind(OWNER, NOW),
-    env.DB.prepare("INSERT OR IGNORE INTO partners (account_id, name, email) VALUES (1, 'Pat', ?), (2, 'Sam', ?)").bind(LEGACY_PARTNER, PARTNER),
-    env.DB.prepare("INSERT OR IGNORE INTO macs (id, account_id, signing_key, name) VALUES (?, 2, ?, 'Workshop Mac')").bind(MAC, KEY),
+    env.DB.prepare("DELETE FROM accounts WHERE id IN (1, 2)"),
+    env.DB.prepare("DELETE FROM operator_fallback"),
+    env.DB.prepare("DELETE FROM sessions WHERE is_operator = 1"),
+    env.DB.prepare("DELETE FROM login_tokens WHERE is_operator = 1"),
+    env.DB.prepare("INSERT INTO accounts (id, monitored_user_email, created_at) VALUES (1, ?, ?), (2, ?, ?)").bind(OPERATOR, NOW, OWNER, NOW),
+    env.DB.prepare("INSERT INTO partners (account_id, name, email) VALUES (1, 'Pat', ?), (2, 'Sam', ?)").bind(LEGACY_PARTNER, PARTNER),
+    env.DB.prepare("INSERT INTO macs (id, account_id) VALUES ('legacy', 1)"),
+    env.DB.prepare("INSERT INTO macs (id, account_id, signing_key, name) VALUES (?, 2, ?, 'Workshop Mac')").bind(MAC, KEY),
   ]);
 });
 
@@ -202,4 +207,77 @@ it("deletes the Operator's own Account and its legacy key while preserving the s
   expect((await checkIn(null, env.HMAC_SECRET)).status).toBe(401);
   expect((await checkIn()).status).toBe(200);
   expect(notices().map(({ to }) => to)).toEqual([[LEGACY_PARTNER], [LEGACY_PARTNER]]);
+});
+
+it("completes a Departure for an Account with no Partners", async () => {
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM partners WHERE account_id = 2"),
+    env.DB.prepare("DELETE FROM macs WHERE account_id = 2"),
+  ]);
+  const { advance, change, dashboard, notices, scheduled, signIn } = setup();
+  const owner = await signIn(OWNER);
+  expect((await change("start", owner)).status).toBe(303);
+  advance(WEEK - 1);
+  await scheduled();
+  expect((await dashboard(owner)).status).toBe(200);
+  advance(1);
+  await scheduled();
+  expect((await dashboard(owner)).headers.get("Location")).toBe("/login?new=1");
+  expect(notices()).toHaveLength(0);
+});
+
+it("completes a Departure when the last Partner leaves during the seven days", async () => {
+  const { advance, change, dashboard, notices, scheduled, signIn } = setup();
+  const owner = await signIn(OWNER);
+  expect((await change("start", owner)).status).toBe(303);
+  await env.DB.prepare("UPDATE partners SET active = 0 WHERE account_id = 2").run();
+  advance(WEEK);
+  await scheduled();
+  expect((await dashboard(owner)).headers.get("Location")).toBe("/login?new=1");
+  expect(notices()).toHaveLength(1);
+});
+
+it("preserves Operator access when OPERATOR_EMAIL is omitted", async () => {
+  const { advance, change, dashboard, post, scheduled, signIn, sent } = setup(undefined, null);
+  const owner = await signIn(OPERATOR);
+  const operator = await signIn(OPERATOR, "/operator");
+  expect((await dashboard(operator, "/operator/macs")).status).toBe(200);
+  expect((await change("start", owner, "", "/dashboard/account-departure")).status).toBe(303);
+  advance(WEEK);
+  await scheduled();
+
+  const accessRequest = await post("https://nightloch.com/request-access", {
+    name: "Another Monitored User",
+    email: "other@example.com",
+  });
+  expect(accessRequest.status).toBe(200);
+  expect(sent.at(-1)?.to).toEqual([OPERATOR]);
+  expect((await dashboard(operator, "/operator/macs")).status).toBe(200);
+  expect((await dashboard(owner, "/dashboard")).headers.get("Location")).toBe("/login");
+  const newSession = await signIn(OPERATOR, "/operator");
+  expect((await dashboard(newSession, "/operator/macs")).status).toBe(200);
+});
+
+it("notifies a Partner who accepts during final notice delivery before deleting the Account", async () => {
+  const newPartner = "jo@example.com";
+  let inviteToken = "";
+  let acceptance: Response | undefined;
+  const { advance, change, dashboard, notices, post, scheduled, sent, signIn } = setup(async (message) => {
+    if (message.subject !== SUBJECT || !message.text.includes("completed") || acceptance) return;
+    acceptance = await post("/invite", { token: inviteToken });
+  });
+  const owner = await signIn(OWNER);
+  expect((await change("start", owner)).status).toBe(303);
+  advance(WEEK - 60);
+  expect((await post(`${DASHBOARD}/invite`, { name: "Jo", email: newPartner }, owner)).status).toBe(303);
+  inviteToken = sent.at(-1)!.text.match(/\/invite\?token=([a-f0-9]{64})/)![1];
+  advance(60);
+  await scheduled();
+  expect(acceptance?.status).toBe(303);
+  expect((await dashboard(owner)).status).toBe(200);
+  advance(60);
+  await scheduled();
+  expect((await dashboard(owner)).headers.get("Location")).toBe("/login?new=1");
+  expect(notices().filter(({ text }) => text.includes("completed")).map(({ to }) => to))
+    .toEqual([[PARTNER], [newPartner]]);
 });

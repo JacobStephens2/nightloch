@@ -479,14 +479,14 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       }
       if (departureWork.completion_due || departureWork.notice_due) {
         try {
-          await deliverDepartureNotices(env.DB, mailSenderFor, nowSec, "mac");
+          await deliverDepartureNotices(env, mailSenderFor, nowSec, "mac");
         } catch (err) {
           console.error("could not process Mac Departure notices", err);
         }
       }
       if (departureWork.account_notice_due) {
         try {
-          await deliverDepartureNotices(env.DB, mailSenderFor, nowSec, "account");
+          await deliverDepartureNotices(env, mailSenderFor, nowSec, "account");
         } catch (err) {
           console.error("could not process Account Departure notices", err);
         }

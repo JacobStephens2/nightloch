@@ -1,3 +1,4 @@
+import { FIRST_ACCOUNT_ID, normalizeEmail } from "./accounts";
 import { deliveryFor } from "./delivery";
 import { EMAIL_DELIVERY_LEASE_SECONDS, MailSenderForAccount } from "./email";
 import { formatEastern } from "./time";
@@ -21,6 +22,7 @@ interface DepartureNotice {
   ends_at: number;
   outcome: "cancelled" | "completed" | null;
   start_notified: number;
+  partners_notified_of_completion: string | null;
 }
 
 const ACCOUNT_COMPLETION_DUE = "outcome IS NULL AND start_notified = 1 AND notice_retry_at IS NULL AND ends_at <= ?2";
@@ -112,9 +114,39 @@ export async function completeMacDepartures(env: Env, nowSec: number): Promise<v
   ]);
 }
 
-export async function deliverDepartureNotices(
-  db: D1Database, mailSenderFor: MailSenderForAccount, nowSec: number, kind: DepartureKind, departureId?: string
+async function completeAccountDeparture(
+  env: Env, notice: DepartureNotice, leasedUntil: number, nowSec: number, notified: Set<string>
 ): Promise<void> {
+  const { DB: db } = env;
+  const recipients = JSON.stringify([...notified]);
+  // Test the current Partner list and delete in the same transaction. A new Partner
+  // can accept an Invitation while delivery is in flight and needs the notice too.
+  const ready = `SELECT account_id FROM account_departures d
+    WHERE d.id = ? AND d.notice_retry_at = ? AND d.completion_started = 1
+      AND NOT EXISTS (
+        SELECT 1 FROM partners p WHERE p.account_id = d.account_id AND p.active = 1
+          AND p.email NOT IN (SELECT value FROM json_each(?))
+      )`;
+  await db.batch([
+    ...(notice.account_id === FIRST_ACCOUNT_ID && !normalizeEmail(env.OPERATOR_EMAIL ?? "") ? [
+      db.prepare(
+        `INSERT INTO operator_fallback (id, email)
+         SELECT 1, monitored_user_email FROM accounts WHERE id IN (${ready})
+         ON CONFLICT (id) DO UPDATE SET email = excluded.email`
+      ).bind(notice.id, leasedUntil, recipients),
+    ] : []),
+    db.prepare(`DELETE FROM accounts WHERE id IN (${ready})`).bind(notice.id, leasedUntil, recipients),
+    db.prepare(
+      `UPDATE account_departures SET partners_notified_of_completion = ?, notice_retry_at = ?
+       WHERE id = ? AND notice_retry_at = ?`
+    ).bind(recipients, nowSec, notice.id, leasedUntil),
+  ]);
+}
+
+export async function deliverDepartureNotices(
+  env: Env, mailSenderFor: MailSenderForAccount, nowSec: number, kind: DepartureKind, departureId?: string
+): Promise<void> {
+  const { DB: db } = env;
   const account = kind === "account";
   const table = account ? "account_departures" : "mac_departures";
   const due = account ? ACCOUNT_DEPARTURE_NOTICE_DUE : "notice_retry_at <= ?2";
@@ -127,7 +159,8 @@ export async function deliverDepartureNotices(
        SELECT id FROM ${table} WHERE ${due} ${departureId === undefined ? "" : "AND id = ?3"}
        ORDER BY ${account ? "COALESCE(notice_retry_at, ends_at)" : "notice_retry_at"}, id LIMIT ${NOTICE_BATCH_SIZE}
      )
-     RETURNING id, account_id, ${account ? "NULL AS mac_label" : "mac_label"}, ends_at, outcome, start_notified`
+     RETURNING id, account_id, ends_at, outcome, start_notified,
+       ${account ? "NULL AS mac_label, partners_notified_of_completion" : "mac_label, NULL AS partners_notified_of_completion"}`
   ).bind(...(departureId === undefined ? [leasedUntil, nowSec] : [leasedUntil, nowSec, departureId])).all<DepartureNotice>();
 
   for (const notice of results) {
@@ -145,11 +178,14 @@ export async function deliverDepartureNotices(
         : account
           ? "The Account Departure completed. Nightloch will now permanently delete the Account and revoke its signing keys."
           : `The Departure for ${target} completed. The Mac was removed from the Account and its signing key was revoked.`;
+    const notified = new Set<string>(JSON.parse(notice.partners_notified_of_completion ?? "[]"));
     try {
       const sent = await mailSenderFor(notice.account_id).notifyPartners(subject, text, {
         idempotencyScope: `${kind}-departure/${notice.id}/${phase}`,
+        alreadyNotified: notified,
       });
-      if (!sent && (phase === "started" || (account && phase === "completed"))) continue;
+      if (!sent && phase === "started" && !account) continue;
+      for (const email of sent?.to ?? []) notified.add(email);
     } catch (err) {
       console.error(`could not send ${subject}`, err);
       continue;
@@ -163,12 +199,7 @@ export async function deliverDepartureNotices(
          WHERE id = ? AND notice_retry_at = ?`
       ).bind(endsAt, nowSec, notice.id, leasedUntil).run();
     } else if (account && phase === "completed") {
-      // The lease still belongs to this delivery. Deleting the Account purges its data atomically.
-      await db.prepare(
-        `DELETE FROM accounts WHERE id = ? AND EXISTS (
-           SELECT 1 FROM account_departures WHERE id = ? AND notice_retry_at = ? AND completion_started = 1
-         )`
-      ).bind(notice.account_id, notice.id, leasedUntil).run();
+      await completeAccountDeparture(env, notice, leasedUntil, nowSec, notified);
     } else {
       await db.prepare(`DELETE FROM ${table} WHERE id = ? AND notice_retry_at = ?`)
         .bind(notice.id, leasedUntil).run();
