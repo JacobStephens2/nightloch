@@ -127,10 +127,6 @@ export async function checkConfigChanges(
   const prev = JSON.parse(existing.snapshot_json) as ConfigSnapshot;
   const diffLines = diffConfigs(prev, snapshot);
 
-  const unionRecipients = Array.from(
-    new Set([...prev.partnerEmails, ...snapshot.partnerEmails])
-  ).sort();
-
   // Claim the change before sending so concurrent runs only send it once.
   const updated = await db
     .prepare(
@@ -140,7 +136,7 @@ export async function checkConfigChanges(
     .bind(configHash, snapshotJson, nowSec, accountId, existing.config_hash)
     .run();
 
-  if (updated.meta.changes > 0 && diffLines.length > 0 && unionRecipients.length > 0) {
+  if (updated.meta.changes > 0 && diffLines.length > 0 && snapshot.partnerEmails.length > 0) {
     const body = [
       "Nightloch server configuration changed:",
       "",
@@ -151,7 +147,7 @@ export async function checkConfigChanges(
       await sendEmailToRecipients(
         env,
         mailSender,
-        unionRecipients,
+        snapshot.partnerEmails,
         "Accountability check-in needed (server config)",
         body
       );

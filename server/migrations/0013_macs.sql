@@ -82,8 +82,13 @@ CREATE TABLE power_notices (
   received_at INTEGER NOT NULL
 );
 INSERT INTO power_notices (account_id, mac_name, kind, received_at)
-SELECT account_id, mac_name, kind, received_at FROM old_power_notices
-ORDER BY received_at DESC, mac_name LIMIT 1;
+SELECT notice.account_id, notice.mac_name, notice.kind, notice.received_at
+FROM old_power_notices notice
+WHERE NOT EXISTS (
+  SELECT 1 FROM heartbeats h
+  WHERE h.mac_id = 'legacy' AND h.account_id = notice.account_id AND h.received_at > notice.received_at
+)
+ORDER BY notice.received_at DESC, notice.mac_name LIMIT 1;
 DROP TABLE old_power_notices;
 
 ALTER TABLE uninstall_state RENAME TO old_uninstall_state;
@@ -148,9 +153,10 @@ DROP TABLE old_config_baseline;
 ALTER TABLE report_state RENAME TO old_report_state;
 CREATE TABLE report_state (
   account_id INTEGER PRIMARY KEY REFERENCES accounts(id),
-  last_sent_week_key TEXT NOT NULL,
-  sent_at INTEGER NOT NULL
+  week_key TEXT NOT NULL,
+  sent_at INTEGER,
+  claim_expires_at INTEGER
 );
-INSERT INTO report_state (account_id, last_sent_week_key, sent_at)
+INSERT INTO report_state (account_id, week_key, sent_at)
 SELECT account_id, last_sent_week_key, sent_at FROM old_report_state;
 DROP TABLE old_report_state;

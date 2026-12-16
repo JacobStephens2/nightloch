@@ -117,6 +117,8 @@ async function seedSingleUserServer(): Promise<void> {
       `INSERT INTO gap_state (mac_name, alert_sent_at, gap_started_at)
        VALUES ('Former Mac name', ?, ?)`
     ).bind(T0 - 2_900, T0 - 3_600),
+    env.DB.prepare("INSERT INTO power_notices (mac_name, kind, received_at) VALUES ('Former Mac name', 'shutdown', ?)")
+      .bind(T0 - 3_000),
   ]);
 }
 
@@ -124,6 +126,14 @@ describe("Accounts: the single-user server becomes Account #1", () => {
   beforeAll(async () => {
     await seedSingleUserServer();
     await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
+  });
+
+  it("ignores an old-name shutdown notice after migration", async () => {
+    const later = T0 + 11 * 60;
+    const mail = new FakeMailSender();
+    const worker = createWorker({ clock: new FakeClock(later), mailSender: mail });
+    expect((await heartbeatAt(worker, later, workerEnv())).status).toBe(200);
+    expect(mail.sent).toEqual([]);
   });
 
   it("keeps accepting Heartbeats and sends nothing: no Alert, no config-change Alert, no Heartbeat Gap", async () => {

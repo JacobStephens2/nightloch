@@ -2,10 +2,18 @@ import XCTest
 @testable import NightlochCore
 
 private struct HmacVector: Decodable {
+    struct MacHeartbeat: Decodable {
+        let macId: String
+        let key: String
+        let signatureHex: String
+        let timestamp: Int64
+    }
+
     let body: String
     let key: String
     let signatureHex: String
     let timestamp: Int64
+    let macHeartbeat: MacHeartbeat
 }
 
 private extension AgentEngine {
@@ -78,19 +86,19 @@ final class AgentEngineContractTests: XCTestCase {
         XCTAssertEqual(request.value(forHTTPHeaderField: "X-Nightloch-Signature"),
                        "4a904fba766952baefe5b322c68c87d6c6f5adff65465f360f284da733101edf")
 
+        let macHeartbeat = try JSONDecoder().decode(HmacVector.self, from: loadContract("hmac-test-vector.json")).macHeartbeat
         let secondEngine = AgentEngine(
-            secretKey: "another-synthetic-mac-key",
-            macID: "second-mac",
+            secretKey: macHeartbeat.key,
+            macID: macHeartbeat.macId,
             relayList: engine.relayList,
             startedAt: ts
         )
         let secondHeartbeat = try secondEngine.buildHeartbeat(snapshot: snapshot)
         let secondRequest = try XCTUnwrap(secondHeartbeat.urlRequest(baseURL: url))
-        XCTAssertEqual(secondRequest.value(forHTTPHeaderField: "X-Nightloch-Mac-Id"), "second-mac")
-        XCTAssertEqual(
-            secondRequest.value(forHTTPHeaderField: "X-Nightloch-Signature"),
-            "556bf5d0e00c6cba9c2121b688a15066b5658ed5bf1f8dc1484c2491f8023608"
-        )
+        XCTAssertEqual(secondHeartbeat.body, req.body)
+        XCTAssertEqual(secondRequest.value(forHTTPHeaderField: "X-Nightloch-Mac-Id"), macHeartbeat.macId)
+        XCTAssertEqual(secondRequest.value(forHTTPHeaderField: "X-Nightloch-Timestamp"), String(macHeartbeat.timestamp))
+        XCTAssertEqual(secondRequest.value(forHTTPHeaderField: "X-Nightloch-Signature"), macHeartbeat.signatureHex)
     }
 
     func testDetectionsMatchSharedContracts() throws {

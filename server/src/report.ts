@@ -85,6 +85,8 @@ export async function coverageBetween(db: D1Database, accountId: number, startSe
 
 /** Far enough back to catch up if the hourly run was missed for a day. */
 const ROLLUP_WINDOW_SECONDS = 48 * 3600;
+/** Longer than a Cron Trigger can run, so an interrupted delivery can be retried. */
+const REPORT_CLAIM_SECONDS = 20 * 60;
 export const HEARTBEAT_RETENTION_DAYS = 14;
 export const REPORT_HISTORY_DAYS = 365;
 
@@ -95,30 +97,21 @@ export const REPORT_HISTORY_DAYS = 365;
 export async function rollupAndPrune(db: D1Database, nowSec: number): Promise<void> {
   const heartbeatCutoff = nowSec - HEARTBEAT_RETENTION_DAYS * 86_400;
   const windowStart = Math.floor((nowSec - ROLLUP_WINDOW_SECONDS) / 3600) * 3600;
-  const { results: hourlyRows } = await db
+  // Keep the number of D1 queries independent of the number of Macs and hours.
+  await db
     .prepare(
-      `SELECT mac_id, account_id, MAX(mac_name) AS mac_name,
+      `INSERT INTO coverage_rollups (mac_id, account_id, mac_name, hour_start, awake_minutes)
+       SELECT mac_id, account_id, MAX(mac_name),
               CAST(received_at / 3600 AS INTEGER) * 3600 AS hour_start,
-              MIN(60, COUNT(*)) AS mins
+              MIN(60, COUNT(*))
        FROM heartbeats
        WHERE received_at >= ? OR received_at < ?
-       GROUP BY +mac_id, account_id, hour_start` // The + keeps SQLite from walking the whole Mac index.
+       GROUP BY +mac_id, account_id, hour_start
+       ON CONFLICT(mac_id, hour_start) DO UPDATE SET awake_minutes = excluded.awake_minutes
+       WHERE excluded.awake_minutes > coverage_rollups.awake_minutes` // The + keeps SQLite from walking the whole Mac index.
     )
     .bind(windowStart, heartbeatCutoff)
-    .all<Mac & { hour_start: number; mins: number }>();
-
-  for (const row of hourlyRows) {
-    await db
-      .prepare(
-        `INSERT INTO coverage_rollups (mac_id, account_id, mac_name, hour_start, awake_minutes)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(mac_id, hour_start) DO UPDATE SET
-           awake_minutes = excluded.awake_minutes
-         WHERE excluded.awake_minutes > coverage_rollups.awake_minutes`
-      )
-      .bind(row.mac_id, row.account_id, row.mac_name, row.hour_start, row.mins)
-      .run();
-  }
+    .run();
 
   await db.prepare("DELETE FROM heartbeats WHERE received_at < ?").bind(heartbeatCutoff).run();
   await db.prepare("DELETE FROM offline_periods WHERE ended_at < ?").bind(heartbeatCutoff).run();
@@ -182,13 +175,14 @@ export async function maybeSendWeeklyReports(
     return;
   }
 
-  const { results: sent } = await db.prepare("SELECT account_id FROM report_state WHERE last_sent_week_key = ?")
-    .bind(ny.weekKey)
+  const { results: unavailable } = await db.prepare(
+    `SELECT account_id FROM report_state WHERE week_key = ? AND (sent_at IS NOT NULL OR claim_expires_at > ?)`
+  ).bind(ny.weekKey, nowSec)
     .all<{ account_id: number }>();
-  const sentAccounts = new Set(sent.map((row) => row.account_id));
+  const unavailableAccounts = new Set(unavailable.map((row) => row.account_id));
   let rolledUp = nowDate.getUTCMinutes() === 0;
   for (const accountId of accounts) {
-    if (sentAccounts.has(accountId)) continue;
+    if (unavailableAccounts.has(accountId)) continue;
 
     const mailSender = mailSenderFor(accountId);
     const recipients = await getActivePartnerEmails(db, mailSender.accountId);
@@ -199,13 +193,41 @@ export async function maybeSendWeeklyReports(
       await rollupAndPrune(db, nowSec);
       rolledUp = true;
     }
-    try {
-      await sendWeeklyReport(env, mailSender, recipients, ny.weekKey, nowSec);
-    } catch (err) {
-      // An unsent Report remains eligible for the next cron run.
-      console.error("could not send the weekly Report for Account", accountId, err);
-    }
+    await deliverWeeklyReport(env, mailSender, recipients, ny.weekKey, nowSec);
   }
+}
+
+async function deliverWeeklyReport(
+  env: Env,
+  mailSender: AccountMailSender,
+  recipients: string[],
+  weekKey: string,
+  nowSec: number
+): Promise<void> {
+  const db = env.DB;
+  const { accountId } = mailSender;
+  const claimExpiresAt = nowSec + REPORT_CLAIM_SECONDS;
+  const claim = await db.prepare(
+    `INSERT INTO report_state (account_id, week_key, claim_expires_at) VALUES (?, ?, ?)
+     ON CONFLICT(account_id) DO UPDATE SET week_key = excluded.week_key, sent_at = NULL,
+       claim_expires_at = excluded.claim_expires_at
+     WHERE report_state.week_key <> excluded.week_key
+        OR (report_state.sent_at IS NULL AND COALESCE(report_state.claim_expires_at, 0) <= ?)`
+  ).bind(accountId, weekKey, claimExpiresAt, nowSec).run();
+  if (claim.meta.changes === 0) return;
+
+  let sentAt: number | null = null;
+  try {
+    await sendWeeklyReport(env, mailSender, recipients, weekKey, nowSec);
+    sentAt = nowSec;
+  } catch (err) {
+    console.error("could not send the weekly Report for Account", accountId, err);
+  }
+  // Release failed attempts for the next run. Only update this invocation's claim.
+  await db.prepare(
+    `UPDATE report_state SET sent_at = ?, claim_expires_at = NULL
+     WHERE account_id = ? AND week_key = ? AND claim_expires_at = ?`
+  ).bind(sentAt, accountId, weekKey, claimExpiresAt).run();
 }
 
 async function sendWeeklyReport(
@@ -311,12 +333,4 @@ async function sendWeeklyReport(
     `Weekly Accountability Report (${weekKey})`,
     body
   );
-
-  await db
-    .prepare(
-      `INSERT INTO report_state (account_id, last_sent_week_key, sent_at) VALUES (?, ?, ?)
-       ON CONFLICT(account_id) DO UPDATE SET last_sent_week_key = excluded.last_sent_week_key, sent_at = excluded.sent_at`
-    )
-    .bind(accountId, weekKey, nowSec)
-    .run();
 }

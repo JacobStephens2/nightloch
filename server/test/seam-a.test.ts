@@ -133,21 +133,27 @@ describe("Seam A: Nightloch Worker + D1", () => {
     expect(mail.sent).toHaveLength(0);
   });
 
-  it("refuses an unknown Mac ID even with a valid signature for the existing Mac", async () => {
-    const now = Math.floor(Date.parse(heartbeatContract.timestamp) / 1000);
-    const worker = createWorker({ clock: new FakeClock(now), mailSender: new FakeMailSender() });
-    const body = JSON.stringify(heartbeatContract);
-    const request = new Request("https://app.nightloch.com/v1/heartbeat", {
+  it("accepts the Mac ID and Heartbeat signature from the shared wire contract", async () => {
+    const { macId, key, timestamp, signatureHex } = hmacVector.macHeartbeat;
+    await env.DB.prepare("INSERT INTO macs (id, account_id, signing_key) VALUES (?, 1, ?)").bind(macId, key).run();
+    const worker = createWorker({ clock: new FakeClock(timestamp), mailSender: new FakeMailSender() });
+    const response = await worker.fetch(new Request("https://app.nightloch.com/v1/heartbeat", {
       method: "POST",
       headers: {
-        "X-Nightloch-Mac-Id": "unknown-mac",
-        "X-Nightloch-Timestamp": String(now),
-        "X-Nightloch-Signature": await signPayload(env.HMAC_SECRET, now, body),
+        "X-Nightloch-Mac-Id": macId,
+        "X-Nightloch-Timestamp": String(timestamp),
+        "X-Nightloch-Signature": signatureHex,
       },
-      body,
-    });
+      body: JSON.stringify(heartbeatContract),
+    }), makeWorkerEnv());
+    expect(response.status).toBe(200);
+  });
 
-    expect((await worker.fetch(request, makeWorkerEnv())).status).toBe(401);
+  it("refuses an unknown Mac ID even when signed with the legacy key", async () => {
+    const now = Math.floor(Date.parse(heartbeatContract.timestamp) / 1000);
+    const worker = createWorker({ clock: new FakeClock(now), mailSender: new FakeMailSender() });
+    const response = await signedPost(worker, "/v1/heartbeat", heartbeatContract, now, env.HMAC_SECRET, makeWorkerEnv(), "unknown-mac");
+    expect(response.status).toBe(401);
   });
 
   it("keeps same-name Macs' Alerts, Heartbeat Gaps, Coverage and weekly Reports in their Accounts", async () => {
@@ -209,7 +215,7 @@ describe("Seam A: Nightloch Worker + D1", () => {
     await worker.scheduled({} as ScheduledController, config);
     const changes = mail.sent.filter((m) => m.subject.includes("server config"));
     expect(changes.map((m) => [m.to, m.cc])).toEqual([
-      [["new-other@example.com", "other-partner@example.com"], ["other-user@example.com"]],
+      [["new-other@example.com"], ["other-user@example.com"]],
     ]);
     expect(changes[0].text).toContain("old: other-partner@example.com\n  new: new-other@example.com");
   });
@@ -612,7 +618,7 @@ describe("Seam A: Nightloch Worker + D1", () => {
     expect(mail.sent[1].text).toContain("recovered");
   });
 
-  it("alerts old and new recipients on config changes and never exposes secret values (#6)", async () => {
+  it("alerts current recipients about config changes and never exposes secret values (#6)", async () => {
     const t0 = 1_765_400_000;
     const clock = new FakeClock(t0);
     const mail = new FakeMailSender();
@@ -626,7 +632,7 @@ describe("Seam A: Nightloch Worker + D1", () => {
     await worker.scheduled({} as ScheduledController, makeWorkerEnv());
     expect(mail.sent).toHaveLength(0);
 
-    // Change partner recipient -> alerts BOTH old and new recipients
+    // The new Partner sees what changed. The former address no longer receives this Account's Alerts.
     await env.DB
       .prepare("UPDATE partners SET email = ? WHERE email = ?")
       .bind("new-partner@example.com", "partner@example.com")
@@ -634,7 +640,7 @@ describe("Seam A: Nightloch Worker + D1", () => {
     clock.advanceSeconds(60);
     await worker.scheduled({} as ScheduledController, makeWorkerEnv());
     expect(mail.sent).toHaveLength(1);
-    expect(mail.sent[0].to).toEqual(["new-partner@example.com", "partner@example.com"]);
+    expect(mail.sent[0].to).toEqual(["new-partner@example.com"]);
     expect(mail.sent[0].text).toContain("partner@example.com");
     expect(mail.sent[0].text).toContain("new-partner@example.com");
 
@@ -656,6 +662,24 @@ describe("Seam A: Nightloch Worker + D1", () => {
     expect(mail.sent[1].text).toContain("RESEND_API_KEY");
     expect(mail.sent[1].text).not.toContain("HMAC_SECRET");
     expect(mail.sent[1].text).not.toContain(rotatedSecret);
+  });
+
+  it("does not send an Account config Alert to a Partner remaining only on another Account", async () => {
+    const clock = new FakeClock(Date.parse("2026-12-15T18:05:00Z") / 1000);
+    const mail = new FakeMailSender();
+    const worker = createWorker({ clock, mailSender: mail, onionooFetcher: async () => '{"relays":[]}' });
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO accounts (id, monitored_user_email, created_at) VALUES (2, 'other-user@example.com', 0)"),
+      env.DB.prepare("INSERT INTO partners (account_id, name, email) VALUES (2, 'Shared Partner', 'partner@example.com')"),
+    ]);
+    const run = () => worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    await run();
+    await env.DB.prepare("UPDATE partners SET email = 'new-first-partner@example.com' WHERE account_id = 1 AND email = 'partner@example.com'").run();
+    clock.advanceSeconds(60);
+    await run();
+    expect(mail.sent.map(({ to, cc }) => [to, cc])).toEqual([
+      [["new-first-partner@example.com"], [env.MONITORED_USER_EMAIL]],
+    ]);
   });
 
   it("sends uninstalling alert and suppresses Heartbeat Gap alerts until reinstall (#12)", async () => {
@@ -774,6 +798,92 @@ describe("Seam A: Nightloch Worker + D1", () => {
     expect(mail.sent).toHaveLength(2);
     expect(mail.sent[1].subject).toContain("2026-07-12");
     expect(mail.sent[1].text).toContain("quiet week");
+  });
+
+  it("delivers both weekly Reports within the D1 Free invocation budget", async () => {
+    const sunday = Date.parse("2026-12-14T01:00:00Z") / 1000;
+    const mail = new FakeMailSender();
+    const worker = createWorker({ clock: new FakeClock(sunday), mailSender: mail, onionooFetcher: async () => '{"relays":[]}' });
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO accounts (id, monitored_user_email, created_at) VALUES (2, 'other-user@example.com', 0)"),
+      env.DB.prepare("INSERT INTO partners (account_id, name, email) VALUES (2, 'Other Partner', 'other-partner@example.com')"),
+      env.DB.prepare("INSERT INTO macs (id, account_id, signing_key) VALUES ('other-mac', 2, 'synthetic-other-key')"),
+    ]);
+    for (const [macId, accountId] of [["legacy", 1], ["other-mac", 2]] as const) {
+      await env.DB.prepare(
+        `WITH RECURSIVE hours(i) AS (VALUES (0) UNION ALL SELECT i + 1 FROM hours WHERE i < 23)
+         INSERT INTO heartbeats (mac_id, account_id, mac_name, serial, uptime_seconds, received_at, monitors_json, active_detections_json)
+         SELECT ?, ?, ?, ?, 3600, ? - i * 3600, '{}', '[]' FROM hours`
+      ).bind(macId, accountId, `Mac ${accountId}`, `serial-${accountId}`, sunday - 30).run();
+    }
+    let queries = 0;
+    const counted = async <T>(call: () => T) => {
+      if (++queries > 50) throw new Error("D1 Free query limit exceeded");
+      return call();
+    };
+    const raw = new WeakMap<D1PreparedStatement, D1PreparedStatement>();
+    const wrap = (statement: D1PreparedStatement): D1PreparedStatement => {
+      const wrapped = new Proxy(statement, {
+        get(target, method) {
+          if (method === "bind") return (...args: unknown[]) => wrap(target.bind(...args));
+          const callable = Reflect.get(target, method, target);
+          if (method === "first" || method === "all" || method === "run" || method === "raw") {
+            return (...args: unknown[]) => counted(() => Reflect.apply(callable, target, args));
+          }
+          return typeof callable === "function" ? callable.bind(target) : callable;
+        },
+      });
+      raw.set(wrapped, statement);
+      return wrapped;
+    };
+    const db = new Proxy(env.DB, {
+      get(target, method) {
+        if (method === "prepare") return (sql: string) => wrap(target.prepare(sql));
+        if (method === "batch") {
+          return (stmts: D1PreparedStatement[]) => counted(() => target.batch(stmts.map((stmt) => raw.get(stmt) ?? stmt)));
+        }
+        if (method === "exec") return (sql: string) => counted(() => target.exec(sql));
+        const callable = Reflect.get(target, method, target);
+        return typeof callable === "function" ? callable.bind(target) : callable;
+      },
+    });
+    await expect(worker.scheduled({} as ScheduledController, makeWorkerEnv({ DB: db }))).resolves.toBeUndefined();
+    expect(mail.sent.filter((message) => message.subject.startsWith("Weekly Accountability Report")).map(({ to, cc }) => [to, cc])).toEqual([
+      [["partner@example.com"], [env.MONITORED_USER_EMAIL]],
+      [["other-partner@example.com"], ["other-user@example.com"]],
+    ]);
+  });
+
+  it("sends one weekly Report while scheduled calls overlap", async () => {
+    const clock = new FakeClock(Date.parse("2026-12-14T01:05:00Z") / 1000);
+    const config = makeWorkerEnv();
+    const sent: EmailMessage[] = [];
+    let started!: () => void;
+    const sendStarted = new Promise<void>((resolve) => { started = resolve; });
+    let release!: () => void;
+    const releaseSend = new Promise<void>((resolve) => { release = resolve; });
+    const worker = createWorker({
+      clock,
+      onionooFetcher: async () => '{"relays":[{"or_addresses":["198.51.100.1:9001"]}]}',
+      mailSender: {
+        async send(message) {
+          sent.push(message);
+          if (sent.length === 1) {
+            started();
+            await releaseSend;
+          }
+        },
+      },
+    });
+    const first = worker.scheduled({} as ScheduledController, config);
+    await sendStarted;
+    try {
+      await worker.scheduled({} as ScheduledController, config);
+    } finally {
+      release();
+      await first;
+    }
+    expect(sent.map((message) => message.subject)).toEqual(["Weekly Accountability Report (2026-12-13)"]);
   });
 
   it("documents bridged Tor and non-flag hidden windows in BLIND_SPOTS", () => {
