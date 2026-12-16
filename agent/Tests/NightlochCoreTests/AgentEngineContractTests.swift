@@ -61,7 +61,8 @@ final class AgentEngineContractTests: XCTestCase {
         let engine = AgentEngine(
             secretKey: "nightloch-test-secret-key",
             relayList: RelayListState(version: "v1-sample", fetchedAt: ts, ips: ["198.51.100.10"]),
-            startedAt: ts
+            startedAt: ts,
+            agentVersion: "1.2.3"
         )
         let snapshot = SystemSnapshot(
             timestamp: ts,
@@ -84,14 +85,15 @@ final class AgentEngineContractTests: XCTestCase {
         let request = try XCTUnwrap(req.urlRequest(baseURL: url))
         XCTAssertEqual(request.value(forHTTPHeaderField: "X-Nightloch-Mac-Id"), "legacy")
         XCTAssertEqual(request.value(forHTTPHeaderField: "X-Nightloch-Signature"),
-                       "4a904fba766952baefe5b322c68c87d6c6f5adff65465f360f284da733101edf")
+                       "6e26d1d64fef2dcd5dfc703a4cc983393df31b4012272398a3e058d6b4dbc220")
 
         let macHeartbeat = try JSONDecoder().decode(HmacVector.self, from: loadContract("hmac-test-vector.json")).macHeartbeat
         let secondEngine = AgentEngine(
             secretKey: macHeartbeat.key,
             macID: macHeartbeat.macId,
             relayList: engine.relayList,
-            startedAt: ts
+            startedAt: ts,
+            agentVersion: "1.2.3"
         )
         let secondHeartbeat = try secondEngine.buildHeartbeat(snapshot: snapshot)
         let secondRequest = try XCTUnwrap(secondHeartbeat.urlRequest(baseURL: url))

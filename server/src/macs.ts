@@ -10,6 +10,33 @@ export interface Mac {
   mac_name: string;
 }
 
+export interface MacSupportDetails {
+  mac_id: string;
+  account_id: number;
+  mac_label: string;
+  last_heartbeat_at: number | null;
+  agent_version: string | null;
+}
+
+export async function macSupportDetails(db: D1Database, scope: number | "all"): Promise<MacSupportDetails[]> {
+  const where = scope === "all" ? "" : "WHERE account_id = ?";
+  // When names collide, suffix every label in the Account. A name can itself
+  // end in a lookalike suffix, but the final registered ID is always unique.
+  const query = db.prepare(
+    `WITH support AS (
+       SELECT id AS mac_id, account_id, COALESCE(last_heartbeat_mac_name, id) AS mac_name, last_heartbeat_at, agent_version
+       FROM macs ${where}
+     )
+     SELECT mac_id, account_id, last_heartbeat_at, agent_version,
+            CASE WHEN account_id IN (
+                   SELECT account_id FROM support GROUP BY account_id, mac_name HAVING COUNT(*) > 1
+                 )
+                 THEN mac_name || ' (' || mac_id || ')' ELSE mac_name END AS mac_label
+     FROM support ORDER BY account_id, mac_name, mac_id`
+  );
+  return (await (scope === "all" ? query : query.bind(scope)).all<MacSupportDetails>()).results;
+}
+
 export async function authenticateMac(request: Request, rawBody: string, env: Env, nowSec: number) {
   const claimedId = request.headers.get("X-Nightloch-Mac-Id");
   const macId = claimedId ?? LEGACY_MAC_ID;

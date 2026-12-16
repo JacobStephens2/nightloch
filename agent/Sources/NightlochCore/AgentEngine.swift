@@ -1,6 +1,10 @@
 import Foundation
 
 public final class AgentEngine: @unchecked Sendable {
+    /// Match this to the version tag when building a signed release (ADR 0007).
+    public static let releaseVersion = "0.1.0"
+
+    private let agentVersion: String
     private let secretKey: String
     private let macID: String
     private let startedAt: Date
@@ -13,13 +17,15 @@ public final class AgentEngine: @unchecked Sendable {
         macID: String? = nil,
         relayList: RelayListState = RelayListState(),
         startedAt: Date = Date(),
-        blackRegionConfig: BlackRegionConfig = BlackRegionConfig()
+        blackRegionConfig: BlackRegionConfig = BlackRegionConfig(),
+        agentVersion: String = AgentEngine.releaseVersion
     ) {
         self.secretKey = secretKey
         self.macID = macID ?? "legacy"
         self.relayList = relayList
         self.startedAt = startedAt
         self.blackRegionDetector = BlackRegionDetector(config: blackRegionConfig)
+        self.agentVersion = agentVersion
     }
 
     public func allDetections(for snapshot: SystemSnapshot) -> [DetectionPayload] {
@@ -79,6 +85,7 @@ public final class AgentEngine: @unchecked Sendable {
         }
         let payload = HeartbeatPayload(
             activeDetections: summaries,
+            agentVersion: agentVersion,
             macName: snapshot.macName,
             monitors: snapshot.monitors,
             relayListVersion: relayList.version,

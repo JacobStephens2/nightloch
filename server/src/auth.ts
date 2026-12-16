@@ -10,6 +10,7 @@ export const SIGN_IN_FORM_PATH = "/login?new=1";
 export const OPERATOR_LOGIN_PATH = "/operator/login";
 export const OPERATOR_AUTH_PATH = "/operator/auth";
 export const ACCESS_REQUESTS_PATH = "/operator/access-requests";
+export const OPERATOR_MACS_PATH = "/operator/macs";
 const LOGIN_TOKEN_TTL_MINUTES = LOGIN_TOKEN_TTL_SECONDS / 60;
 
 export interface AuthDeps {
