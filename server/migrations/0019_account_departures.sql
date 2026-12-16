@@ -6,13 +6,14 @@ CREATE TABLE account_departures (
   start_notified INTEGER NOT NULL DEFAULT 0,
   notice_retry_at INTEGER,
   completion_started INTEGER NOT NULL DEFAULT 0,
-  partners_notified_of_completion TEXT NOT NULL DEFAULT '[]'
+  notice_recipients TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE UNIQUE INDEX idx_account_departures_active ON account_departures (account_id) WHERE outcome IS NULL;
 CREATE INDEX idx_account_departures_due ON account_departures (ends_at)
   WHERE outcome IS NULL AND start_notified = 1 AND notice_retry_at IS NULL;
 CREATE INDEX idx_account_departures_notice ON account_departures (notice_retry_at) WHERE notice_retry_at IS NOT NULL;
+CREATE INDEX idx_account_departures_cancelled ON account_departures (account_id) WHERE outcome = 'cancelled';
 
 -- When Account #1 supplied the Operator identity, keep that role independent of the Account.
 CREATE TABLE operator_fallback (

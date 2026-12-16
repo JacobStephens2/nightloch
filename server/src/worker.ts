@@ -6,7 +6,7 @@ import { pruneEmailHistory } from "./emailHistory";
 import { handleSiteRequest, SITE_HOST, SITE_WWW_HOST } from "./site";
 import { handleDashboardRequest } from "./dashboard";
 import { deliveryFor } from "./delivery";
-import { ACCOUNT_DEPARTURE_NOTICE_DUE, completeMacDepartures, deliverDepartureNotices } from "./departures";
+import { ACCOUNT_DEPARTURE_NOTICE_DUE, completeMacDepartures, deliverAccountDepartureNotices, deliverMacDepartureNotices } from "./departures";
 import { accountMailSender, AccountMailSender, formatDetectionBody, lateNote, ResendMailSender, sendAlertEmail } from "./email";
 import { handleEnrollment, pruneEnrollmentCodes } from "./enrollment";
 import {
@@ -442,7 +442,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           EXISTS (SELECT 1 FROM mac_departures WHERE notice_retry_at <= ?1) AS notice_due,
           EXISTS (SELECT 1 FROM account_departures WHERE ${ACCOUNT_DEPARTURE_NOTICE_DUE}) AS account_notice_due,
           EXISTS (SELECT 1 FROM gap_state WHERE departure_ended_at IS NOT NULL AND email_retry_at <= ?1) AS gap_alert_due`
-        ).bind(nowSec, nowSec),
+        ).bind(nowSec),
         ...(hourly ? [env.DB.prepare("DELETE FROM gap_state WHERE departure_ended_at < ? AND email_retry_at IS NULL")
           .bind(nowSec - REPORT_HISTORY_DAYS * 86_400)] : []),
       ]);
@@ -479,14 +479,14 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       }
       if (departureWork.completion_due || departureWork.notice_due) {
         try {
-          await deliverDepartureNotices(env, mailSenderFor, nowSec, "mac");
+          await deliverMacDepartureNotices(env.DB, mailSenderFor, nowSec);
         } catch (err) {
           console.error("could not process Mac Departure notices", err);
         }
       }
       if (departureWork.account_notice_due) {
         try {
-          await deliverDepartureNotices(env, mailSenderFor, nowSec, "account");
+          await deliverAccountDepartureNotices(env, mailSenderFor, nowSec);
         } catch (err) {
           console.error("could not process Account Departure notices", err);
         }

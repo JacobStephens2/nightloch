@@ -3,7 +3,7 @@ import { accountPath, FIRST_ACCOUNT_ID } from "./accounts";
 import { ACCESS_REQUESTS_PATH, authLanding, AuthDeps, currentViewer, DashboardViewer, handleAuth, handleLoginRequest, handleLogout, isOperator, loginForm, OPERATOR_AUTH_PATH, OPERATOR_LOGIN_PATH, OPERATOR_MACS_PATH, SIGN_IN_FORM_PATH, signInPath } from "./auth";
 import { handleOperatorAccessRequests } from "./accessRequests";
 import { Delivery, dashboardOnlySignals, SIGNAL_LABELS } from "./delivery";
-import { activeAccountDeparture, cancelAccountDeparture, cancelMacDeparture, deliverDepartureNotices, departureEndTime, startAccountDeparture, startMacDeparture } from "./departures";
+import { activeAccountDeparture, cancelAccountDeparture, cancelMacDeparture, deliverAccountDepartureNotices, deliverMacDepartureNotices, departureEndTime, startAccountDeparture, startMacDeparture } from "./departures";
 import { renderEmailHistory } from "./emailHistory";
 import { createEnrollmentCode } from "./enrollment";
 import { MONITOR_LABELS } from "./episodes";
@@ -254,11 +254,11 @@ ${accountDepartureForm(accountId, "start")}${back}`, 200, SAME_ORIGIN_FORMS);
   }
   if (action === "start") {
     const id = await startAccountDeparture(env.DB, accountId, deps.nowSec);
-    if (id) await deliverDepartureNotices(env, deps.mailSenderFor, deps.nowSec, "account", id);
+    if (id) await deliverAccountDepartureNotices(env, deps.mailSenderFor, deps.nowSec, id);
   } else {
     const id = form.get("departureId");
     if (typeof id === "string" && await cancelAccountDeparture(env.DB, accountId, id, deps.nowSec)) {
-      await deliverDepartureNotices(env, deps.mailSenderFor, deps.nowSec, "account", id);
+      await deliverAccountDepartureNotices(env, deps.mailSenderFor, deps.nowSec, id);
     }
   }
   return redirect(dashboardPath);
@@ -302,7 +302,7 @@ async function handleMacDeparture(request: Request, env: Env, viewer: DashboardV
   if (action === "cancel") {
     const id = form.get("departureId");
     if (typeof id === "string" && await cancelMacDeparture(env.DB, accountId, macId, id, deps.nowSec)) {
-      await deliverDepartureNotices(env, deps.mailSenderFor, deps.nowSec, "mac", id);
+      await deliverMacDepartureNotices(env.DB, deps.mailSenderFor, deps.nowSec, id);
     }
     return redirect(dashboardPath);
   }
@@ -317,7 +317,7 @@ ${departureForm(mac, "start")}${back}`);
   }
 
   const id = await startMacDeparture(env.DB, accountId, macId, mac.mac_label, deps.nowSec);
-  if (id) await deliverDepartureNotices(env, deps.mailSenderFor, deps.nowSec, "mac", id);
+  if (id) await deliverMacDepartureNotices(env.DB, deps.mailSenderFor, deps.nowSec, id);
   return redirect(dashboardPath);
 }
 

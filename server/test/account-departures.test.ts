@@ -8,7 +8,7 @@ import { createWorker } from "../src/worker";
 const ORIGIN = "https://app.nightloch.com";
 const NOW = Date.parse("2026-12-16T18:30:00Z") / 1000;
 const WEEK = 7 * 86_400;
-const OWNER = "alex@example.com";
+const MONITORED_USER = "alex@example.com";
 const PARTNER = "sam@example.com";
 const LEGACY_PARTNER = "pat@example.com";
 const OPERATOR = "monitored@example.com";
@@ -84,7 +84,7 @@ beforeEach(async () => {
     env.DB.prepare("DELETE FROM operator_fallback"),
     env.DB.prepare("DELETE FROM sessions WHERE is_operator = 1"),
     env.DB.prepare("DELETE FROM login_tokens WHERE is_operator = 1"),
-    env.DB.prepare("INSERT INTO accounts (id, monitored_user_email, created_at) VALUES (1, ?, ?), (2, ?, ?)").bind(OPERATOR, NOW, OWNER, NOW),
+    env.DB.prepare("INSERT INTO accounts (id, monitored_user_email, created_at) VALUES (1, ?, ?), (2, ?, ?)").bind(OPERATOR, NOW, MONITORED_USER, NOW),
     env.DB.prepare("INSERT INTO partners (account_id, name, email) VALUES (1, 'Pat', ?), (2, 'Sam', ?)").bind(LEGACY_PARTNER, PARTNER),
     env.DB.prepare("INSERT INTO macs (id, account_id) VALUES ('legacy', 1)"),
     env.DB.prepare("INSERT INTO macs (id, account_id, signing_key, name) VALUES (?, 2, ?, 'Workshop Mac')").bind(MAC, KEY),
@@ -108,23 +108,23 @@ async function accountData(accountId: number): Promise<Record<string, number>> {
 
 it("shows a seven-day Account Departure to both viewers and emails Partners when the Monitored User starts and cancels it", async () => {
   const { advance, change, checkIn, dashboard, notices, scheduled, signIn } = setup();
-  const owner = await signIn(OWNER);
+  const monitoredUserSession = await signIn(MONITORED_USER);
   const partner = await signIn(PARTNER);
-  expect(await (await dashboard(owner)).text()).toContain("Delete Account");
+  expect(await (await dashboard(monitoredUserSession)).text()).toContain("Delete Account");
   expect(await (await dashboard(partner)).text()).not.toContain("Delete Account");
   expect((await change("start", partner)).status).toBe(403);
-  expect(await (await change("confirm", owner)).text()).toContain("Delete your Account?");
+  expect(await (await change("confirm", monitoredUserSession)).text()).toContain("Delete your Account?");
 
-  expect((await change("start", owner)).status).toBe(303);
+  expect((await change("start", monitoredUserSession)).status).toBe(303);
   expect(notices()).toEqual([expect.objectContaining({
-    to: [PARTNER], cc: [OWNER], text: expect.stringContaining("Dec 23, 2026"),
+    to: [PARTNER], cc: [MONITORED_USER], text: expect.stringContaining("Dec 23, 2026"),
   })]);
-  const active = await (await dashboard(owner)).text();
+  const active = await (await dashboard(monitoredUserSession)).text();
   const departureId = active.match(/name="departureId" value="([^"]+)"/)![1];
   expect(active).toContain('datetime="2026-12-23T18:30:00.000Z"');
   expect(await (await dashboard(partner)).text()).toContain("Account Departure ends");
   expect((await change("cancel", partner, departureId)).status).toBe(403);
-  expect((await change("cancel", owner, departureId)).status).toBe(303);
+  expect((await change("cancel", monitoredUserSession, departureId)).status).toBe(303);
   expect(notices()[1]).toMatchObject({ to: [PARTNER], text: expect.stringContaining("cancelled") });
   expect(await (await dashboard(partner)).text()).not.toContain("Account Departure ends");
   advance(WEEK);
@@ -142,14 +142,14 @@ it("keeps the Account usable until Partners receive the final notice, then refus
     await beforeDelete?.();
     if (attempts === 1) throw new Error("Temporary faux mail failure");
   });
-  const owner = await signIn(OWNER);
+  const monitoredUserSession = await signIn(MONITORED_USER);
   const partner = await signIn(PARTNER);
   const other = await signIn(LEGACY_PARTNER);
   beforeDelete = async () => {
-    expect((await dashboard(owner)).status).toBe(200);
+    expect((await dashboard(monitoredUserSession)).status).toBe(200);
     expect((await checkIn()).status).toBe(200);
   };
-  expect((await change("start", owner)).status).toBe(303);
+  expect((await change("start", monitoredUserSession)).status).toBe(303);
   advance(WEEK - 1);
   await scheduled();
   expect(attempts).toBe(0);
@@ -161,10 +161,10 @@ it("keeps the Account usable until Partners receive the final notice, then refus
   expect((await checkIn()).status).toBe(200);
 
   advance(300);
-  const oldLink = await tokenFor(OWNER);
+  const oldLink = await tokenFor(MONITORED_USER);
   // Populate historical and pending records that cannot all be created in the same live flow.
   await env.DB.batch([
-    env.DB.prepare("INSERT INTO access_requests (approved_account_id, created_at, name, email, note, emailed) VALUES (2, ?, 'Alex', ?, 'Request', 1)").bind(NOW, OWNER),
+    env.DB.prepare("INSERT INTO access_requests (approved_account_id, created_at, name, email, note, emailed) VALUES (2, ?, 'Alex', ?, 'Request', 1)").bind(NOW, MONITORED_USER),
     env.DB.prepare("INSERT INTO mac_departures (id, mac_id, account_id, mac_label, ends_at, outcome, start_notified) VALUES ('old', ?, 2, 'Workshop Mac', ?, 'cancelled', 1)").bind(MAC, NOW),
     env.DB.prepare("INSERT INTO invitations (token_hash, account_id, name, email, invited_at, expires_at) VALUES ('pending-invite', 2, 'Jo', 'jo@example.com', ?, ?)").bind(NOW, NOW + 2 * WEEK),
     env.DB.prepare("INSERT INTO enrollment_codes (code_hash, account_id, expires_at) VALUES ('pending-code', 2, ?)").bind(NOW + 2 * WEEK),
@@ -182,7 +182,7 @@ it("keeps the Account usable until Partners receive the final notice, then refus
   expect(attempts).toBe(2);
   expect(notices()).toHaveLength(2);
   expect(notices()[1]).toMatchObject({ to: [PARTNER], text: expect.stringContaining("completed") });
-  for (const cookie of [owner, partner]) {
+  for (const cookie of [monitoredUserSession, partner]) {
     expect((await dashboard(cookie)).headers.get("Location")).toBe("/login?new=1");
   }
   expect((await post("/auth", { token: oldLink })).status).toBe(400);
@@ -196,13 +196,13 @@ it("keeps the Account usable until Partners receive the final notice, then refus
 
 it("deletes the Operator's own Account and its legacy key while preserving the separate Operator sign-in", async () => {
   const { advance, change, checkIn, dashboard, notices, scheduled, signIn } = setup();
-  const owner = await signIn(OPERATOR);
+  const monitoredUserSession = await signIn(OPERATOR);
   const operator = await signIn(OPERATOR, "/operator");
   expect((await checkIn(null, env.HMAC_SECRET)).status).toBe(200);
-  expect((await change("start", owner, "", "/dashboard/account-departure")).status).toBe(303);
+  expect((await change("start", monitoredUserSession, "", "/dashboard/account-departure")).status).toBe(303);
   advance(WEEK);
   await scheduled();
-  expect((await dashboard(owner, "/dashboard")).headers.get("Location")).toBe("/login");
+  expect((await dashboard(monitoredUserSession, "/dashboard")).headers.get("Location")).toBe("/login");
   expect((await dashboard(operator, "/operator/macs")).status).toBe(200);
   expect((await checkIn(null, env.HMAC_SECRET)).status).toBe(401);
   expect((await checkIn()).status).toBe(200);
@@ -215,34 +215,34 @@ it("completes a Departure for an Account with no Partners", async () => {
     env.DB.prepare("DELETE FROM macs WHERE account_id = 2"),
   ]);
   const { advance, change, dashboard, notices, scheduled, signIn } = setup();
-  const owner = await signIn(OWNER);
-  expect((await change("start", owner)).status).toBe(303);
+  const monitoredUserSession = await signIn(MONITORED_USER);
+  expect((await change("start", monitoredUserSession)).status).toBe(303);
   advance(WEEK - 1);
   await scheduled();
-  expect((await dashboard(owner)).status).toBe(200);
+  expect((await dashboard(monitoredUserSession)).status).toBe(200);
   advance(1);
   await scheduled();
-  expect((await dashboard(owner)).headers.get("Location")).toBe("/login?new=1");
+  expect((await dashboard(monitoredUserSession)).headers.get("Location")).toBe("/login?new=1");
   expect(notices()).toHaveLength(0);
 });
 
 it("completes a Departure when the last Partner leaves during the seven days", async () => {
   const { advance, change, dashboard, notices, scheduled, signIn } = setup();
-  const owner = await signIn(OWNER);
-  expect((await change("start", owner)).status).toBe(303);
+  const monitoredUserSession = await signIn(MONITORED_USER);
+  expect((await change("start", monitoredUserSession)).status).toBe(303);
   await env.DB.prepare("UPDATE partners SET active = 0 WHERE account_id = 2").run();
   advance(WEEK);
   await scheduled();
-  expect((await dashboard(owner)).headers.get("Location")).toBe("/login?new=1");
+  expect((await dashboard(monitoredUserSession)).headers.get("Location")).toBe("/login?new=1");
   expect(notices()).toHaveLength(1);
 });
 
 it("preserves Operator access when OPERATOR_EMAIL is omitted", async () => {
   const { advance, change, dashboard, post, scheduled, signIn, sent } = setup(undefined, null);
-  const owner = await signIn(OPERATOR);
+  const monitoredUserSession = await signIn(OPERATOR);
   const operator = await signIn(OPERATOR, "/operator");
   expect((await dashboard(operator, "/operator/macs")).status).toBe(200);
-  expect((await change("start", owner, "", "/dashboard/account-departure")).status).toBe(303);
+  expect((await change("start", monitoredUserSession, "", "/dashboard/account-departure")).status).toBe(303);
   advance(WEEK);
   await scheduled();
 
@@ -253,7 +253,7 @@ it("preserves Operator access when OPERATOR_EMAIL is omitted", async () => {
   expect(accessRequest.status).toBe(200);
   expect(sent.at(-1)?.to).toEqual([OPERATOR]);
   expect((await dashboard(operator, "/operator/macs")).status).toBe(200);
-  expect((await dashboard(owner, "/dashboard")).headers.get("Location")).toBe("/login");
+  expect((await dashboard(monitoredUserSession, "/dashboard")).headers.get("Location")).toBe("/login");
   const newSession = await signIn(OPERATOR, "/operator");
   expect((await dashboard(newSession, "/operator/macs")).status).toBe(200);
 });
@@ -266,18 +266,144 @@ it("notifies a Partner who accepts during final notice delivery before deleting 
     if (message.subject !== SUBJECT || !message.text.includes("completed") || acceptance) return;
     acceptance = await post("/invite", { token: inviteToken });
   });
-  const owner = await signIn(OWNER);
-  expect((await change("start", owner)).status).toBe(303);
+  const monitoredUserSession = await signIn(MONITORED_USER);
+  expect((await change("start", monitoredUserSession)).status).toBe(303);
   advance(WEEK - 60);
-  expect((await post(`${DASHBOARD}/invite`, { name: "Jo", email: newPartner }, owner)).status).toBe(303);
+  expect((await post(`${DASHBOARD}/invite`, { name: "Jo", email: newPartner }, monitoredUserSession)).status).toBe(303);
   inviteToken = sent.at(-1)!.text.match(/\/invite\?token=([a-f0-9]{64})/)![1];
   advance(60);
   await scheduled();
   expect(acceptance?.status).toBe(303);
-  expect((await dashboard(owner)).status).toBe(200);
+  expect((await dashboard(monitoredUserSession)).status).toBe(200);
   advance(60);
   await scheduled();
-  expect((await dashboard(owner)).headers.get("Location")).toBe("/login?new=1");
+  expect((await dashboard(monitoredUserSession)).headers.get("Location")).toBe("/login?new=1");
   expect(notices().filter(({ text }) => text.includes("completed")).map(({ to }) => to))
     .toEqual([[PARTNER], [newPartner]]);
+});
+
+it("emails a Partner who accepts during the start notice before starting the seven-day clock", async () => {
+  const newPartner = "jo@example.com";
+  let inviteToken = "";
+  let acceptance: Response | undefined;
+  const { advance, change, dashboard, notices, post, scheduled, sent, signIn } = setup(async (message) => {
+    if (message.subject !== SUBJECT || !message.text.includes("started a 7-day Departure") || acceptance) return;
+    acceptance = await post("/invite", { token: inviteToken });
+  });
+  const monitoredUserSession = await signIn(MONITORED_USER);
+  expect((await post(`${DASHBOARD}/invite`, { name: "Jo", email: newPartner }, monitoredUserSession)).status).toBe(303);
+  inviteToken = sent.at(-1)!.text.match(/\/invite\?token=([a-f0-9]{64})/)![1];
+  expect((await change("start", monitoredUserSession)).status).toBe(303);
+  expect(acceptance?.status).toBe(303);
+  expect(await (await dashboard(monitoredUserSession)).text()).toContain("Waiting to email Partners");
+  advance(300);
+  await scheduled();
+  const active = await (await dashboard(monitoredUserSession)).text();
+  expect(active).toContain('datetime="2026-12-23T18:35:00.000Z"');
+  expect(notices().map(({ to }) => to)).toEqual([[PARTNER], [newPartner]]);
+});
+
+it("keeps a Mac reporting until a Partner receives the Account Departure start notice", async () => {
+  const { advance, change, checkIn, dashboard, notices, scheduled, signIn } = setup();
+  const monitoredUserSession = await signIn(MONITORED_USER);
+  await env.DB.prepare("UPDATE partners SET active = 0 WHERE account_id = 2").run();
+
+  expect((await change("start", monitoredUserSession)).status).toBe(303);
+  expect((await checkIn()).status).toBe(200);
+  advance(WEEK);
+  await scheduled();
+
+  expect(notices()).toHaveLength(0);
+  expect((await checkIn()).status).toBe(200);
+  expect(await (await dashboard(monitoredUserSession)).text()).toContain("Waiting to email Partners");
+
+  await env.DB.prepare("UPDATE partners SET active = 1 WHERE account_id = 2").run();
+  advance(300);
+  await scheduled();
+  expect(notices()).toHaveLength(1);
+  advance(WEEK - 1);
+  await scheduled();
+  expect((await checkIn()).status).toBe(200);
+  advance(1);
+  await scheduled();
+  expect((await checkIn()).status).toBe(401);
+});
+
+it("delivers a retried cancellation before finalizing a later Account Departure", async () => {
+  let cancellationCanSend = false;
+  const { advance, change, dashboard, notices, scheduled, signIn } = setup(async ({ subject, text }) => {
+    if (subject === SUBJECT && text.includes("cancelled") && !cancellationCanSend) {
+      throw new Error("Temporary cancellation email failure");
+    }
+  });
+  const monitoredUserSession = await signIn(MONITORED_USER);
+  expect((await change("start", monitoredUserSession)).status).toBe(303);
+  const html = await (await dashboard(monitoredUserSession)).text();
+  const departureId = html.match(/name="departureId" value="([^"]+)"/)![1];
+  expect((await change("cancel", monitoredUserSession, departureId)).status).toBe(303);
+  expect((await change("start", monitoredUserSession)).status).toBe(303);
+
+  advance(WEEK);
+  await scheduled();
+  cancellationCanSend = true;
+  advance(300);
+  await scheduled();
+  advance(300);
+  await scheduled();
+
+  const cancellationIndex = notices().findIndex(({ text }) => text.includes("cancelled"));
+  const completionIndex = notices().findIndex(({ text }) => text.includes("completed"));
+  expect(cancellationIndex).toBeGreaterThanOrEqual(0);
+  expect(completionIndex).toBeGreaterThan(cancellationIndex);
+  expect((await dashboard(monitoredUserSession)).headers.get("Location")).toBe("/login?new=1");
+});
+
+it("keeps Account Departure cancellable after a delayed start notice to a new Partner", async () => {
+  const newPartner = "jo@example.com";
+  let inviteToken = "";
+  let acceptance: Response | undefined;
+  const { advance, change, dashboard, notices, post, scheduled, sent, signIn } = setup(async (message) => {
+    if (message.subject === SUBJECT && message.text.includes("started a 7-day Departure") && !acceptance) {
+      acceptance = await post("/invite", { token: inviteToken });
+    }
+  });
+  const monitoredUserSession = await signIn(MONITORED_USER);
+  expect((await post(`${DASHBOARD}/invite`, { name: "Jo", email: newPartner }, monitoredUserSession)).status).toBe(303);
+  inviteToken = sent.at(-1)!.text.match(/\/invite\?token=([a-f0-9]{64})/)![1];
+  expect((await change("start", monitoredUserSession)).status).toBe(303);
+  expect(acceptance?.status).toBe(303);
+  expect(await (await dashboard(monitoredUserSession)).text()).toContain("Waiting to email Partners");
+
+  advance(WEEK);
+  await scheduled();
+
+  expect(notices().map(({ to }) => to)).toEqual([[PARTNER], [newPartner]]);
+  expect(await (await dashboard(monitoredUserSession)).text()).toContain("Cancel Departure");
+  advance(60);
+  await scheduled();
+  expect((await dashboard(monitoredUserSession)).status).toBe(200);
+});
+
+it("emails a Partner who joins before a queued cancellation is sent", async () => {
+  const newPartner = "jo@example.com";
+  let inviteToken = "";
+  let acceptance: Response | undefined;
+  const { advance, notices, post, scheduled, sent, signIn } = setup(async (message) => {
+    if (message.subject === SUBJECT && message.text.includes("cancelled") && !acceptance) {
+      acceptance = await post("/invite", { token: inviteToken });
+    }
+  });
+  const monitoredUserSession = await signIn(MONITORED_USER);
+  expect((await post(`${DASHBOARD}/invite`, { name: "Jo", email: newPartner }, monitoredUserSession)).status).toBe(303);
+  inviteToken = sent.at(-1)!.text.match(/\/invite\?token=([a-f0-9]{64})/)![1];
+  await env.DB.prepare(
+    `INSERT INTO account_departures (id, account_id, ends_at, outcome, start_notified, notice_retry_at)
+     VALUES ('queued-first', 2, ?, 'cancelled', 1, ?), ('queued-second', 2, ?, 'cancelled', 1, ?)`
+  ).bind(NOW, NOW, NOW, NOW).run();
+
+  await scheduled();
+  expect(acceptance?.status).toBe(303);
+  advance(300);
+  await scheduled();
+  expect(notices().some(({ to, text }) => to.includes(newPartner) && text.includes("cancelled"))).toBe(true);
 });
