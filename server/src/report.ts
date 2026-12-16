@@ -114,7 +114,6 @@ export async function rollupAndPrune(db: D1Database, nowSec: number): Promise<vo
     db.prepare("DELETE FROM offline_periods WHERE ended_at < ?").bind(heartbeatCutoff),
     db.prepare("DELETE FROM coverage_rollups WHERE hour_start < ?").bind(historyCutoff),
     db.prepare("DELETE FROM episodes WHERE ended_at IS NOT NULL AND ended_at < ?").bind(historyCutoff),
-    db.prepare("DELETE FROM gap_state WHERE departure_ended_at < ? AND email_retry_at IS NULL").bind(historyCutoff),
     db.prepare("DELETE FROM monitor_states WHERE changed_at < ?").bind(historyCutoff),
   ]);
 }

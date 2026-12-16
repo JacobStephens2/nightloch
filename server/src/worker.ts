@@ -17,13 +17,13 @@ import {
   recordLateSighting,
   recordSighting,
 } from "./episodes";
-import { deliverHeartbeatGapAlerts, explainGap, openHeartbeatGaps, prepareGapRecord, recordGap, sendGapAlert, storeOfflinePeriods } from "./gaps";
+import { deliverHeartbeatGapAlerts, explainGap, prepareGapRecord, prepareOpenHeartbeatGaps, recordGap, sendGapAlert, storeOfflinePeriods } from "./gaps";
 import { recordHeartbeat } from "./heartbeats";
 import { Interval } from "./intervals";
 import { authenticateMac, Mac } from "./macs";
 import { defaultOnionooFetcher, getRelayStateForAgent, refreshTorRelays } from "./onionoo";
 import { refreshLatestRelease, RELEASE_REFRESH_CRON } from "./releases";
-import { prepareCoverage, rollupAndPrune, sendWeeklyReports } from "./report";
+import { prepareCoverage, REPORT_HISTORY_DAYS, rollupAndPrune, sendWeeklyReports } from "./report";
 import {
   Clock,
   DetectionPayload,
@@ -424,12 +424,26 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       // 2. Close episodes silent for > 30 minutes
       await closeStaleEpisodes(env.DB, nowSec);
 
-      // 3. Check Heartbeat Gaps (> 10 minutes since last heartbeat per Mac)
-      await openHeartbeatGaps(env, nowSec);
-      try {
-        await completeMacDepartures(env, nowSec);
-      } catch (err) {
-        console.error("could not complete Mac Departures", err);
+      // 3. Check Heartbeat Gaps, and check for due Departures in the same D1 call.
+      const hourly = nowDate.getUTCMinutes() === 0;
+      const [, { results: [departureWork] }] = await env.DB.batch<{
+        completion_due: number; notice_due: number; gap_alert_due: number;
+      }>([
+        prepareOpenHeartbeatGaps(env, nowSec),
+        env.DB.prepare(`SELECT
+          EXISTS (SELECT 1 FROM mac_departures WHERE outcome IS NULL AND start_notified = 1 AND ends_at <= ?1) AS completion_due,
+          EXISTS (SELECT 1 FROM mac_departures WHERE notice_retry_at <= ?1) AS notice_due,
+          EXISTS (SELECT 1 FROM gap_state WHERE departure_ended_at IS NOT NULL AND email_retry_at <= ?1) AS gap_alert_due`
+        ).bind(nowSec),
+        ...(hourly ? [env.DB.prepare("DELETE FROM gap_state WHERE departure_ended_at < ? AND email_retry_at IS NULL")
+          .bind(nowSec - REPORT_HISTORY_DAYS * 86_400)] : []),
+      ]);
+      if (departureWork.completion_due) {
+        try {
+          await completeMacDepartures(env, nowSec);
+        } catch (err) {
+          console.error("could not complete Mac Departures", err);
+        }
       }
       await deliverHeartbeatGapAlerts(env, mailSenderFor, nowSec, "current");
 
@@ -437,7 +451,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       await refreshTorRelays(env.DB, nowSec, getFetcher());
 
       // 5. Hourly: roll up Heartbeats and prune. Every minute would read too many D1 rows.
-      if (nowDate.getUTCMinutes() === 0) {
+      if (hourly) {
         await rollupAndPrune(env.DB, nowSec);
         await pruneAuth(env.DB, nowSec);
         await pruneEmailHistory(env.DB, nowSec);
@@ -448,15 +462,19 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       // 6. Send the Sunday 8pm ET Report
       await sendWeeklyReports(env.DB, mailSenderFor, nowDate);
 
-      try {
-        await deliverHeartbeatGapAlerts(env, mailSenderFor, nowSec, "departed");
-      } catch (err) {
-        console.error("could not process departed Mac Heartbeat Gap Alerts", err);
+      if (departureWork.completion_due || departureWork.gap_alert_due) {
+        try {
+          await deliverHeartbeatGapAlerts(env, mailSenderFor, nowSec, "departed");
+        } catch (err) {
+          console.error("could not process departed Mac Heartbeat Gap Alerts", err);
+        }
       }
-      try {
-        await deliverDepartureNotices(env.DB, mailSenderFor, nowSec);
-      } catch (err) {
-        console.error("could not process Mac Departure notices", err);
+      if (departureWork.completion_due || departureWork.notice_due) {
+        try {
+          await deliverDepartureNotices(env.DB, mailSenderFor, nowSec);
+        } catch (err) {
+          console.error("could not process Mac Departure notices", err);
+        }
       }
     },
   };

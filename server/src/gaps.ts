@@ -153,10 +153,10 @@ export async function storeOfflinePeriods(db: D1Database, mac: Mac, payload: Off
 }
 
 /** Open gaps on the Dashboard and queue any email Alerts. */
-export async function openHeartbeatGaps(env: Env, nowSec: number): Promise<void> {
+export function prepareOpenHeartbeatGaps(env: Env, nowSec: number): D1PreparedStatement {
   const { DB: db } = env;
   const emailGaps = deliveryFor(env, "heartbeat_gap") === "email";
-  await db.prepare(
+  return db.prepare(
     `${LATEST_HEARTBEATS_CTE}
      INSERT INTO gap_state (mac_id, account_id, mac_name, alert_sent_at, gap_started_at, email_retry_at)
      SELECT latest.mac_id, latest.account_id, latest.mac_name, ?, COALESCE(notice.received_at, latest.received_at), ?
@@ -175,7 +175,7 @@ export async function openHeartbeatGaps(env: Env, nowSec: number): Promise<void>
        mac_name = excluded.mac_name, alert_sent_at = excluded.alert_sent_at, gap_started_at = excluded.gap_started_at,
        email_retry_at = excluded.email_retry_at
      WHERE gap_state.alert_sent_at IS NULL AND gap_state.departure_ended_at IS NULL`
-  ).bind(nowSec, emailGaps ? nowSec : null, nowSec - HEARTBEAT_GAP_THRESHOLD_SECONDS).run();
+  ).bind(nowSec, emailGaps ? nowSec : null, nowSec - HEARTBEAT_GAP_THRESHOLD_SECONDS);
 }
 
 export async function deliverHeartbeatGapAlerts(

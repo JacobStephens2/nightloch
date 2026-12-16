@@ -285,14 +285,14 @@ function renderMacs(viewer: DashboardViewer, macs: MacSupportDetails[], nowSec: 
       if (departure === null) action = departureForm(mac, "confirm");
       else if (departure.endsAt === null || departure.endsAt > nowSec) action = departureForm(mac, "cancel");
     }
-    return `<tr><td>${escapeHtml(mac.mac_label)}${status}${action}</td><td>${added}</td></tr>`;
+    return `<tr><td>${escapeHtml(mac.mac_label)}${status}</td><td>${added}</td>${viewer.isMonitoredUser ? `<td>${action}</td>` : ""}</tr>`;
   }).join("");
   const form = viewer.isMonitoredUser
     ? `<form method="post" action="${accountPath(accountId, "/dashboard/enrollment-code")}"><button type="submit">Generate Enrollment Code</button></form>`
     : "";
   return `<section aria-labelledby="macs-heading">
 <h2 id="macs-heading">Macs</h2>
-<table><tr><th>Mac</th><th>Added</th></tr>${rows || '<tr><td colspan="2" class="muted">No Macs yet.</td></tr>'}</table>
+<table><tr><th>Mac</th><th>Added</th>${viewer.isMonitoredUser ? "<th>Actions</th>" : ""}</tr>${rows || `<tr><td colspan="${viewer.isMonitoredUser ? 3 : 2}" class="muted">No Macs yet.</td></tr>`}</table>
 ${code ? `<p>Enter this Enrollment Code in the installer on your Mac. The code works once and expires in 24 hours.</p><pre>${escapeHtml(code)}</pre>` : ""}
 ${form}
 </section>`;
