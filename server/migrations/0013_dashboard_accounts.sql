@@ -13,6 +13,8 @@ INSERT INTO partners_by_account (id, name, email, is_primary, active, account_id
   SELECT id, name, email, is_primary, active, account_id FROM partners;
 DROP TABLE partners;
 ALTER TABLE partners_by_account RENAME TO partners;
+CREATE INDEX partners_active_login_email ON partners (email COLLATE NOCASE) WHERE active = 1;
+CREATE INDEX partners_active_legacy_email ON partners ((email GLOB '*[^!-~]*')) WHERE active = 1;
 
 CREATE TABLE gap_state_by_account (
   mac_name TEXT NOT NULL,
@@ -101,6 +103,17 @@ INSERT INTO report_state_by_account (account_id, last_sent_week_key, sent_at)
   SELECT account_id, last_sent_week_key, sent_at FROM report_state;
 DROP TABLE report_state;
 ALTER TABLE report_state_by_account RENAME TO report_state;
+
+CREATE TABLE config_baseline_by_account (
+  account_id INTEGER PRIMARY KEY,
+  config_hash TEXT NOT NULL,
+  snapshot_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+INSERT INTO config_baseline_by_account (account_id, config_hash, snapshot_json, updated_at)
+  SELECT account_id, config_hash, snapshot_json, updated_at FROM config_baseline;
+DROP TABLE config_baseline;
+ALTER TABLE config_baseline_by_account RENAME TO config_baseline;
 
 CREATE INDEX heartbeats_account_mac_received ON heartbeats (account_id, mac_name, received_at DESC);
 CREATE INDEX episodes_account_open ON episodes (account_id, mac_name, signal, subject, ended_at);

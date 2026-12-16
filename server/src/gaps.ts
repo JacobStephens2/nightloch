@@ -1,6 +1,7 @@
 import { FIRST_ACCOUNT_ID } from "./accounts";
 import { deliveryFor } from "./delivery";
 import { AccountMailSender, sendAlertEmail } from "./email";
+import { LATEST_HEARTBEATS_CTE } from "./heartbeats";
 import { clip, Interval, subtract, totalSeconds } from "./intervals";
 import { addCoverage } from "./report";
 import { Env, HEARTBEAT_GAP_THRESHOLD_SECONDS, OfflinePayload, PowerEvent } from "./types";
@@ -142,6 +143,32 @@ export async function storeOfflinePeriods(db: D1Database, payload: OfflinePayloa
     .bind(FIRST_ACCOUNT_ID, payload.macName, agentStartedAt, JSON.stringify(rows))
     .run();
   return true;
+}
+
+/** Record newly detected gaps once, including when scheduled runs overlap. */
+export async function openHeartbeatGaps(db: D1Database, nowSec: number) {
+  const { results } = await db.prepare(
+    `WITH RECURSIVE heartbeat_accounts (id) AS (SELECT id FROM accounts), ${LATEST_HEARTBEATS_CTE}
+     INSERT INTO gap_state (account_id, mac_name, alert_sent_at, gap_started_at)
+     SELECT latest.account_id, latest.mac_name, ?, COALESCE(notice.received_at, latest.received_at)
+     FROM latest
+     LEFT JOIN power_notices notice
+       ON notice.account_id = latest.account_id AND notice.mac_name = latest.mac_name
+       AND notice.received_at >= latest.received_at
+     WHERE (notice.kind IS NULL OR notice.kind = 'wake')
+       AND COALESCE(notice.received_at, latest.received_at) < ?
+       AND NOT EXISTS (
+         SELECT 1 FROM uninstall_state uninstalled
+         WHERE uninstalled.account_id = latest.account_id AND uninstalled.mac_name = latest.mac_name
+           AND uninstalled.uninstalled_at >= latest.received_at
+       )
+     ON CONFLICT(account_id, mac_name) DO UPDATE SET
+       alert_sent_at = excluded.alert_sent_at, gap_started_at = excluded.gap_started_at
+     WHERE gap_state.alert_sent_at IS NULL
+     RETURNING account_id, mac_name, gap_started_at`
+  ).bind(nowSec, nowSec - HEARTBEAT_GAP_THRESHOLD_SECONDS)
+    .all<{ account_id: number; mac_name: string; gap_started_at: number }>();
+  return results;
 }
 
 /** Emails a Heartbeat Gap Alert unless gaps are on Dashboard-Only Delivery. */

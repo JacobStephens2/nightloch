@@ -63,6 +63,48 @@ async function signIn(email: string) {
   return session(await request("/auth", { token: token(links[0], "auth") }));
 }
 
+/** Miniflare does not enforce the Workers Free query limit. A D1 batch counts once. */
+function countD1Queries(database: D1Database) {
+  let calls = 0;
+  const originalStatements = new WeakMap<D1PreparedStatement, D1PreparedStatement>();
+  function countStatement(statement: D1PreparedStatement): D1PreparedStatement {
+    const wrapped = new Proxy(statement, {
+      get(target, method) {
+        if (method === "bind") {
+          return (...args: unknown[]) => countStatement(target.bind(...args));
+        }
+        return (...args: unknown[]) => {
+          calls++;
+          return Reflect.apply(Reflect.get(target, method), target, args);
+        };
+      },
+    });
+    originalStatements.set(wrapped, statement);
+    return wrapped;
+  }
+
+  return {
+    get calls() { return calls; },
+    db: new Proxy(database, {
+      get(target, method) {
+        if (method === "prepare") {
+          return (sql: string) => countStatement(target.prepare(sql));
+        }
+        if (method === "batch") {
+          return (statements: D1PreparedStatement[]) => {
+            calls++;
+            return target.batch(statements.map((statement) => originalStatements.get(statement) ?? statement));
+          };
+        }
+        return (...args: unknown[]) => {
+          calls++;
+          return Reflect.apply(Reflect.get(target, method), target, args);
+        };
+      },
+    }),
+  };
+}
+
 beforeAll(async () => {
   await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
 });
@@ -274,6 +316,35 @@ it("sends the delivery-policy change to Partners on every Account", async () => 
   ]));
 });
 
+it("retries a delivery-policy Alert only for the Account whose delivery failed", async () => {
+  const delivered: EmailMessage[] = [];
+  let rejectSecond = true;
+  const retryWorker = createWorker({
+    clock: { now: () => NOW },
+    onionooFetcher: async () => JSON.stringify({ relays: [] }),
+    mailSender: {
+      async send(message) {
+        if (!message.subject.includes("server config")) return;
+        if (rejectSecond && message.to.includes(SECOND_PARTNER)) {
+          throw new Error("temporary email failure");
+        }
+        delivered.push(message);
+      },
+    },
+  });
+  const event = {} as ScheduledController;
+  const before = { ...testEnv, DASHBOARD_ONLY_SIGNALS: "capture_hidden_window" };
+  const after = { ...testEnv, DASHBOARD_ONLY_SIGNALS: "capture_hidden_window,protected_video" };
+
+  await retryWorker.scheduled(event, before);
+  await retryWorker.scheduled(event, after);
+  expect(delivered.map(({ to }) => to)).toEqual([[FIRST_PARTNER]]);
+
+  rejectSecond = false;
+  await retryWorker.scheduled(event, after);
+  expect(delivered.map(({ to }) => to)).toEqual([[FIRST_PARTNER], [SECOND_PARTNER]]);
+});
+
 it("rolls Account #2 Heartbeats into Dashboard Coverage", async () => {
   await env.DB.prepare(`INSERT INTO heartbeats
     (account_id, mac_name, serial, uptime_seconds, received_at, monitors_json, active_detections_json)
@@ -307,6 +378,33 @@ it("records an unexplained Heartbeat Gap for Account #2", async () => {
   expect(await (await request(dashboard, undefined, cookie)).text()).toContain("No Heartbeats from Jamie Mac");
 });
 
+it("records gaps across Accounts within the Workers Free D1 query budget", async () => {
+  const clock = { now: () => new Date(NOW.getTime() + 60_000) };
+  await env.DB.prepare(
+    `INSERT INTO heartbeats
+      (account_id, mac_name, serial, uptime_seconds, received_at, monitors_json, active_detections_json)
+     SELECT 1 + value % 2, 'Mac ' || value, 'Serial ' || value, 3600, ?, '{}', '[]'
+     FROM json_each(?)`
+  ).bind(NOW_SEC - 900, JSON.stringify(Array.from({ length: 20 }, (_, index) => index))).run();
+
+  const budget = countD1Queries(env.DB);
+  const budgetWorker = createWorker({
+    clock,
+    onionooFetcher: async () => JSON.stringify({ relays: [] }),
+    mailSender: { async send() {} },
+  });
+
+  await budgetWorker.scheduled({} as ScheduledController, {
+    ...testEnv,
+    DB: budget.db,
+    DASHBOARD_ONLY_SIGNALS: "heartbeat_gap",
+  });
+
+  const gaps = await env.DB.prepare("SELECT COUNT(*) AS count FROM gap_state").first<number>("count");
+  expect(gaps).toBe(20);
+  expect(budget.calls).toBeLessThanOrEqual(50);
+});
+
 it("allows recovery from a used sign-in link while signed into another Account", async () => {
   const first = await signIn(FIRST_PARTNER);
   const start = sent.length;
@@ -316,4 +414,48 @@ it("allows recovery from a used sign-in link while signed into another Account",
   const invalid = await request("/auth", { token: used }, first.cookie);
   const recovery = (await invalid.text()).match(/href="([^"]+)">Request a new one<\/a>/)![1];
   expect((await request(recovery, undefined, first.cookie)).status).toBe(200);
+});
+
+it("rolls up two Accounts within the Free-plan D1 query limit", async () => {
+  const date = new Date("2026-12-15T01:00:00Z");
+  const nowSec = date.getTime() / 1000;
+  await env.DB.prepare(`INSERT INTO heartbeats
+    (account_id, mac_name, serial, uptime_seconds, received_at, monitors_json, active_detections_json)
+    SELECT accounts.id, 'Shared Mac', 'Serial ' || accounts.id, 3600,
+           ? - value * 3600, '{}', '[]'
+    FROM accounts CROSS JOIN json_each(?)`)
+    .bind(nowSec, JSON.stringify(Array.from({ length: 30 }, (_, hour) => hour))).run();
+
+  const budget = countD1Queries(env.DB);
+  const hourlyWorker = createWorker({
+    clock: { now: () => date },
+    mailSender: { async send(message) { sent.push(message); } },
+    onionooFetcher: async () => JSON.stringify({ relays: [] }),
+  });
+  await hourlyWorker.scheduled({} as ScheduledController, { ...testEnv, DB: budget.db });
+
+  const { results } = await env.DB.prepare(
+    "SELECT account_id, COUNT(*) AS hours FROM coverage_rollups GROUP BY account_id ORDER BY account_id"
+  ).all();
+  expect(results).toEqual([{ account_id: 1, hours: 30 }, { account_id: 2, hours: 30 }]);
+  expect(budget.calls).toBeLessThanOrEqual(50);
+});
+
+it("alerts each Account about a service-wide email configuration change", async () => {
+  const event = {} as ScheduledController;
+  await worker.scheduled(event, { ...testEnv, RESEND_API_KEY: "fixture-key-before" });
+
+  const newFirstPartner = "replacement@example.com";
+  await env.DB.prepare("UPDATE partners SET email = ? WHERE account_id = 1").bind(newFirstPartner).run();
+  sent.length = 0;
+  const rotatedKey = "fixture-key-after";
+  await worker.scheduled(event, { ...testEnv, RESEND_API_KEY: rotatedKey });
+
+  const secondAlert = sent.find(({ subject, to }) =>
+    subject.includes("server config") && to.includes(SECOND_PARTNER));
+  expect(secondAlert).toMatchObject({ to: [SECOND_PARTNER], cc: [SECOND_USER] });
+  expect(secondAlert?.text).toContain("RESEND_API_KEY");
+  expect(secondAlert?.text).not.toContain(rotatedKey);
+  expect(secondAlert?.text).not.toContain(FIRST_PARTNER);
+  expect(secondAlert?.text).not.toContain(newFirstPartner);
 });

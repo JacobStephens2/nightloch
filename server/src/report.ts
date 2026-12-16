@@ -91,30 +91,21 @@ const ROLLUP_WINDOW_SECONDS = 48 * 3600;
 export async function rollupAndPrune(db: D1Database, nowSec: number): Promise<void> {
   const fourteenDaysAgo = nowSec - 14 * 86_400;
   const windowStart = Math.floor((nowSec - ROLLUP_WINDOW_SECONDS) / 3600) * 3600;
-  const { results: hourlyRows } = await db
+  await db
     .prepare(
-      `SELECT account_id, mac_name,
+      `INSERT INTO coverage_rollups (account_id, mac_name, hour_start, awake_minutes)
+       SELECT account_id, mac_name,
               CAST(received_at / 3600 AS INTEGER) * 3600 AS hour_start,
-              MIN(60, COUNT(*)) AS mins
+              MIN(60, COUNT(*))
        FROM heartbeats
        WHERE received_at >= ? OR received_at < ?
-       GROUP BY +account_id, +mac_name, hour_start` // Group the timestamp-index results instead of walking every Account's Heartbeats.
+       GROUP BY +account_id, +mac_name, hour_start
+       ON CONFLICT(account_id, mac_name, hour_start) DO UPDATE SET
+         awake_minutes = excluded.awake_minutes
+       WHERE excluded.awake_minutes > coverage_rollups.awake_minutes`
     )
     .bind(windowStart, fourteenDaysAgo)
-    .all<{ account_id: number; mac_name: string; hour_start: number; mins: number }>();
-
-  for (const row of hourlyRows) {
-    await db
-      .prepare(
-        `INSERT INTO coverage_rollups (account_id, mac_name, hour_start, awake_minutes)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(account_id, mac_name, hour_start) DO UPDATE SET
-           awake_minutes = excluded.awake_minutes
-         WHERE excluded.awake_minutes > coverage_rollups.awake_minutes`
-      )
-      .bind(row.account_id, row.mac_name, row.hour_start, row.mins)
-      .run();
-  }
+    .run();
 
   await db.prepare("DELETE FROM heartbeats WHERE received_at < ?").bind(fourteenDaysAgo).run();
   await db.prepare("DELETE FROM offline_periods WHERE ended_at < ?").bind(fourteenDaysAgo).run();

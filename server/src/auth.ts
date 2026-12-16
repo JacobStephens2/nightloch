@@ -33,11 +33,6 @@ export function isValidEmail(email: string): boolean {
   return EMAIL_PATTERN.test(email);
 }
 
-interface SignInAccount {
-  id: number;
-  monitored_user_email: string;
-}
-
 function sessionTokenFrom(request: Request, accountId: number): string | null {
   for (const part of (request.headers.get("Cookie") ?? "").split(";")) {
     const [name, ...rest] = part.trim().split("=");
@@ -57,19 +52,52 @@ export interface DashboardViewer {
   partnerName: string | null;
 }
 
-async function dashboardViewer(env: Env, accountId: number, email: string): Promise<DashboardViewer | null> {
-  const monitored = await monitoredUserEmail(env, accountId);
-  if (monitored && email === monitored) {
-    // The Monitored User cannot mark an Episode as Talked About, even with a Partner row (ADR 0004).
-    return { accountId, email, monitoredUserEmail: monitored, isMonitoredUser: true, partnerName: null };
+async function dashboardViewers(env: Env, email: string, accountId?: number): Promise<DashboardViewer[]> {
+  if (!email) return [];
+  if (accountId === undefined || accountId === FIRST_ACCOUNT_ID) {
+    await monitoredUserEmail(env, FIRST_ACCOUNT_ID);
   }
+
+  // SQLite handles ASCII case. Include legacy addresses with whitespace or Unicode for JS normalization.
   const { results } = await env.DB.prepare(
-    `SELECT partners.name, partners.email FROM partners JOIN accounts ON accounts.id = partners.account_id
-     WHERE partners.account_id = ? AND active = 1 ORDER BY is_primary DESC, partners.id`
-  ).bind(accountId).all<{ name: string; email: string }>();
-  const partner = results.find((p) => normalizeEmail(p.email) === email);
-  if (!partner || !email) return null;
-  return { accountId, email, monitoredUserEmail: monitored, isMonitoredUser: false, partnerName: monitored ? partner.name : null };
+    `SELECT id AS account_id, monitored_user_email, NULL AS partner_email, NULL AS partner_name,
+            0 AS is_primary, 0 AS partner_id
+     FROM accounts
+     WHERE (?2 IS NULL OR id = ?2)
+       AND (monitored_user_email = ?1 COLLATE NOCASE OR (monitored_user_email GLOB '*[^!-~]*') = 1)
+     UNION ALL
+     SELECT accounts.id, monitored_user_email, partners.email, name, is_primary, partners.id
+     FROM partners JOIN accounts ON accounts.id = partners.account_id
+     WHERE active = 1 AND (?2 IS NULL OR accounts.id = ?2)
+       AND (partners.email = ?1 COLLATE NOCASE OR (partners.email GLOB '*[^!-~]*') = 1)
+     ORDER BY account_id, is_primary DESC, partner_id`
+  ).bind(email, accountId ?? null).all<{
+    account_id: number;
+    monitored_user_email: string;
+    partner_email: string | null;
+    partner_name: string | null;
+  }>();
+
+  const viewers = new Map<number, DashboardViewer>();
+  for (const row of results) {
+    if (viewers.has(row.account_id)) continue;
+    const monitored = normalizeEmail(row.monitored_user_email);
+    const isMonitoredUser = monitored === email;
+    if (!isMonitoredUser && normalizeEmail(row.partner_email ?? "") !== email) continue;
+    viewers.set(row.account_id, {
+      accountId: row.account_id,
+      email,
+      monitoredUserEmail: monitored,
+      isMonitoredUser,
+      // The Monitored User can't mark Episodes as Talked About, even with a Partner row (ADR 0004).
+      partnerName: !isMonitoredUser && monitored ? row.partner_name : null,
+    });
+  }
+  return [...viewers.values()];
+}
+
+async function dashboardViewer(env: Env, accountId: number, email: string): Promise<DashboardViewer | null> {
+  return (await dashboardViewers(env, email, accountId))[0] ?? null;
 }
 
 /** A Partner removed since sign-in loses access to that Account at once. */
@@ -102,27 +130,18 @@ export async function handleLoginRequest(request: Request, env: Env, deps: AuthD
   const email = normalizeEmail(String(form.get("email") ?? ""));
 
   if (email) {
-    await monitoredUserEmail(env, FIRST_ACCOUNT_ID);
-    const [{ results: accounts }, { results: partners }] = await Promise.all([
-      env.DB.prepare("SELECT id, monitored_user_email FROM accounts ORDER BY id").all<SignInAccount>(),
-      env.DB.prepare("SELECT account_id, email FROM partners WHERE active = 1").all<{ account_id: number; email: string }>(),
-    ]);
-    // Account #1 can contain addresses entered by hand before invitations normalized them.
-    const partnerAccounts = new Set(partners.filter((p) => normalizeEmail(p.email) === email).map((p) => p.account_id));
     const origin = new URL(request.url).origin;
-    for (const account of accounts) {
-      const monitored = normalizeEmail(account.monitored_user_email);
-      if (monitored !== email && !partnerAccounts.has(account.id)) continue;
+    for (const { accountId, monitoredUserEmail: monitored } of await dashboardViewers(env, email)) {
       const token = randomToken();
       await env.DB.prepare(
         "INSERT INTO login_tokens (token_hash, account_id, email, created_at, expires_at) VALUES (?, ?, ?, ?, ?)"
       )
-        .bind(await sha256Hex(token), account.id, email, deps.nowSec, deps.nowSec + LOGIN_TOKEN_TTL_SECONDS)
+        .bind(await sha256Hex(token), accountId, email, deps.nowSec, deps.nowSec + LOGIN_TOKEN_TTL_SECONDS)
         .run();
 
       const dashboard = monitored ? `the Nightloch dashboard for ${monitored}` : "the Nightloch dashboard";
       try {
-        await deps.mailSenderFor(account.id).send({
+        await deps.mailSenderFor(accountId).send({
           from: env.FROM_EMAIL || DEFAULT_FROM_EMAIL,
           to: [email],
           cc: [],

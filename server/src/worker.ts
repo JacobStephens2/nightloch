@@ -14,8 +14,7 @@ import {
   recordLateSighting,
   recordSighting,
 } from "./episodes";
-import { explainGap, recordGap, sendGapAlert, storeOfflinePeriods } from "./gaps";
-import { LATEST_HEARTBEATS_CTE } from "./heartbeats";
+import { explainGap, openHeartbeatGaps, recordGap, sendGapAlert, storeOfflinePeriods } from "./gaps";
 import { Interval } from "./intervals";
 import { verifySignedRequest } from "./hmac";
 import { defaultOnionooFetcher, getRelayStateForAgent, refreshTorRelays } from "./onionoo";
@@ -441,54 +440,14 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       const mailSenderFor = (accountId: number) => getMailSender(env, accountId);
 
       // 1. Alert on server config changes (Issue #6)
-      await checkConfigChanges(env.DB, env, mailSenderFor, nowSec);
+      await checkConfigChanges(env, mailSenderFor, nowSec);
 
       // 2. Close episodes silent for > 30 minutes
       await closeStaleEpisodes(env.DB, nowSec);
 
       // 3. Check Heartbeat Gaps (> 10 minutes since last heartbeat per Mac)
-      const { results: latestRows } = await env.DB.prepare(
-        `WITH RECURSIVE heartbeat_accounts (id) AS (SELECT id FROM accounts), ${LATEST_HEARTBEATS_CTE}
-         SELECT account_id, mac_name, received_at AS last_received_at FROM latest`
-      ).all<{ account_id: number; mac_name: string; last_received_at: number }>();
-
-      for (const row of latestRows) {
-        if (nowSec - row.last_received_at <= HEARTBEAT_GAP_THRESHOLD_SECONDS) {
-          continue;
-        }
-
-        if (await uninstalledSince(env.DB, row.account_id, row.mac_name, row.last_received_at)) {
-          continue;
-        }
-
-        const notice = await env.DB.prepare(
-          "SELECT kind, received_at FROM power_notices WHERE account_id = ? AND mac_name = ?"
-        )
-          .bind(row.account_id, row.mac_name)
-          .first<{ kind: string; received_at: number }>();
-        let silentSince = row.last_received_at;
-        if (notice && notice.received_at >= row.last_received_at) {
-          if (notice.kind !== "wake") {
-            continue;
-          }
-          silentSince = notice.received_at;
-          if (nowSec - silentSince <= HEARTBEAT_GAP_THRESHOLD_SECONDS) {
-            continue;
-          }
-        }
-
-        // Record the gap once before sending its Alert, including when scheduled runs overlap.
-        const recorded = await env.DB.prepare(
-          `INSERT INTO gap_state (account_id, mac_name, alert_sent_at, gap_started_at) VALUES (?, ?, ?, ?)
-           ON CONFLICT(account_id, mac_name) DO UPDATE SET
-             alert_sent_at = excluded.alert_sent_at,
-             gap_started_at = excluded.gap_started_at
-           WHERE gap_state.alert_sent_at IS NULL`
-        )
-          .bind(row.account_id, row.mac_name, nowSec, silentSince)
-          .run();
-        if (recorded.meta.changes === 0) continue;
-        const minutesSilent = Math.floor((nowSec - silentSince) / 60);
+      for (const row of await openHeartbeatGaps(env.DB, nowSec)) {
+        const minutesSilent = Math.floor((nowSec - row.gap_started_at) / 60);
         try {
           await sendGapAlert(
             env,
