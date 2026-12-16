@@ -111,6 +111,18 @@ export async function rollupAndPrune(db: D1Database, nowSec: number): Promise<vo
        ON CONFLICT(mac_id, hour_start) DO UPDATE SET awake_minutes = excluded.awake_minutes
        WHERE excluded.awake_minutes > coverage_rollups.awake_minutes` // The + keeps SQLite from walking the whole Mac index.
     ).bind(windowStart, heartbeatCutoff),
+    // Keep the historical bound for an older Mac first seen after the enrollment migration.
+    db.prepare(
+      `WITH first_reports AS MATERIALIZED (
+         SELECT m.id, (
+           SELECT received_at FROM heartbeats WHERE mac_id = m.id AND account_id = m.account_id
+           ORDER BY received_at, id LIMIT 1
+         ) AS recorded_at
+         FROM macs m WHERE m.added_at IS NULL AND m.first_reported_at IS NULL
+       )
+       UPDATE macs SET first_reported_at = first_reports.recorded_at
+       FROM first_reports WHERE macs.id = first_reports.id AND first_reports.recorded_at < ?`
+    ).bind(heartbeatCutoff),
     db.prepare("DELETE FROM heartbeats WHERE received_at < ?").bind(heartbeatCutoff),
     db.prepare("DELETE FROM offline_periods WHERE ended_at < ?").bind(heartbeatCutoff),
     db.prepare("DELETE FROM coverage_rollups WHERE hour_start < ?").bind(historyCutoff),

@@ -88,6 +88,7 @@ beforeEach(async () => {
   await env.DB.batch([
     ...["enrollment_codes", "heartbeats", "sessions", "login_tokens", "sent_emails"].map((table) => env.DB.prepare(`DELETE FROM ${table}`)),
     env.DB.prepare("DELETE FROM macs WHERE id <> 'legacy'"),
+    env.DB.prepare("UPDATE macs SET first_reported_at = NULL WHERE id = 'legacy'"),
     env.DB.prepare("INSERT OR IGNORE INTO accounts (id, monitored_user_email, created_at) VALUES (2, ?, ?)").bind(MONITORED, NOW / 1000),
     env.DB.prepare("INSERT OR REPLACE INTO partners (account_id, name, email, active) VALUES (1, 'Pat', ?, 1), (2, 'Sam', ?, 1), (2, 'Jo', ?, 1), (2, 'Former Partner', 'former@example.com', 0)")
       .bind(FIRST_PARTNER, PARTNER, OTHER_PARTNER),
@@ -274,4 +275,20 @@ it("shows the earliest retained Heartbeat date when the existing Mac's added dat
   const macsSection = html.match(/<section aria-labelledby="macs-heading">([\s\S]*?)<\/section>/)?.[1];
   expect(macsSection).toContain(MAC_NAME);
   expect(macsSection).toContain('Recorded by <time datetime="2026-12-15T15:00:00.000Z">Dec 15, 2026</time>');
+});
+
+it("preserves the existing Mac's historical date after Heartbeat retention", async () => {
+  const { rollupAndPrune, HEARTBEAT_RETENTION_DAYS } = await import("../src/report");
+  const { advance, checkIn, dashboard, signIn } = setup();
+  const day = 86400;
+  const partner = await signIn(FIRST_PARTNER);
+  expect((await checkIn("legacy", env.HMAC_SECRET)).status).toBe(200);
+  advance(day);
+  expect((await checkIn("legacy", env.HMAC_SECRET)).status).toBe(200);
+  const historicalDate = 'Recorded by <time datetime="2026-12-15T15:00:00.000Z">';
+  expect(await (await dashboard(partner, "/dashboard")).text()).toContain(historicalDate);
+  const retentionElapsed = HEARTBEAT_RETENTION_DAYS * day + 1;
+  advance(retentionElapsed - day);
+  await rollupAndPrune(env.DB, NOW / 1000 + retentionElapsed);
+  expect(await (await dashboard(partner, "/dashboard")).text()).toContain(historicalDate);
 });
