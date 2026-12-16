@@ -21,7 +21,6 @@ interface ConfigSnapshot {
   /** Absent in baselines written before dashboard-only delivery existed. */
   dashboardOnlySignals?: string[];
   secrets: {
-    HMAC_SECRET: SecretSummary;
     RESEND_API_KEY: SecretSummary;
   };
 }
@@ -69,16 +68,14 @@ function diffConfigs(prev: ConfigSnapshot, next: ConfigSnapshot): string[] {
   const deliveryChange = diffDeliveryPolicy(prev, next);
   if (deliveryChange) changes.push(deliveryChange);
 
-  for (const key of ["HMAC_SECRET", "RESEND_API_KEY"] as const) {
-    const oldS = prev.secrets[key];
-    const newS = next.secrets[key];
-    if (!oldS.present && newS.present) {
-      changes.push(`Secret ${key} was added.`);
-    } else if (oldS.present && !newS.present) {
-      changes.push(`Secret ${key} was removed.`);
-    } else if (oldS.fingerprint !== newS.fingerprint) {
-      changes.push(`Secret ${key} was rotated.`);
-    }
+  const oldResend = prev.secrets.RESEND_API_KEY;
+  const newResend = next.secrets.RESEND_API_KEY;
+  if (!oldResend.present && newResend.present) {
+    changes.push("Secret RESEND_API_KEY was added.");
+  } else if (oldResend.present && !newResend.present) {
+    changes.push("Secret RESEND_API_KEY was removed.");
+  } else if (oldResend.fingerprint !== newResend.fingerprint) {
+    changes.push("Secret RESEND_API_KEY was rotated.");
   }
 
   return changes;
@@ -102,7 +99,7 @@ export async function checkConfigChanges(
     snapshot_json: string | null;
     partner_emails: string;
   }>();
-  const [hmac, resend] = await Promise.all([summarizeSecret(env.HMAC_SECRET), summarizeSecret(env.RESEND_API_KEY)]);
+  const resend = await summarizeSecret(env.RESEND_API_KEY);
   const dashboardOnly = dashboardOnlySignals(env);
   const updates: D1PreparedStatement[] = [];
 
@@ -115,10 +112,7 @@ export async function checkConfigChanges(
       heartbeatGapThresholdSeconds: HEARTBEAT_GAP_THRESHOLD_SECONDS,
       episodeCloseThresholdSeconds: EPISODE_CLOSE_THRESHOLD_SECONDS,
       dashboardOnlySignals: dashboardOnly,
-      secrets: {
-        HMAC_SECRET: id === FIRST_ACCOUNT_ID ? hmac : { present: false, fingerprint: null },
-        RESEND_API_KEY: resend,
-      },
+      secrets: { RESEND_API_KEY: resend },
     };
     const snapshotJson = JSON.stringify(snapshot);
     const configHash = await sha256Hex(snapshotJson);
@@ -135,14 +129,13 @@ export async function checkConfigChanges(
     if (account.snapshot_json) {
       const prev = JSON.parse(account.snapshot_json) as ConfigSnapshot;
       const changes = diffConfigs(prev, snapshot);
-      const recipients = Array.from(new Set([...prev.partnerEmails, ...snapshot.partnerEmails])).sort();
-      if (changes.length > 0 && recipients.length > 0) {
+      if (changes.length > 0 && snapshot.partnerEmails.length > 0) {
         const body = "Nightloch server configuration changed:\n\n" + changes.join("\n");
         // Only queue a transition if the preceding upsert advanced the baseline.
         updates.push(db.prepare(
-          `INSERT INTO config_alerts (account_id, recipients_json, body, email_retry_at)
-           SELECT ?, ?, ?, ? WHERE changes() > 0`
-        ).bind(id, JSON.stringify(recipients), body, nowSec));
+          `INSERT INTO config_alerts (account_id, body, email_retry_at)
+           SELECT ?, ?, ? WHERE changes() > 0`
+        ).bind(id, body, nowSec));
       }
     }
   }
@@ -159,14 +152,13 @@ export async function checkConfigChanges(
        )
        ORDER BY alert.email_retry_at, alert.id LIMIT 4
      )
-     RETURNING id, account_id, recipients_json, body`
-  ).bind(leasedUntil, nowSec).all<{ id: number; account_id: number; recipients_json: string; body: string }>();
+     RETURNING id, account_id, body`
+  ).bind(leasedUntil, nowSec).all<{ id: number; account_id: number; body: string }>();
 
   const completed: D1PreparedStatement[] = [];
   for (const alert of pending) {
     try {
-      await mailSenderFor(alert.account_id).sendToRecipients(
-        JSON.parse(alert.recipients_json) as string[],
+      await mailSenderFor(alert.account_id).notifyPartners(
         "Accountability check-in needed (server config)",
         alert.body
       );

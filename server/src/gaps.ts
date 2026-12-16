@@ -1,8 +1,9 @@
-import { AccountMac, normalizeEmail } from "./accounts";
+import { normalizeEmail } from "./accounts";
 import { deliveryFor } from "./delivery";
 import { AccountMailSender, DEFAULT_FROM_EMAIL, EMAIL_DELIVERY_LEASE_SECONDS, MailSenderForAccount, sendAlertEmail } from "./email";
 import { LATEST_HEARTBEATS_CTE } from "./heartbeats";
 import { clip, Interval, subtract, totalSeconds } from "./intervals";
+import { Mac } from "./macs";
 import { addCoverage } from "./report";
 import { Env, HEARTBEAT_GAP_THRESHOLD_SECONDS, OfflinePayload, PowerEvent } from "./types";
 
@@ -45,16 +46,16 @@ function lastBoot(events: PowerEvent[], gap: Interval): number | null {
  */
 async function offlineIntervals(
   db: D1Database,
-  { accountId, macName }: AccountMac,
+  macId: string,
   gap: Interval,
   bootedAt: number | null
 ): Promise<Interval[]> {
   const { results } = await db
     .prepare(
       `SELECT started_at, ended_at FROM offline_periods
-       WHERE account_id = ? AND mac_name = ? AND started_at < ? AND ended_at > ? AND (agent_started_at <= ? OR agent_started_at >= ?)`
+       WHERE mac_id = ? AND started_at < ? AND ended_at > ? AND (agent_started_at <= ? OR agent_started_at >= ?)`
     )
-    .bind(accountId, macName, gap[1], gap[0], gap[0], bootedAt ?? gap[1])
+    .bind(macId, gap[1], gap[0], gap[0], bootedAt ?? gap[1])
     .all<{ started_at: number; ended_at: number }>();
   return results.map((r) => [r.started_at, r.ended_at]);
 }
@@ -62,7 +63,7 @@ async function offlineIntervals(
 /** Sleep alone explains a gap first. Offline time is used only when sleep isn't enough. */
 export async function explainGap(
   db: D1Database,
-  mac: AccountMac,
+  macId: string,
   gap: Interval,
   powerEvents: PowerEvent[]
 ): Promise<GapExplanation> {
@@ -73,7 +74,7 @@ export async function explainGap(
   if (gap[1] - gap[0] <= HEARTBEAT_GAP_THRESHOLD_SECONDS || covers(asleep)) {
     return { kind: "sleep" };
   }
-  const offline = clip(await offlineIntervals(db, mac, gap, lastBoot(powerEvents, gap)), gap);
+  const offline = clip(await offlineIntervals(db, macId, gap, lastBoot(powerEvents, gap)), gap);
   if (!covers(clip([...asleep, ...offline], gap))) {
     return { kind: "unexplained" };
   }
@@ -95,19 +96,20 @@ export async function explainGap(
  */
 export async function recordGap(
   env: Env,
-  mac: AccountMac,
+  mac: Mac,
   gap: Interval,
   unexplainedDetail: string,
   explanation: GapExplanation = { kind: "unexplained" }
 ): Promise<void> {
   const explained = explanation.kind === "offline";
   await env.DB.prepare(
-    `INSERT INTO episodes (account_id, mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery, explained)
-     VALUES (?, ?, 'heartbeat_gap', 'No Heartbeats', ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO episodes (mac_id, account_id, mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery, explained)
+     VALUES (?, ?, ?, 'heartbeat_gap', 'No Heartbeats', ?, ?, ?, ?, ?, ?)`
   )
     .bind(
-      mac.accountId,
-      mac.macName,
+      mac.mac_id,
+      mac.account_id,
+      mac.mac_name,
       explained ? explanation.detail : unexplainedDetail,
       gap[0],
       gap[1],
@@ -125,7 +127,7 @@ export async function recordGap(
 }
 
 /** Stores the Mac's offline periods. Returns false if the report is malformed. */
-export async function storeOfflinePeriods(db: D1Database, mac: AccountMac, payload: OfflinePayload, nowSec: number): Promise<boolean> {
+export async function storeOfflinePeriods(db: D1Database, mac: Mac, payload: OfflinePayload, nowSec: number): Promise<boolean> {
   const seconds = (raw: unknown) => Math.floor(Date.parse(String(raw)) / 1000);
   const agentStartedAt = seconds(payload.agentStartedAt);
   if (!Array.isArray(payload.periods) || !Number.isFinite(agentStartedAt)) {
@@ -137,10 +139,10 @@ export async function storeOfflinePeriods(db: D1Database, mac: AccountMac, paylo
   // One statement however many periods there are: D1 limits queries per request.
   await db
     .prepare(
-      `INSERT OR REPLACE INTO offline_periods (account_id, mac_name, started_at, ended_at, agent_started_at)
-       SELECT ?, ?, json_extract(value, '$[0]'), json_extract(value, '$[1]'), ? FROM json_each(?)`
+      `INSERT OR REPLACE INTO offline_periods (mac_id, account_id, mac_name, started_at, ended_at, agent_started_at)
+       SELECT ?, ?, ?, json_extract(value, '$[0]'), json_extract(value, '$[1]'), ? FROM json_each(?)`
     )
-    .bind(mac.accountId, mac.macName, agentStartedAt, JSON.stringify(rows))
+    .bind(mac.mac_id, mac.account_id, mac.mac_name, agentStartedAt, JSON.stringify(rows))
     .run();
   return true;
 }
@@ -150,22 +152,22 @@ export async function checkHeartbeatGaps(env: Env, mailSenderFor: MailSenderForA
   const { DB: db } = env;
   const emailGaps = deliveryFor(env, "heartbeat_gap") === "email";
   await db.prepare(
-    `WITH RECURSIVE heartbeat_accounts (id) AS (SELECT id FROM accounts), ${LATEST_HEARTBEATS_CTE}
-     INSERT INTO gap_state (account_id, mac_name, alert_sent_at, gap_started_at, email_retry_at)
-     SELECT latest.account_id, latest.mac_name, ?, COALESCE(notice.received_at, latest.received_at), ?
+    `${LATEST_HEARTBEATS_CTE}
+     INSERT INTO gap_state (mac_id, account_id, mac_name, alert_sent_at, gap_started_at, email_retry_at)
+     SELECT latest.mac_id, latest.account_id, latest.mac_name, ?, COALESCE(notice.received_at, latest.received_at), ?
      FROM latest
      LEFT JOIN power_notices notice
-       ON notice.account_id = latest.account_id AND notice.mac_name = latest.mac_name
+       ON notice.mac_id = latest.mac_id
        AND notice.received_at >= latest.received_at
      WHERE (notice.kind IS NULL OR notice.kind = 'wake')
        AND COALESCE(notice.received_at, latest.received_at) < ?
        AND NOT EXISTS (
          SELECT 1 FROM uninstall_state uninstalled
-         WHERE uninstalled.account_id = latest.account_id AND uninstalled.mac_name = latest.mac_name
+         WHERE uninstalled.mac_id = latest.mac_id
            AND uninstalled.uninstalled_at >= latest.received_at
        )
-     ON CONFLICT(account_id, mac_name) DO UPDATE SET
-       alert_sent_at = excluded.alert_sent_at, gap_started_at = excluded.gap_started_at,
+     ON CONFLICT(mac_id) DO UPDATE SET
+       mac_name = excluded.mac_name, alert_sent_at = excluded.alert_sent_at, gap_started_at = excluded.gap_started_at,
        email_retry_at = excluded.email_retry_at
      WHERE gap_state.alert_sent_at IS NULL`
   ).bind(nowSec, emailGaps ? nowSec : null, nowSec - HEARTBEAT_GAP_THRESHOLD_SECONDS).run();
@@ -177,13 +179,14 @@ export async function checkHeartbeatGaps(env: Env, mailSenderFor: MailSenderForA
     `UPDATE gap_state SET email_retry_at = ?
      WHERE rowid IN (
        SELECT rowid FROM gap_state WHERE email_retry_at <= ?
-       ORDER BY email_retry_at, account_id, mac_name LIMIT 20
+       ORDER BY email_retry_at, mac_id LIMIT 20
      )
-     RETURNING account_id, mac_name, gap_started_at,
+     RETURNING mac_id, account_id, mac_name, gap_started_at,
        (SELECT monitored_user_email FROM accounts WHERE id = gap_state.account_id) AS monitored_user_email,
        (SELECT json_group_array(email ORDER BY is_primary DESC, id)
         FROM partners WHERE account_id = gap_state.account_id AND active = 1) AS partner_emails`
   ).bind(leasedUntil, nowSec).all<{
+    mac_id: string;
     account_id: number;
     mac_name: string;
     gap_started_at: number;
@@ -213,8 +216,8 @@ export async function checkHeartbeatGaps(env: Env, mailSenderFor: MailSenderForA
     }
     completed.push(db.prepare(
       `UPDATE gap_state SET email_retry_at = ?
-       WHERE account_id = ? AND mac_name = ? AND gap_started_at = ? AND email_retry_at = ?`
-    ).bind(retryAt, gap.account_id, gap.mac_name, gap.gap_started_at, leasedUntil));
+       WHERE mac_id = ? AND gap_started_at = ? AND email_retry_at = ?`
+    ).bind(retryAt, gap.mac_id, gap.gap_started_at, leasedUntil));
   }
   if (completed.length > 0) await db.batch(completed);
 }

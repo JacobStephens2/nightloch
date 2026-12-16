@@ -1,17 +1,10 @@
 /**
- * Each Mac's newest Heartbeat time for the caller's `heartbeat_accounts (id)` CTE.
- * It jumps from Mac to Mac in the (account_id, mac_name, received_at) index. A plain GROUP BY reads
- * every Heartbeat, and D1 bills every row read.
+ * Each registered Mac's newest Heartbeat. The correlated lookup uses the Mac's
+ * index instead of reading every Heartbeat, since D1 bills each row read.
  */
-export const LATEST_HEARTBEATS_CTE = `
-  macs (account_id, mac_name) AS (
-    SELECT id, (SELECT MIN(h.mac_name) FROM heartbeats h WHERE h.account_id = heartbeat_accounts.id)
-    FROM heartbeat_accounts
-    UNION ALL
-    SELECT account_id, (SELECT MIN(h.mac_name) FROM heartbeats h WHERE h.account_id = macs.account_id AND h.mac_name > macs.mac_name)
-    FROM macs WHERE macs.mac_name IS NOT NULL
-  ),
-  latest (account_id, mac_name, received_at) AS (
-    SELECT account_id, mac_name, (SELECT MAX(h.received_at) FROM heartbeats h WHERE h.account_id = macs.account_id AND h.mac_name = macs.mac_name)
-    FROM macs WHERE mac_name IS NOT NULL
-  )`;
+export const LATEST_HEARTBEATS_CTE = `WITH latest AS (
+  SELECT m.id AS mac_id, m.account_id, h.mac_name, h.received_at, h.monitors_json
+  FROM macs m JOIN heartbeats h ON h.id = (
+    SELECT id FROM heartbeats WHERE mac_id = m.id ORDER BY received_at DESC, id DESC LIMIT 1
+  )
+)`;

@@ -31,6 +31,7 @@ const CHECK_SIGNALS: EpisodeSignal[] = ["monitor_down", "nightloch_health"];
 
 interface EpisodeRow {
   id: number;
+  mac_id: string;
   mac_name: string;
   signal: EpisodeSignal;
   subject: string;
@@ -46,6 +47,7 @@ interface EpisodeRow {
 }
 
 interface MacRow {
+  mac_id: string;
   mac_name: string;
   received_at: number;
   monitors_json: string;
@@ -189,12 +191,9 @@ ${sections}`;
 async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number): Promise<Response> {
   const { accountId } = viewer;
   const { results: macs } = await env.DB.prepare(
-    `WITH RECURSIVE heartbeat_accounts (id) AS (VALUES (?)), ${LATEST_HEARTBEATS_CTE}
-     SELECT h.mac_name, h.received_at, h.monitors_json
-     FROM latest
-     JOIN heartbeats h ON h.account_id = latest.account_id AND h.mac_name = latest.mac_name AND h.received_at = latest.received_at
-     GROUP BY h.mac_name
-     ORDER BY h.mac_name`
+    `${LATEST_HEARTBEATS_CTE}
+     SELECT mac_id, mac_name, received_at, monitors_json
+     FROM latest WHERE account_id = ? ORDER BY mac_name, mac_id`
   ).bind(accountId).all<MacRow>();
 
   const { results: gaps } = await env.DB.prepare(
@@ -207,18 +206,18 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
 
   // Checks the server last recorded as failing, per Mac.
   const { results: failingChecks } = await env.DB.prepare(
-    "SELECT mac_name, monitor_key FROM monitor_states WHERE account_id = ? AND is_healthy = 0"
-  ).bind(accountId).all<{ mac_name: string; monitor_key: string }>();
-  const lostFor = (macName: string) =>
-    new Set(failingChecks.filter((r) => r.mac_name === macName).map((r) => r.monitor_key));
+    "SELECT mac_id, monitor_key FROM monitor_states WHERE account_id = ? AND is_healthy = 0"
+  ).bind(accountId).all<{ mac_id: string; monitor_key: string }>();
+  const lostFor = (macId: string) =>
+    new Set(failingChecks.filter((r) => r.mac_id === macId).map((r) => r.monitor_key));
 
   const { results: sleeps } = await env.DB.prepare(
-    "SELECT mac_name, kind, received_at FROM power_notices WHERE account_id = ? AND kind != 'wake'"
-  ).bind(accountId).all<{ mac_name: string; kind: string; received_at: number }>();
+    "SELECT mac_id, kind, received_at FROM power_notices WHERE account_id = ? AND kind != 'wake'"
+  ).bind(accountId).all<{ mac_id: string; kind: string; received_at: number }>();
 
   // The order decides what the limit drops: false alarms first, Tor and outages last.
   const { results: episodes } = await env.DB.prepare(
-    `SELECT id, mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery, false_alarm, explained, talked_at, talked_by
+    `SELECT id, mac_id, mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery, false_alarm, explained, talked_at, talked_by
      FROM episodes
      WHERE account_id = ? AND (started_at >= ? OR ended_at IS NULL OR ended_at >= ?)
      ORDER BY false_alarm IS NOT NULL,
@@ -238,14 +237,14 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
   const lastCell = (e: EpisodeRow) => talkedCell(e, viewer);
   const other = open.filter((e) => !needsConversation(e));
   const falseAlarms = episodes.filter((e) => e.false_alarm !== null);
-  const showMac = new Set([...macs, ...episodes].map((r) => r.mac_name)).size > 1;
+  const showMac = new Set([...macs, ...episodes].map((r) => r.mac_id)).size > 1;
 
   const problems = [
     ...uninstalls.map((u) => `Nightloch was uninstalled from ${u.mac_name} on ${formatEasternDateTime(u.uninstalled_at)}`),
     ...gaps.map((g) => `No Heartbeats from ${g.mac_name} since ${formatEasternDateTime(g.gap_started_at ?? g.alert_sent_at)}`),
     ...macs.flatMap((m) => {
       const monitors = parseMonitors(m.monitors_json);
-      const lost = lostFor(m.mac_name);
+      const lost = lostFor(m.mac_id);
       return CHECKS.flatMap((key) =>
         monitors[key] === false
           ? [`${MONITOR_LABELS[key]} is failing on ${m.mac_name}`]
@@ -270,17 +269,17 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
 
   const macRows = macs
     .map((m) => {
-      const sleep = sleeps.find((s) => s.mac_name === m.mac_name && s.received_at >= m.received_at);
+      const sleep = sleeps.find((s) => s.mac_id === m.mac_id && s.received_at >= m.received_at);
       const ageMin = Math.floor((nowSec - m.received_at) / 60);
       const state = sleep
         ? `${sleep.kind === "shutdown" ? "Shut down" : "Asleep"} since ${formatEasternDateTime(sleep.received_at)}`
         : `${ageMin} min ago`;
-      const c = coverage.find((row) => row.mac_name === m.mac_name);
+      const c = coverage.find((row) => row.mac_id === m.mac_id);
       const hours = (minutes: number) => `${(minutes / 60).toFixed(1)}h`;
       const time = c
         ? `Awake about ${hours(c.awake_m)}<br>Asleep or off ${hours(c.sleep_m)}<br>${c.offline_m > 0 ? `Offline ${hours(c.offline_m)}<br>` : ""}<span class="${c.gap_m > 0 ? "bad" : "ok"}">Unexplained ${hours(c.gap_m)}</span>`
         : "";
-      return `<tr><td>${escapeHtml(m.mac_name)}</td><td>${escapeHtml(formatEasternDateTime(m.received_at))}<br><span class="muted">${escapeHtml(state)}</span></td><td>${time}</td><td>${renderChecks(parseMonitors(m.monitors_json), lostFor(m.mac_name))}</td></tr>`;
+      return `<tr><td>${escapeHtml(m.mac_name)}</td><td>${escapeHtml(formatEasternDateTime(m.received_at))}<br><span class="muted">${escapeHtml(state)}</span></td><td>${time}</td><td>${renderChecks(parseMonitors(m.monitors_json), lostFor(m.mac_id))}</td></tr>`;
     })
     .join("");
 

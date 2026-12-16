@@ -1,1 +1,12 @@
-{"body":"{\"kind\":\"ping\"}","key":"nightloch-test-secret-key","signatureHex":"f316a9c3e86237e93ff90fb252d6c67890f267c73ee9fdc6cc8fbfc1f6849478","timestamp":1765392000}
+{
+  "body": "{\"kind\":\"ping\"}",
+  "key": "nightloch-test-secret-key",
+  "signatureHex": "f316a9c3e86237e93ff90fb252d6c67890f267c73ee9fdc6cc8fbfc1f6849478",
+  "timestamp": 1765392000,
+  "macHeartbeat": {
+    "macId": "second-mac",
+    "key": "another-synthetic-mac-key",
+    "signatureHex": "556bf5d0e00c6cba9c2121b688a15066b5658ed5bf1f8dc1484c2491f8023608",
+    "timestamp": 1796925600
+  }
+}

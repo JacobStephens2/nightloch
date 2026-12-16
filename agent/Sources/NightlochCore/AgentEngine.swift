@@ -2,6 +2,7 @@ import Foundation
 
 public final class AgentEngine: @unchecked Sendable {
     private let secretKey: String
+    private let macID: String
     private let startedAt: Date
     private let blackRegionDetector: BlackRegionDetector
     public private(set) var relayList: RelayListState
@@ -9,11 +10,13 @@ public final class AgentEngine: @unchecked Sendable {
 
     public init(
         secretKey: String,
+        macID: String? = nil,
         relayList: RelayListState = RelayListState(),
         startedAt: Date = Date(),
         blackRegionConfig: BlackRegionConfig = BlackRegionConfig()
     ) {
         self.secretKey = secretKey
+        self.macID = macID ?? "legacy"
         self.relayList = relayList
         self.startedAt = startedAt
         self.blackRegionDetector = BlackRegionDetector(config: blackRegionConfig)
@@ -50,9 +53,7 @@ public final class AgentEngine: @unchecked Sendable {
 
     /// Signed when sent, not when seen: the server refuses signatures over 5 minutes old.
     public func buildDetection(_ detection: DetectionPayload, sentAt: Date) throws -> SignedRequest {
-        let body = try CanonicalJSON.encode(detection)
-        let ts = Int64(sentAt.timeIntervalSince1970)
-        return WireSigner.sign(path: "/v1/detection", body: body, timestamp: ts, secretKey: secretKey)
+        try sign(detection, path: "/v1/detection", sentAt: sentAt)
     }
 
     public func evaluateProtectedVideo(
@@ -61,7 +62,6 @@ public final class AgentEngine: @unchecked Sendable {
         now: Date,
         macName: String
     ) throws -> [SignedRequest] {
-        let ts = Int64(now.timeIntervalSince1970)
         let detections = blackRegionDetector.evaluate(
             frames: frames,
             audioStates: audioStates,
@@ -69,8 +69,7 @@ public final class AgentEngine: @unchecked Sendable {
             macName: macName
         )
         return try detections.map { detection in
-            let body = try CanonicalJSON.encode(detection)
-            return WireSigner.sign(path: "/v1/detection", body: body, timestamp: ts, secretKey: secretKey)
+            try buildDetection(detection, sentAt: now)
         }
     }
 
@@ -87,9 +86,7 @@ public final class AgentEngine: @unchecked Sendable {
             timestamp: snapshot.timestamp,
             uptimeSeconds: snapshot.uptimeSeconds
         )
-        let body = try CanonicalJSON.encode(payload)
-        let ts = Int64(snapshot.timestamp.timeIntervalSince1970)
-        return WireSigner.sign(path: "/v1/heartbeat", body: body, timestamp: ts, secretKey: secretKey)
+        return try sign(payload, path: "/v1/heartbeat", sentAt: snapshot.timestamp)
     }
 
     public func buildNotice(
@@ -104,9 +101,7 @@ public final class AgentEngine: @unchecked Sendable {
             serial: serial,
             timestamp: timestamp
         )
-        let body = try CanonicalJSON.encode(payload)
-        let ts = Int64(timestamp.timeIntervalSince1970)
-        return WireSigner.sign(path: "/v1/notice", body: body, timestamp: ts, secretKey: secretKey)
+        return try sign(payload, path: "/v1/notice", sentAt: timestamp)
     }
 
     public func buildWake(
@@ -121,9 +116,7 @@ public final class AgentEngine: @unchecked Sendable {
             serial: serial,
             timestamp: timestamp
         )
-        let body = try CanonicalJSON.encode(payload)
-        let ts = Int64(timestamp.timeIntervalSince1970)
-        return WireSigner.sign(path: "/v1/wake", body: body, timestamp: ts, secretKey: secretKey)
+        return try sign(payload, path: "/v1/wake", sentAt: timestamp)
     }
 
     /// Carries when this daemon started, so the server can tell a gap it ran through from one it didn't.
@@ -140,9 +133,7 @@ public final class AgentEngine: @unchecked Sendable {
             serial: serial,
             timestamp: timestamp
         )
-        let body = try CanonicalJSON.encode(payload)
-        let ts = Int64(timestamp.timeIntervalSince1970)
-        return WireSigner.sign(path: "/v1/offline", body: body, timestamp: ts, secretKey: secretKey)
+        return try sign(payload, path: "/v1/offline", sentAt: timestamp)
     }
 
     public func buildUninstalling(
@@ -155,9 +146,17 @@ public final class AgentEngine: @unchecked Sendable {
             serial: serial,
             timestamp: timestamp
         )
-        let body = try CanonicalJSON.encode(payload)
-        let ts = Int64(timestamp.timeIntervalSince1970)
-        return WireSigner.sign(path: "/v1/uninstalling", body: body, timestamp: ts, secretKey: secretKey)
+        return try sign(payload, path: "/v1/uninstalling", sentAt: timestamp)
+    }
+
+    private func sign<T: Encodable>(_ payload: T, path: String, sentAt: Date) throws -> SignedRequest {
+        WireSigner.sign(
+            path: path,
+            body: try CanonicalJSON.encode(payload),
+            timestamp: Int64(sentAt.timeIntervalSince1970),
+            secretKey: secretKey,
+            macID: macID
+        )
     }
 
     public func applyHeartbeatResponse(_ response: HeartbeatResponse) {

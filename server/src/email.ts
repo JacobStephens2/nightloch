@@ -38,7 +38,6 @@ export async function getActivePartnerEmails(db: D1Database, accountId: number):
 
 export interface AccountMailSender extends MailSender {
   notifyPartners(subject: string, text: string, additionalRecipients?: string[]): Promise<void>;
-  sendToRecipients(recipients: string[], subject: string, text: string): Promise<void>;
 }
 
 export type MailSenderForAccount = (accountId: number) => AccountMailSender;
@@ -51,22 +50,19 @@ export function accountMailSender(
   clock: Clock
 ): AccountMailSender {
   const sender = new RecordingMailSender(env.DB, inner, clock, accountId);
-  const sendToRecipients = async (recipients: string[], subject: string, text: string): Promise<void> => {
-    if (recipients.length === 0) return;
-    const monitored = await monitoredUserEmail(env, accountId);
-    await sender.send({
-      from: env.FROM_EMAIL || DEFAULT_FROM_EMAIL,
-      to: recipients,
-      cc: monitored ? [monitored] : [],
-      subject,
-      text,
-    });
-  };
   return {
     send: (message) => sender.send(message),
-    sendToRecipients,
     async notifyPartners(subject, text, additionalRecipients = []) {
-      await sendToRecipients([...(await getActivePartnerEmails(env.DB, accountId)), ...additionalRecipients], subject, text);
+      const recipients = [...(await getActivePartnerEmails(env.DB, accountId)), ...additionalRecipients];
+      if (recipients.length === 0) return;
+      const monitored = await monitoredUserEmail(env, accountId);
+      await sender.send({
+        from: env.FROM_EMAIL || DEFAULT_FROM_EMAIL,
+        to: recipients,
+        cc: monitored ? [monitored] : [],
+        subject,
+        text,
+      });
     },
   };
 }

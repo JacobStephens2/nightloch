@@ -5,5 +5,9 @@ The server (receives Heartbeats and events, checks for Heartbeat Gaps, sends Ale
 ## Consequences
 
 - Don't "fix" this by moving it to the VPS to match conventions. The choice is intentional.
-- Secrets (Resend API key, the agent's HMAC key) are Worker secrets, not encrypted files on a VPS.
+- Resend's API key is a Worker secret.
 - Data lives in D1 (SQLite). Moving off means exporting with `wrangler d1 export` and porting the Cron logic.
+
+## Per-Mac signing keys
+
+Account #1's existing Mac still uses the `HMAC_SECRET` Worker secret so the installed agent keeps reporting. Each additional Mac has a separate signing key stored with its Mac and Account in D1. The Worker looks up the key by Mac ID. Signing keys stay out of config snapshots, Alerts, and the Dashboard.

@@ -7,13 +7,8 @@ export function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
 }
 
-/** The original Account, still used by the Mac endpoints with the shared signing key. */
+/** The original Account, which owns the legacy Mac. */
 export const FIRST_ACCOUNT_ID = 1;
-
-export interface AccountMac {
-  accountId: number;
-  macName: string;
-}
 
 /** Preserve existing Account #1 URLs. Other Accounts have independent Dashboards. */
 export function accountPath(accountId: number, path: string): string {

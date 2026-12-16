@@ -74,26 +74,28 @@ beforeEach(async () => {
     ...["partners", "invitations", "sessions", "login_tokens", "heartbeats", "coverage_rollups", "episodes", "sent_emails",
       "gap_state", "power_notices", "monitor_states", "uninstall_state", "config_alerts", "config_baseline", "report_state"]
       .map((table) => env.DB.prepare(`DELETE FROM ${table}`)),
+    env.DB.prepare("DELETE FROM macs WHERE id <> 'legacy'"),
     env.DB.prepare("DELETE FROM accounts WHERE id != 1"),
     env.DB.prepare("INSERT INTO accounts (id, monitored_user_email, created_at) VALUES (2, ?, ?)").bind(SECOND_USER, NOW_SEC),
+    env.DB.prepare("INSERT INTO macs (id, account_id, signing_key) VALUES ('jamie', 2, 'fixture-jamie-key')"),
     env.DB.prepare("INSERT INTO partners (account_id, name, email) VALUES (1, 'Alex Partner', ?), (2, 'Jamie Partner', ?)")
       .bind(FIRST_PARTNER, SECOND_PARTNER),
   ]);
 });
 
 it("shows each Account only its own Partners, Invitations, Episodes, Coverage and Email History", async () => {
-  for (const [id, label, hours] of [[1, "Alex", 1], [2, "Jamie", 2]] as const) {
+  for (const [id, macId, label, hours] of [[1, "legacy", "Alex", 1], [2, "jamie", "Jamie", 2]] as const) {
     await env.DB.batch([
       env.DB.prepare("INSERT INTO invitations (account_id, token_hash, name, email, invited_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)")
         .bind(id, label, `${label} Pending`, `${label.toLowerCase()}-pending@example.com`, NOW_SEC - 60, NOW_SEC + 3600),
-      env.DB.prepare(`INSERT INTO episodes (account_id, mac_name, signal, subject, started_at, last_seen_at, ended_at, false_alarm)
-        VALUES (?, ?, 'tor_process', ?, ?, ?, ?, NULL), (?, ?, 'capture_hidden_window', ?, ?, ?, ?, ?)`)
-        .bind(id, `${label} Mac`, `${label} Episode`, NOW_SEC - 120, NOW_SEC - 120, NOW_SEC - 120,
-          id, `${label} Mac`, `${label} False Alarm`, NOW_SEC - 60, NOW_SEC - 60, NOW_SEC - 60, `${label} Reason`),
-      env.DB.prepare(`INSERT INTO heartbeats (account_id, mac_name, serial, uptime_seconds, received_at, monitors_json, active_detections_json)
-        VALUES (?, ?, ?, 3600, ?, '{}', '[]')`).bind(id, `${label} Mac`, label, NOW_SEC),
-      env.DB.prepare("INSERT INTO coverage_rollups (account_id, mac_name, hour_start, awake_minutes) VALUES (?, ?, ?, ?)")
-        .bind(id, `${label} Mac`, NOW_SEC - 3600, hours * 60),
+      env.DB.prepare(`INSERT INTO episodes (mac_id, account_id, mac_name, signal, subject, started_at, last_seen_at, ended_at, false_alarm)
+        VALUES (?, ?, ?, 'tor_process', ?, ?, ?, ?, NULL), (?, ?, ?, 'capture_hidden_window', ?, ?, ?, ?, ?)`)
+        .bind(macId, id, `${label} Mac`, `${label} Episode`, NOW_SEC - 120, NOW_SEC - 120, NOW_SEC - 120,
+          macId, id, `${label} Mac`, `${label} False Alarm`, NOW_SEC - 60, NOW_SEC - 60, NOW_SEC - 60, `${label} Reason`),
+      env.DB.prepare(`INSERT INTO heartbeats (mac_id, account_id, mac_name, serial, uptime_seconds, received_at, monitors_json, active_detections_json)
+        VALUES (?, ?, ?, ?, 3600, ?, '{}', '[]')`).bind(macId, id, `${label} Mac`, label, NOW_SEC),
+      env.DB.prepare("INSERT INTO coverage_rollups (mac_id, account_id, mac_name, hour_start, awake_minutes) VALUES (?, ?, ?, ?, ?)")
+        .bind(macId, id, `${label} Mac`, NOW_SEC - 3600, hours * 60),
       env.DB.prepare("INSERT INTO sent_emails (account_id, sent_at, to_json, cc_json, subject, text) VALUES (?, ?, '[]', '[]', ?, ?)")
         .bind(id, NOW_SEC - 60, `${label} Alert`, `${label} Message`),
     ]);
@@ -196,8 +198,8 @@ it("gives a shared Partner independent sessions and checks their membership in e
 it("cannot mark or undo another Account's Episode, even when the Partner belongs to both", async () => {
   await env.DB.prepare("INSERT INTO partners (account_id, name, email) VALUES (1, 'Robin A', ?), (2, 'Robin B', ?)")
     .bind(SHARED_PARTNER, SHARED_PARTNER).run();
-  await env.DB.prepare(`INSERT INTO episodes (account_id, mac_name, signal, subject, started_at, last_seen_at, ended_at)
-    VALUES (2, 'Jamie Mac', 'tor_process', 'Conversation about Jamie Mac', ?, ?, ?)`)
+  await env.DB.prepare(`INSERT INTO episodes (mac_id, account_id, mac_name, signal, subject, started_at, last_seen_at, ended_at)
+    VALUES ('jamie', 2, 'Jamie Mac', 'tor_process', 'Conversation about Jamie Mac', ?, ?, ?)`)
     .bind(NOW_SEC - 60, NOW_SEC - 60, NOW_SEC - 60).run();
   await request("/login", { email: SHARED_PARTNER });
   const first = session(await request("/auth", { token: token(signInMessageFor(FIRST_USER), "auth") }));
@@ -218,20 +220,22 @@ it("cannot mark or undo another Account's Episode, even when the Partner belongs
 
 it("keeps Coverage for Macs with the same name separate during Dashboard reads and the scheduled Report", async () => {
   await env.DB.batch([
-    env.DB.prepare(`INSERT INTO heartbeats (account_id, mac_name, serial, uptime_seconds, received_at, monitors_json, active_detections_json)
-      VALUES (1, 'Shared Mac', 'Serial A', 3600, ?, '{"sipEnabled":true}', '[]'),
-             (2, 'Shared Mac', 'Serial B', 3600, ?, '{"sipEnabled":false}', '[]'),
-             (2, 'Jamie Other Mac', 'Serial C', 3600, ?, '{}', '[]')`).bind(NOW_SEC, NOW_SEC, NOW_SEC - 1800),
-    env.DB.prepare("INSERT INTO coverage_rollups (account_id, mac_name, hour_start, awake_minutes) VALUES (1, 'Shared Mac', ?, 12), (2, 'Shared Mac', ?, 48)")
+    env.DB.prepare("INSERT INTO macs (id, account_id, signing_key) VALUES ('jamie-other', 2, 'fixture-jamie-other-key')"),
+    env.DB.prepare(`INSERT INTO heartbeats (mac_id, account_id, mac_name, serial, uptime_seconds, received_at, monitors_json, active_detections_json)
+      VALUES ('legacy', 1, 'Shared Mac', 'Serial A', 3600, ?, '{"sipEnabled":true}', '[]'),
+             ('jamie', 2, 'Shared Mac', 'Serial B', 3600, ?, '{"sipEnabled":false}', '[]'),
+             ('jamie-other', 2, 'Jamie Other Mac', 'Serial C', 3600, ?, '{}', '[]')`).bind(NOW_SEC, NOW_SEC, NOW_SEC - 1800),
+    env.DB.prepare(`INSERT INTO coverage_rollups (mac_id, account_id, mac_name, hour_start, awake_minutes)
+      VALUES ('legacy', 1, 'Shared Mac', ?, 12), ('jamie', 2, 'Shared Mac', ?, 48)`)
       .bind(NOW_SEC - 3600, NOW_SEC - 3600),
-    env.DB.prepare("INSERT INTO gap_state (account_id, mac_name, gap_started_at, alert_sent_at) VALUES (2, 'Shared Mac', ?, ?)")
+    env.DB.prepare("INSERT INTO gap_state (mac_id, account_id, mac_name, gap_started_at, alert_sent_at) VALUES ('jamie', 2, 'Shared Mac', ?, ?)")
       .bind(NOW_SEC - 7200, NOW_SEC - 5400),
-    env.DB.prepare("INSERT INTO power_notices (account_id, mac_name, kind, received_at) VALUES (2, 'Shared Mac', 'sleep', ?)")
+    env.DB.prepare("INSERT INTO power_notices (mac_id, account_id, mac_name, kind, received_at) VALUES ('jamie', 2, 'Shared Mac', 'sleep', ?)")
       .bind(NOW_SEC),
-    env.DB.prepare("INSERT INTO monitor_states (account_id, mac_name, monitor_key, is_healthy, changed_at) VALUES (2, 'Shared Mac', 'sipEnabled', 0, ?)")
+    env.DB.prepare("INSERT INTO monitor_states (mac_id, account_id, mac_name, monitor_key, is_healthy, changed_at) VALUES ('jamie', 2, 'Shared Mac', 'sipEnabled', 0, ?)")
       .bind(NOW_SEC),
-    env.DB.prepare(`INSERT INTO episodes (account_id, mac_name, signal, subject, started_at, last_seen_at)
-      VALUES (2, 'Jamie Other Mac', 'tor_process', 'Jamie Alert Episode', ?, ?)`).bind(NOW_SEC - 3600, NOW_SEC - 3600),
+    env.DB.prepare(`INSERT INTO episodes (mac_id, account_id, mac_name, signal, subject, started_at, last_seen_at)
+      VALUES ('jamie-other', 2, 'Jamie Other Mac', 'tor_process', 'Jamie Alert Episode', ?, ?)`).bind(NOW_SEC - 3600, NOW_SEC - 3600),
   ]);
   const first = await signIn(FIRST_PARTNER);
   const second = await signIn(SECOND_PARTNER);
@@ -364,8 +368,8 @@ it("does not repeat an Account #1 config Alert after a baseline write fails", as
 
 it("rolls Account #2 Heartbeats into Dashboard Coverage", async () => {
   await env.DB.prepare(`INSERT INTO heartbeats
-    (account_id, mac_name, serial, uptime_seconds, received_at, monitors_json, active_detections_json)
-    SELECT 2, 'Jamie Mac', 'J', 3600, ? - 7200 + value * 60, '{}', '[]'
+    (mac_id, account_id, mac_name, serial, uptime_seconds, received_at, monitors_json, active_detections_json)
+    SELECT 'jamie', 2, 'Jamie Mac', 'J', 3600, ? - 7200 + value * 60, '{}', '[]'
     FROM json_each(?)`).bind(NOW_SEC, JSON.stringify(Array.from({ length: 60 }, (_, index) => index))).run();
   const { dashboard, cookie } = await signIn(SECOND_PARTNER);
   await worker.scheduled({} as ScheduledController, testEnv);
@@ -373,8 +377,8 @@ it("rolls Account #2 Heartbeats into Dashboard Coverage", async () => {
 });
 
 it("closes an Account #2 Episode after 30 minutes of silence", async () => {
-  await env.DB.prepare(`INSERT INTO episodes (account_id, mac_name, signal, subject, started_at, last_seen_at)
-    VALUES (2, 'Jamie Mac', 'tor_process', 'Jamie Episode', ?, ?)`).bind(NOW_SEC - 1860, NOW_SEC - 1860).run();
+  await env.DB.prepare(`INSERT INTO episodes (mac_id, account_id, mac_name, signal, subject, started_at, last_seen_at)
+    VALUES ('jamie', 2, 'Jamie Mac', 'tor_process', 'Jamie Episode', ?, ?)`).bind(NOW_SEC - 1860, NOW_SEC - 1860).run();
   const { dashboard, cookie } = await signIn(SECOND_PARTNER);
   await worker.scheduled({} as ScheduledController, testEnv);
   expect(await (await request(dashboard, undefined, cookie)).text()).toContain("We talked about this");
@@ -388,19 +392,20 @@ it("sends Account #2 Partners their own weekly Report even in a quiet week", asy
 
 it("records an unexplained Heartbeat Gap for Account #2", async () => {
   await env.DB.prepare(`INSERT INTO heartbeats
-    (account_id, mac_name, serial, uptime_seconds, received_at, monitors_json, active_detections_json)
-    VALUES (2, 'Jamie Mac', 'J', 3600, ?, '{}', '[]')`).bind(NOW_SEC - 15 * 60).run();
+    (mac_id, account_id, mac_name, serial, uptime_seconds, received_at, monitors_json, active_detections_json)
+    VALUES ('jamie', 2, 'Jamie Mac', 'J', 3600, ?, '{}', '[]')`).bind(NOW_SEC - 15 * 60).run();
   const { dashboard, cookie } = await signIn(SECOND_PARTNER);
   await worker.scheduled({} as ScheduledController, { ...testEnv, DASHBOARD_ONLY_SIGNALS: "heartbeat_gap" });
   expect(await (await request(dashboard, undefined, cookie)).text()).toContain("No Heartbeats from Jamie Mac");
 });
 
 it("sends a later Account #1 Heartbeat Gap Alert after email recovers", async () => {
+  await env.DB.prepare("INSERT INTO macs (id, account_id, signing_key) VALUES ('mac-b', 1, 'fixture-mac-b-key')").run();
   await env.DB.prepare(`
     INSERT INTO heartbeats
-      (account_id, mac_name, serial, uptime_seconds, received_at, monitors_json, active_detections_json)
-    VALUES (1, 'Mac A', 'A', 3600, ?, '{}', '[]'),
-           (1, 'Mac B', 'B', 3600, ?, '{}', '[]')
+      (mac_id, account_id, mac_name, serial, uptime_seconds, received_at, monitors_json, active_detections_json)
+    VALUES ('legacy', 1, 'Mac A', 'A', 3600, ?, '{}', '[]'),
+           ('mac-b', 1, 'Mac B', 'B', 3600, ?, '{}', '[]')
   `).bind(NOW_SEC - 900, NOW_SEC - 900).run();
 
   let nowMs = NOW.getTime() + 60_000;
@@ -431,12 +436,17 @@ it("sends a later Account #1 Heartbeat Gap Alert after email recovers", async ()
 
 it("records gaps across Accounts within the Workers Free D1 query budget", async () => {
   const clock = { now: () => new Date(NOW.getTime() + 60_000) };
+  const indices = JSON.stringify(Array.from({ length: 20 }, (_, index) => index));
+  await env.DB.prepare(
+    `INSERT INTO macs (id, account_id, signing_key)
+     SELECT 'mac-' || value, 1 + value % 2, 'fixture-key-' || value FROM json_each(?)`
+  ).bind(indices).run();
   await env.DB.prepare(
     `INSERT INTO heartbeats
-      (account_id, mac_name, serial, uptime_seconds, received_at, monitors_json, active_detections_json)
-     SELECT 1 + value % 2, 'Mac ' || value, 'Serial ' || value, 3600, ?, '{}', '[]'
+      (mac_id, account_id, mac_name, serial, uptime_seconds, received_at, monitors_json, active_detections_json)
+     SELECT 'mac-' || value, 1 + value % 2, 'Mac ' || value, 'Serial ' || value, 3600, ?, '{}', '[]'
      FROM json_each(?)`
-  ).bind(NOW_SEC - 900, JSON.stringify(Array.from({ length: 20 }, (_, index) => index))).run();
+  ).bind(NOW_SEC - 900, indices).run();
 
   const budget = meterD1(env.DB);
   const budgetWorker = createWorker({
@@ -480,10 +490,10 @@ it("rolls up two Accounts within the Free-plan D1 query limit", async () => {
   const date = new Date("2026-12-15T01:00:00Z");
   const nowSec = date.getTime() / 1000;
   await env.DB.prepare(`INSERT INTO heartbeats
-    (account_id, mac_name, serial, uptime_seconds, received_at, monitors_json, active_detections_json)
-    SELECT accounts.id, 'Shared Mac', 'Serial ' || accounts.id, 3600,
+    (mac_id, account_id, mac_name, serial, uptime_seconds, received_at, monitors_json, active_detections_json)
+    SELECT macs.id, macs.account_id, 'Shared Mac', 'Serial ' || macs.account_id, 3600,
            ? - value * 3600, '{}', '[]'
-    FROM accounts CROSS JOIN json_each(?)`)
+    FROM macs CROSS JOIN json_each(?)`)
     .bind(nowSec, JSON.stringify(Array.from({ length: 30 }, (_, hour) => hour))).run();
 
   const budget = meterD1(env.DB);
