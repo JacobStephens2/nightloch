@@ -31,8 +31,8 @@ function setup(deliver?: (message: EmailMessage) => Promise<void>) {
       },
     },
   });
-  function request(path: string, init?: RequestInit) {
-    return worker.fetch(new Request(new URL(path, ORIGIN), init), env);
+  function request(path: string, init?: RequestInit, database?: D1Database) {
+    return worker.fetch(new Request(new URL(path, ORIGIN), init), database ? { ...env, DB: database } : env);
   }
   function post(path: string, form: Record<string, string>, cookie?: string) {
     return request(path, {
@@ -51,7 +51,7 @@ function setup(deliver?: (message: EmailMessage) => Promise<void>) {
   const dashboard = (cookie: string, path = DASHBOARD) => request(path, { headers: { Cookie: cookie } });
   const change = (action: string, cookie?: string, macId = MAC_ID, path = DEPARTURE, departureId = "") =>
     post(path, { action, macId, departureId }, cookie);
-  async function checkIn(macId: string | null = MAC_ID, key = KEY, running = true) {
+  async function checkIn(macId: string | null = MAC_ID, key = KEY, running = true, database?: D1Database) {
     const sec = now / 1000;
     const body = JSON.stringify({
       ...heartbeat, macName: MAC_NAME, timestamp: new Date(now).toISOString(),
@@ -65,7 +65,7 @@ function setup(deliver?: (message: EmailMessage) => Promise<void>) {
         "X-Nightloch-Signature": await signPayload(key, sec, body, macId),
       },
       body,
-    });
+    }, database);
   }
   const advance = (seconds: number) => { now += seconds * 1000; };
   const scheduled = () => worker.scheduled({ cron: "* * * * *" } as ScheduledController, env);
@@ -322,4 +322,77 @@ it("does not acknowledge the start notice when there was no Partner to notify", 
     "SELECT start_notified FROM mac_departures WHERE account_id = 2 AND mac_id = ?"
   ).bind(MAC_ID).first<{ start_notified: number }>();
   expect(departure?.start_notified ?? 0).toBe(0);
+});
+
+it("keeps the Heartbeat Gap when a check-in closes it as Departure revokes the Mac", async () => {
+  const { advance, change, checkIn, scheduled, signIn } = setup();
+  const monitoredUserCookie = await signIn(MONITORED);
+  expect((await checkIn()).status).toBe(200);
+  expect((await change("start", monitoredUserCookie)).status).toBe(303);
+  advance(WEEK - 60);
+  await scheduled();
+  const open = await env.DB.prepare(
+    "SELECT alert_sent_at FROM gap_state WHERE mac_id = ? AND departure_ended_at IS NULL"
+  ).bind(MAC_ID).first<{ alert_sent_at: number }>();
+  expect(open?.alert_sent_at).toBeTruthy();
+
+  // The check-in deletes the open Gap before it writes the Episode. Completion can revoke the
+  // Mac in that gap, and the Episode insert then matches no Mac, so neither side keeps the record.
+  let releaseCheckIn!: () => void;
+  const checkInWaiting = new Promise<void>((resolve) => { releaseCheckIn = resolve; });
+  let gapClosed!: () => void;
+  const gapCloseStarted = new Promise<void>((resolve) => { gapClosed = resolve; });
+  const deletedGaps = new WeakMap<D1PreparedStatement, D1PreparedStatement>();
+  const racingDb = new Proxy(env.DB, {
+    get(target, property) {
+      if (property === "prepare") {
+        return (sql: string) => {
+          const statement = target.prepare(sql);
+          if (!sql.includes("DELETE FROM gap_state") || !sql.includes("departure_ended_at IS NULL")) return statement;
+          return {
+            bind(...values: unknown[]) {
+              const bound = statement.bind(...values);
+              const wrapped = {
+                async run() {
+                  const result = await bound.run();
+                  gapClosed();
+                  await checkInWaiting;
+                  return result;
+                },
+              } as D1PreparedStatement;
+              deletedGaps.set(wrapped, bound);
+              return wrapped;
+            },
+          };
+        };
+      }
+      if (property === "batch") {
+        return async (statements: D1PreparedStatement[]) => {
+          const underlying = statements.map((statement) => deletedGaps.get(statement) ?? statement);
+          const result = await target.batch(underlying);
+          if (statements.some((statement) => deletedGaps.has(statement))) {
+            gapClosed();
+            await checkInWaiting;
+          }
+          return result;
+        };
+      }
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+
+  advance(60);
+  const closing = checkIn(MAC_ID, KEY, true, racingDb);
+  try {
+    await Promise.race([gapCloseStarted, closing]);
+    await scheduled();
+  } finally {
+    releaseCheckIn();
+  }
+  expect((await closing).status).toBe(200);
+  expect(await env.DB.prepare("SELECT id FROM macs WHERE id = ?").bind(MAC_ID).first()).toBeNull();
+  expect(await env.DB.prepare(
+    "SELECT COUNT(*) AS count FROM episodes WHERE account_id = 2 AND mac_id = ? AND signal = 'heartbeat_gap'"
+  ).bind(MAC_ID).first<number>("count")).toBe(1);
 });

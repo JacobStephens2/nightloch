@@ -17,7 +17,7 @@ import {
   recordLateSighting,
   recordSighting,
 } from "./episodes";
-import { deliverHeartbeatGapAlerts, explainGap, prepareGapRecord, prepareOpenHeartbeatGaps, recordGap, sendGapAlert, storeOfflinePeriods } from "./gaps";
+import { deliverHeartbeatGapAlerts, explainGap, prepareGapRecord, prepareOpenHeartbeatGaps, recordClosedGap, recordGap, sendGapAlert, storeOfflinePeriods } from "./gaps";
 import { recordHeartbeat } from "./heartbeats";
 import { Interval } from "./intervals";
 import { authenticateMac, Mac } from "./macs";
@@ -194,27 +194,27 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           .bind(mac.mac_id)
           .run();
 
-        const closedGap = existingGap?.alert_sent_at && (await env.DB.prepare(
-          "DELETE FROM gap_state WHERE mac_id = ? AND departure_ended_at IS NULL"
-        ).bind(mac.mac_id).run()).meta.changes === 1;
-        if (existingGap?.alert_sent_at && closedGap) {
+        if (existingGap?.alert_sent_at) {
           const gapStart = existingGap.gap_started_at ?? existingGap.alert_sent_at;
           const durationSec = Math.max(0, nowSec - gapStart);
           const explanation = await explainGap(env.DB, mac.mac_id, [gapStart, nowSec], []);
-          await recordGap(
+          const recorded = await recordClosedGap(
             env,
             mac,
             [gapStart, nowSec],
             "Heartbeats stopped without a sleep notice",
-            explanation
+            explanation,
+            "alerted"
           );
-          const reason = explanation.kind === "offline" ? ` ${explanation.detail}.` : "";
-          await sendGapAlert(
-            env,
-            mailSender,
-            mac.mac_name,
-            `Heartbeats resumed on ${payload.macName} after ${formatGapDuration(durationSec)}.${reason}`
-          );
+          if (recorded) {
+            const reason = explanation.kind === "offline" ? ` ${explanation.detail}.` : "";
+            await sendGapAlert(
+              env,
+              mailSender,
+              mac.mac_name,
+              `Heartbeats resumed on ${payload.macName} after ${formatGapDuration(durationSec)}.${reason}`
+            );
+          }
         }
 
         if (unconfirmedSince !== null) {
@@ -384,12 +384,19 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           .run();
 
         const openGap = await env.DB.prepare(
-          "DELETE FROM gap_state WHERE mac_id = ? AND departure_ended_at IS NULL RETURNING gap_started_at"
+          "SELECT gap_started_at FROM gap_state WHERE mac_id = ? AND departure_ended_at IS NULL"
         )
           .bind(mac.mac_id)
           .first<{ gap_started_at: number | null }>();
         if (openGap?.gap_started_at != null) {
-          await recordGap(env, mac, [openGap.gap_started_at, nowSec], "Heartbeats stopped, then Nightloch was uninstalled");
+          await recordClosedGap(
+            env, mac, [openGap.gap_started_at, nowSec],
+            "Heartbeats stopped, then Nightloch was uninstalled", undefined, "started"
+          );
+        } else if (openGap) {
+          await env.DB.prepare("DELETE FROM gap_state WHERE mac_id = ? AND departure_ended_at IS NULL")
+            .bind(mac.mac_id)
+            .run();
         }
 
         await sendAlertEmail(

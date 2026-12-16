@@ -17,7 +17,9 @@ export function prepareCoverage(
   db: D1Database,
   mac: Mac,
   intervals: Interval[],
-  bucket: CoverageBucket
+  bucket: CoverageBucket,
+  // Fixed predicate from the Gap recorder. It reuses ?1 (the Mac id) and is never caller input.
+  extraPredicate = ""
 ): D1PreparedStatement[] {
   const secondsByHour = new Map<number, number>();
   for (const [start, end] of intervals) {
@@ -34,7 +36,7 @@ export function prepareCoverage(
   return [db.prepare(
     `INSERT INTO coverage_rollups (mac_id, account_id, mac_name, hour_start, ${bucket})
      SELECT ?1, ?2, ?3, json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?4)
-     WHERE EXISTS (SELECT 1 FROM macs WHERE id = ?1)
+     WHERE EXISTS (SELECT 1 FROM macs WHERE id = ?1)${extraPredicate}
      ON CONFLICT(mac_id, hour_start) DO UPDATE SET
        ${bucket} = MIN(60, coverage_rollups.${bucket} + excluded.${bucket})`
   ).bind(mac.mac_id, mac.account_id, mac.mac_name, JSON.stringify(hours))];

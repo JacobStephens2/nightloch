@@ -90,22 +90,34 @@ export async function explainGap(
   };
 }
 
+/** Which open Gap row the Episode may consume. Departure completion closes that row in the same transaction as revocation. */
+export type OpenGapGuard = "alerted" | "started";
+
+function openGapPredicate(guard: OpenGapGuard | undefined): string {
+  if (!guard) return "";
+  const ready = guard === "alerted" ? "alert_sent_at IS NOT NULL" : "gap_started_at IS NOT NULL";
+  return ` AND EXISTS (SELECT 1 FROM gap_state WHERE mac_id = ?1 AND departure_ended_at IS NULL AND ${ready})`;
+}
+
 /**
  * Records a finished Heartbeat Gap as an Episode and in Coverage. Coverage waits for
  * the end because until then the Mac may still explain the silence.
+ * When `guard` is set, the write is a no-op once Departure has closed that Gap.
  */
 export function prepareGapRecord(
   env: Env,
   mac: Mac,
   gap: Interval,
   unexplainedDetail: string,
-  explanation: GapExplanation = { kind: "unexplained" }
+  explanation: GapExplanation = { kind: "unexplained" },
+  guard?: OpenGapGuard
 ): D1PreparedStatement[] {
   const explained = explanation.kind === "offline";
+  const openGap = openGapPredicate(guard);
   const episode = env.DB.prepare(
     `INSERT INTO episodes (mac_id, account_id, mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery, explained)
      SELECT ?1, ?2, ?3, 'heartbeat_gap', 'No Heartbeats', ?4, ?5, ?6, ?7, ?8, ?9
-     WHERE EXISTS (SELECT 1 FROM macs WHERE id = ?1)`
+     WHERE EXISTS (SELECT 1 FROM macs WHERE id = ?1)${openGap}`
   )
     .bind(
       mac.mac_id,
@@ -119,10 +131,33 @@ export function prepareGapRecord(
       explained ? 1 : 0
     );
   if (explained) {
-    return [episode, ...prepareCoverage(env.DB, mac, explanation.offline, "offline_minutes"),
-      ...prepareCoverage(env.DB, mac, explanation.asleep, "explained_sleep_minutes")];
+    return [episode, ...prepareCoverage(env.DB, mac, explanation.offline, "offline_minutes", openGap),
+      ...prepareCoverage(env.DB, mac, explanation.asleep, "explained_sleep_minutes", openGap)];
   }
-  return [episode, ...prepareCoverage(env.DB, mac, [gap], "unexplained_gap_minutes")];
+  return [episode, ...prepareCoverage(env.DB, mac, [gap], "unexplained_gap_minutes", openGap)];
+}
+
+/**
+ * Save the Episode and drop the open Gap in one transaction. Doing those as separate
+ * statements lets Departure completion revoke the Mac after the Gap is gone and before
+ * the Episode insert, which then matches no Mac, so the silence is recorded by neither.
+ */
+export async function recordClosedGap(
+  env: Env,
+  mac: Mac,
+  gap: Interval,
+  detail: string,
+  explanation: GapExplanation | undefined,
+  guard: OpenGapGuard
+): Promise<boolean> {
+  const ready = guard === "alerted" ? "alert_sent_at IS NOT NULL" : "gap_started_at IS NOT NULL";
+  const [episode] = await env.DB.batch([
+    ...prepareGapRecord(env, mac, gap, detail, explanation, guard),
+    env.DB.prepare(
+      `DELETE FROM gap_state WHERE mac_id = ? AND departure_ended_at IS NULL AND ${ready}`
+    ).bind(mac.mac_id),
+  ]);
+  return episode.meta.changes === 1;
 }
 
 export async function recordGap(
