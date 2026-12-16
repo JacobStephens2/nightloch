@@ -1,0 +1,122 @@
+import { deliveryFor } from "./delivery";
+import { EMAIL_DELIVERY_LEASE_SECONDS, MailSenderForAccount } from "./email";
+import { formatEastern } from "./time";
+import { Env } from "./types";
+
+const DEPARTURE_SECONDS = 7 * 86_400;
+// Leave room in the scheduled invocation for routine Alerts and Reports.
+const NOTICE_BATCH_SIZE = 2;
+
+interface DepartureNotice {
+  id: string;
+  account_id: number;
+  mac_label: string;
+  ends_at: number;
+  outcome: "cancelled" | "completed" | null;
+  start_notified: number;
+}
+
+export function departureEndTime(endsAt: number): string {
+  return formatEastern(endsAt, {
+    year: "numeric", month: "short", day: "numeric",
+    hour: "numeric", minute: "2-digit", timeZoneName: "short",
+  });
+}
+
+export async function startMacDeparture(
+  db: D1Database, accountId: number, macId: string, macLabel: string, nowSec: number
+): Promise<string | null> {
+  const id = crypto.randomUUID();
+  // Heartbeats can change the Dashboard label. Keep the notice on one line even for a legacy name.
+  const label = macLabel.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ");
+  const result = await db.prepare(
+    `INSERT INTO mac_departures (id, mac_id, account_id, mac_label, ends_at, notice_retry_at)
+     SELECT ?, id, account_id, ?, ?, ? FROM macs WHERE id = ? AND account_id = ?
+     ON CONFLICT (mac_id) WHERE outcome IS NULL DO NOTHING`
+  ).bind(id, label, nowSec + DEPARTURE_SECONDS, nowSec, macId, accountId).run();
+  return result.meta.changes === 1 ? id : null;
+}
+
+export async function cancelMacDeparture(
+  db: D1Database, accountId: number, macId: string, departureId: string, nowSec: number
+): Promise<boolean> {
+  const result = await db.prepare(
+    `UPDATE mac_departures SET outcome = 'cancelled', notice_retry_at = COALESCE(notice_retry_at, ?)
+     WHERE id = ? AND mac_id = ? AND account_id = ? AND outcome IS NULL
+       AND (start_notified = 0 OR ends_at > ?)`
+  ).bind(nowSec, departureId, macId, accountId, nowSec).run();
+  return result.meta.changes === 1;
+}
+
+export async function completeMacDepartures(env: Env, nowSec: number): Promise<void> {
+  const { DB: db } = env;
+  const ready = "outcome IS NULL AND start_notified = 1 AND ends_at <= ?";
+  const due = `SELECT mac_id FROM mac_departures WHERE ${ready}`;
+  // Close open Gaps into Episode history in the same transaction that revokes reporting.
+  // Retain the closed Gap for Coverage and any Alert that still needs to be sent.
+  await db.batch([
+    db.prepare(
+      `INSERT INTO episodes (mac_id, account_id, mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery, explained)
+       SELECT mac_id, account_id, mac_name, 'heartbeat_gap', 'No Heartbeats',
+              'Heartbeats stopped before the Mac completed its Departure', gap_started_at, ?, ?, ?, 0
+       FROM gap_state WHERE mac_id IN (${due}) AND gap_started_at IS NOT NULL AND departure_ended_at IS NULL`
+    ).bind(nowSec, nowSec, deliveryFor(env, "heartbeat_gap"), nowSec),
+    db.prepare(`UPDATE gap_state SET departure_ended_at = ? WHERE mac_id IN (${due})`).bind(nowSec, nowSec),
+    ...["uninstall_state", "monitor_states", "power_notices"].map((table) =>
+      db.prepare(`DELETE FROM ${table} WHERE mac_id IN (${due})`).bind(nowSec)
+    ),
+    db.prepare(`DELETE FROM macs WHERE id IN (${due})`).bind(nowSec),
+    db.prepare(
+      `UPDATE mac_departures SET outcome = 'completed', notice_retry_at = COALESCE(notice_retry_at, ?)
+       WHERE ${ready}`
+    ).bind(nowSec, nowSec),
+  ]);
+}
+
+export async function deliverDepartureNotices(
+  db: D1Database, mailSenderFor: MailSenderForAccount, nowSec: number, departureId?: string
+): Promise<void> {
+  const leasedUntil = nowSec + EMAIL_DELIVERY_LEASE_SECONDS;
+  const { results } = await db.prepare(
+    `UPDATE mac_departures SET notice_retry_at = ?1
+     WHERE id IN (
+       SELECT id FROM mac_departures WHERE notice_retry_at <= ?2 ${departureId === undefined ? "" : "AND id = ?3"}
+       ORDER BY notice_retry_at, id LIMIT ${NOTICE_BATCH_SIZE}
+     )
+     RETURNING id, account_id, mac_label, ends_at, outcome, start_notified`
+  ).bind(...(departureId === undefined ? [leasedUntil, nowSec] : [leasedUntil, nowSec, departureId])).all<DepartureNotice>();
+
+  for (const notice of results) {
+    const phase = notice.start_notified ? notice.outcome : "started";
+    // A failed start notice leaves the countdown pending. The successful attempt sets the date.
+    const endsAt = phase === "started" && notice.outcome === null ? nowSec + DEPARTURE_SECONDS : notice.ends_at;
+    const text = phase === "started"
+      ? `The Monitored User started a 7-day Departure for ${notice.mac_label}. ${notice.outcome === "cancelled"
+        ? "The Monitored User has since cancelled it."
+        : `Removal is scheduled for ${departureEndTime(endsAt)}. Heartbeats and Alerts continue during the Departure.`}`
+      : phase === "cancelled"
+        ? `The Monitored User cancelled the Departure for ${notice.mac_label}. The Mac remains on the Account.`
+        : `The Departure for ${notice.mac_label} completed. The Mac was removed from the Account and its signing key was revoked.`;
+    try {
+      const sent = await mailSenderFor(notice.account_id).notifyPartners("Nightloch: Mac Departure", text, {
+        idempotencyScope: `mac-departure/${notice.id}/${phase}`,
+      });
+      if (phase === "started" && !sent) continue;
+    } catch (err) {
+      console.error("could not send Mac Departure notice", err);
+      continue;
+    }
+
+    if (phase === "started") {
+      // A cancellation that arrived during delivery still needs its own notice.
+      await db.prepare(
+        `UPDATE mac_departures SET start_notified = 1, ends_at = ?,
+         notice_retry_at = CASE WHEN outcome IS NULL THEN NULL ELSE ? END
+         WHERE id = ? AND notice_retry_at = ?`
+      ).bind(endsAt, nowSec, notice.id, leasedUntil).run();
+    } else {
+      await db.prepare("DELETE FROM mac_departures WHERE id = ? AND notice_retry_at = ?")
+        .bind(notice.id, leasedUntil).run();
+    }
+  }
+}
