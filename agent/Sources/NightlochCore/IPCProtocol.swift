@@ -41,21 +41,3 @@ public struct UserAgentReport: Sendable, Equatable, Codable {
 public enum NightlochIPC {
     public static let defaultSocketPath = "/var/run/nightloch-agent.sock"
 }
-
-/// Which windows the user agent samples for protected video: ordinary on-screen
-/// windows of apps playing sound. Everything else is never captured.
-public enum ProtectedVideoSampling {
-    /// Smaller windows (badges, mini players) can't hold a film worth reporting.
-    public static let minimumSide = 200
-
-    public static func windowsToSample(windows: [WindowSnapshot], audioStates: [AudioStateSnapshot]) -> [WindowSnapshot] {
-        let playing = Set(audioStates.filter(\.isPlayingAudio).map(\.appPID))
-        return windows.filter { window in
-            window.isOnScreen
-                && window.layer == 0
-                && (window.width ?? 0) >= minimumSide
-                && (window.height ?? 0) >= minimumSide
-                && playing.contains(window.ownerPID)
-        }
-    }
-}

@@ -163,7 +163,7 @@ public final class MacOSProbe: SystemProbe, @unchecked Sendable {
             }
 
             // Only a Chrome-engine browser's helpers have a sub-type worth reading (#73).
-            let subType = BrowserDRMDetector.browserName(executablePath: exePath) != nil && procName.contains("Helper")
+            let subType = BrowserDRMDetector.shouldReadSubType(executablePath: exePath, name: procName)
                 ? readUtilitySubType(pid: pid)
                 : nil
             result.append(ProcessSnapshot(pid: pid, name: procName, executablePath: exePath, utilitySubType: subType))

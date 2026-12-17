@@ -90,6 +90,24 @@ final class ProtectedVideoPollTests: XCTestCase {
         XCTAssertTrue(found.isEmpty)
     }
 
+    func testAnotherWindowOfTheSameAppDoesNotHideTheFilm() {
+        let audio = [AudioStateSnapshot(pid: safariGraphicsPID, ownerName: "Safari Graphics and Media", isPlayingAudio: true, responsiblePID: safariPID)]
+        for darkness in [
+            [WindowDarkness(pid: safariPID, ownerName: "Safari", darkFraction: 0.95), WindowDarkness(pid: safariPID, ownerName: "Safari", darkFraction: 0.05)],
+            [WindowDarkness(pid: safariPID, ownerName: "Safari", darkFraction: 0.05), WindowDarkness(pid: safariPID, ownerName: "Safari", darkFraction: 0.95)],
+        ] {
+            XCTAssertEqual(protectedVideoAfterTenSeconds(darkness: darkness, audio: audio).map(\.subject), ["Safari"])
+        }
+    }
+
+    func testOrdinaryDarkWindowWithSoundReportsNothing() {
+        let found = protectedVideoAfterTenSeconds(
+            darkness: [WindowDarkness(pid: safariPID, ownerName: "Safari", darkFraction: 0.1)],
+            audio: [AudioStateSnapshot(pid: safariGraphicsPID, ownerName: "Safari Graphics and Media", isPlayingAudio: true, responsiblePID: safariPID)]
+        )
+        XCTAssertTrue(found.isEmpty)
+    }
+
     func testHeartbeatKeepsReportingWhileTheVideoPlays() throws {
         let engine = engine()
         let darkness = [WindowDarkness(pid: safariPID, ownerName: "Safari", darkFraction: 0.95)]

@@ -5,13 +5,18 @@ import Foundation
 /// the content decryption module; it exits soon after the tab closes. Only browsers
 /// count: Spotify and other Chrome-engine apps run the same helper for music.
 public enum BrowserDRMDetector {
-    public static let drmSubTypes: Set<String> = ["media.mojom.CdmServiceBroker", "media.mojom.CdmService"]
+    public static let drmSubTypes: Set<String> = ["media.mojom.CdmServiceBroker"]
 
     /// Browsers built on Chrome, by app bundle name.
     public static let browsers: Set<String> = [
         "Google Chrome", "Google Chrome Beta", "Google Chrome Dev", "Google Chrome Canary",
-        "Microsoft Edge", "Brave Browser", "Arc", "Chromium", "Vivaldi", "Opera",
+        "Microsoft Edge", "Brave Browser", "Arc", "Chromium",
     ]
+
+    /// Whether a process's arguments are worth reading: only a browser's helpers.
+    public static func shouldReadSubType(executablePath: String?, name: String) -> Bool {
+        name.contains("Helper") && browserName(executablePath: executablePath) != nil
+    }
 
     public static func detect(processes: [ProcessSnapshot], timestamp: Date, macName: String) -> [DetectionPayload] {
         let names = Set(processes.compactMap { process -> String? in

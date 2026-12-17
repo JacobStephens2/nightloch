@@ -107,23 +107,6 @@ public struct PowerEvent: Sendable, Equatable, Codable {
     }
 }
 
-/// Ephemeral in-memory frame sample (explicitly NOT Codable so pixels can never leave the Mac).
-public struct FrameSample: Sendable, Equatable {
-    public let pid: Int32
-    public let ownerName: String
-    public let width: Int
-    public let height: Int
-    public let lumaBytes: [UInt8]
-
-    public init(pid: Int32, ownerName: String, width: Int, height: Int, lumaBytes: [UInt8]) {
-        self.pid = pid
-        self.ownerName = ownerName
-        self.width = width
-        self.height = height
-        self.lumaBytes = lumaBytes
-    }
-}
-
 /// How much of one sampled window was near-black. The pixels it came from never leave
 /// the user agent: only this fraction is sent to nightlochd.
 public struct WindowDarkness: Sendable, Equatable, Codable {

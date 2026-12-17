@@ -76,6 +76,23 @@ final class BrowserDRMDetectorTests: XCTestCase {
         XCTAssertFalse(body.contains("Cdm"))
     }
 
+    func testHeartbeatStopsListingTheBrowserOnceTheHelperExits() throws {
+        let engine = AgentEngine(secretKey: "nightloch-test-secret-key", startedAt: t0)
+        _ = poll(engine, at: 0, [helper(6656, app: "Google Chrome", subType: drm)])
+
+        let afterTabClosed = SystemSnapshot(
+            timestamp: t0.addingTimeInterval(60),
+            macName: "MacBook-Pro",
+            hardwareSerial: "C02NIGHTLOCH1",
+            uptimeSeconds: 1060,
+            processes: [helper(10, app: "Google Chrome", subType: "audio.mojom.AudioService")],
+            monitors: MonitorSnapshot(everAccountableRunning: true, sipEnabled: true, userAgentReachable: true, nightlochScreenRecordingGranted: true)
+        )
+        let heartbeat = try engine.buildHeartbeat(snapshot: afterTabClosed)
+        let decoded = try CanonicalJSON.decode(HeartbeatPayload.self, from: heartbeat.body)
+        XCTAssertFalse(decoded.activeDetections.contains { $0.signal == .protectedVideo })
+    }
+
     func testSameBrowserFromBothChecksIsOneDetection() {
         let engine = AgentEngine(
             secretKey: "nightloch-test-secret-key",
