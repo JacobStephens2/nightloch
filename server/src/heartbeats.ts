@@ -13,14 +13,32 @@ export const LATEST_HEARTBEATS_CTE = `WITH latest AS (
   )
 )`;
 
+export interface MacVersionChange {
+  mac_id: string;
+  mac_name: string;
+  previous_version: string;
+  new_version: string;
+  reported_at_ms: number;
+}
+
+export async function macVersionChanges(db: D1Database, accountId: number): Promise<MacVersionChange[]> {
+  const { results } = await db.prepare(
+    `SELECT mac_id, mac_name, previous_version, new_version, reported_at_ms FROM mac_version_changes
+     WHERE account_id = ? AND previous_version IS NOT NULL
+     ORDER BY reported_at_ms DESC, heartbeat_id DESC`
+  ).bind(accountId).all<MacVersionChange>();
+  return results;
+}
+
 /** Keep the first and latest Heartbeat facts after raw history ages out. */
-export async function recordHeartbeat(db: D1Database, mac: Mac, payload: HeartbeatPayload, nowSec: number): Promise<void> {
+export async function recordHeartbeat(db: D1Database, mac: Mac, payload: HeartbeatPayload, receivedAtMs: number): Promise<void> {
+  const nowSec = Math.floor(receivedAtMs / 1000);
   const version = typeof payload.agentVersion === "string" && valid(payload.agentVersion) ? payload.agentVersion : null;
   await db.batch([
     db.prepare(
       `INSERT INTO heartbeats
-       (mac_id, account_id, mac_name, serial, uptime_seconds, received_at, monitors_json, relay_list_version, active_detections_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       (mac_id, account_id, mac_name, serial, uptime_seconds, received_at, received_at_ms, monitors_json, relay_list_version, active_detections_json, agent_version)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).bind(
       mac.mac_id,
       mac.account_id,
@@ -28,20 +46,25 @@ export async function recordHeartbeat(db: D1Database, mac: Mac, payload: Heartbe
       payload.serial,
       payload.uptimeSeconds,
       nowSec,
+      receivedAtMs,
       JSON.stringify(payload.monitors),
       payload.relayListVersion ?? null,
-      JSON.stringify(payload.activeDetections ?? [])
+      JSON.stringify(payload.activeDetections ?? []),
+      version
     ),
     db.prepare(
       `WITH incoming AS (
-         SELECT id, last_heartbeat_at IS NULL OR last_heartbeat_at <= ?1 AS is_latest FROM macs WHERE id = ?4
+         SELECT id, (last_heartbeat_at IS NULL OR last_heartbeat_at < ?1
+           OR (last_heartbeat_at = ?1 AND COALESCE(last_heartbeat_at_ms, ?5) <= ?5)) AS is_latest
+         FROM macs WHERE id = ?4
        )
        UPDATE macs SET
          first_reported_at = CASE WHEN added_at IS NULL THEN MIN(COALESCE(first_reported_at, ?1), ?1) ELSE first_reported_at END,
          last_heartbeat_at = CASE WHEN incoming.is_latest THEN ?1 ELSE last_heartbeat_at END,
+         last_heartbeat_at_ms = CASE WHEN incoming.is_latest THEN ?5 ELSE last_heartbeat_at_ms END,
          last_heartbeat_mac_name = CASE WHEN incoming.is_latest THEN ?2 ELSE last_heartbeat_mac_name END,
          agent_version = CASE WHEN incoming.is_latest THEN ?3 ELSE agent_version END
        FROM incoming WHERE macs.id = incoming.id`
-    ).bind(nowSec, mac.mac_name, version, mac.mac_id),
+    ).bind(nowSec, mac.mac_name, version, mac.mac_id, receivedAtMs),
   ]);
 }
