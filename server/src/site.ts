@@ -210,7 +210,7 @@ function homePage(latestVersion: string | null): Response {
   </figure>
   <div class="grid four">
     <div class="card"><h3>Tor</h3><p>Tor running on the Mac, or connections to Tor relays.</p></div>
-    <div class="card"><h3>Hidden from screen capture</h3><p>Windows that opt out of screenshots, and copy-protected video.</p></div>
+    <div class="card"><h3>Hidden from screen capture</h3><p>Windows that opt out of screenshots, and copy-protected video such as a streaming film. Video shows on the dashboard rather than in an email.</p></div>
     <div class="card"><h3>Monitors that stop</h3><p>Your screenshot accountability app stopping or losing its Screen Recording permission, and System Integrity Protection being turned off.</p></div>
     <div class="card"><h3>Silence</h3><p>Nightloch going quiet, told apart from sleep, shutdown and lost Wi-Fi. Uninstalls and setting changes are reported too.</p></div>
   </div>
@@ -262,13 +262,22 @@ function homePage(latestVersion: string | null): Response {
   <div class="grid">
     <div class="card"><h3>Never sees your screen</h3><p>Partners get the facts of an event: what, when, and which app. Never a screenshot.</p></div>
     <div class="card"><h3>Never blocks</h3><p>It only observes and reports, so there's nothing to defeat and no false sense of safety.</p></div>
-    <div class="card"><h3>Nothing hidden</h3><p>The code is public, so your partners can check exactly what Nightloch does and doesn't do.</p></div>
+    <div class="card"><h3>Nothing hidden</h3><p>The code is public, each installer is signed and built from it, and your partners see every update. They can check exactly what Nightloch does and doesn't do.</p></div>
+  </div>
+</div></section>
+
+<section id="start"><div class="wrap steps">
+  <h2>Getting started</h2>
+  <div class="grid">
+    <div class="card"><h3>Request access</h3><p>The person who runs Nightloch replies personally and sets up your account.</p></div>
+    <div class="card"><h3>Invite a partner</h3><p>From your dashboard, invite someone you trust. Once they accept, you can add your Mac.</p></div>
+    <div class="card"><h3>Install on your Mac</h3><p>Download the signed installer and enter the enrollment code from your dashboard. Your partners are told when a Mac is added.</p></div>
   </div>
 </div></section>
 
 <section id="request"><div class="wrap">
   <h2>Request access</h2>
-  <p class="lead">Nightloch is early and runs on macOS. If you'd like to use it, or be someone's partner on it, say hello.</p>
+  <p class="lead">Nightloch is early and runs on macOS 14.2 or later. If you'd like to use it, or be someone's partner on it, say hello.</p>
   ${requestForm()}
 </div></section>`
   );
