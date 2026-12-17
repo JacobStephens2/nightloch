@@ -2,7 +2,7 @@ import Foundation
 
 public final class AgentEngine: @unchecked Sendable {
     /// Match this to the version tag when building a signed release (ADR 0007).
-    public static let releaseVersion = "0.1.0"
+    public static let releaseVersion = "0.2.0"
 
     private let agentVersion: String
     private let secretKey: String

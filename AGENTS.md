@@ -14,6 +14,10 @@ Work on this repo strengthens accountability. That puts it on the permitted side
 
 Tickets labelled only `ready-for-agent` can be completed headless on a Mac: code plus seam tests, no `sudo`, no System Settings prompts. Tickets also labelled `ready-for-human` have a **Human verification** section (install with `sudo`, permission grants, real-email or real-app checks). Finish the agent-verifiable criteria, then leave the human ones unticked for an interactive session. Don't attempt them headless.
 
+### Server tests
+
+Server tests go through the Worker: requests in, responses and sent emails out. The one exception is data lifecycle, meaning that a Departure physically deletes rows and that service-wide records survive where promised. Those checks may read D1 directly, because no public route should expose that data (#71).
+
 ### Cloudflare
 
 Run Wrangler through `scripts/wrangler`, never bare `wrangler`. It unsets the shell's `CLOUDFLARE_API_TOKEN`, which belongs to other tools and can't reach Workers or D1, so the `wrangler login` OAuth session is used. `server/package.json` scripts should call it too. The one exception is the Deploy workflow (`.github/workflows/deploy.yml`), which runs on GitHub with its own scoped token from the `CLOUDFLARE_DEPLOY_TOKEN` secret.
