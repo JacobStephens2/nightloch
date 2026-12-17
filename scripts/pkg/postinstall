@@ -19,7 +19,7 @@ if [[ -z "$console_user" || "$console_user" == root || "$console_user" == loginw
   echo "Nightloch needs someone logged in at this Mac to finish setup. Log in, then run the installer again." >&2
   exit 1
 fi
-console_uid="$(id -u "$console_user")"
+console_uid="$(id -u "$console_user")" || { echo "Could not look up the logged-in user ${console_user}." >&2; exit 1; }
 
 # as_user <command...>: run in the logged-in person's session, where dialogs and System Settings appear.
 as_user() { launchctl asuser "$console_uid" sudo -u "$console_user" "$@"; }
@@ -51,13 +51,14 @@ enroll() {
   return 1
 }
 
-if [[ -s "$SECRET_FILE" ]]; then
+# The same test prepare_credentials uses for "already enrolled".
+if [[ -f "$SECRET_FILE" ]] && grep -q '[^[:space:]]' "$SECRET_FILE"; then
   prepare_credentials "$SECRET_FILE" "$SERVER_URL" </dev/null || exit 1
 else
   enroll || exit 1
 fi
 
-install_services "$BIN_DIR" "$SECRET_FILE" "$SERVER_URL" "" "$console_user" || exit 1
+install_services "$BIN_DIR" "$SECRET_FILE" "$SERVER_URL" "$(watchdog_url_in_place)" "$console_user" || exit 1
 
 # Permissions can only be granted by the person at the Mac, in System Settings.
 if tell_user "Nightloch is running. One permission is left: Screen Recording, so it can notice video that screen capture can't see. It never keeps or sends what's on screen.

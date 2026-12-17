@@ -12,7 +12,7 @@ SECRET_FILE="${SECRET_DIR}/hmac.key"
 TARGET_USER="${SUDO_USER:-$USER}"
 
 SERVER_URL="${NIGHTLOCH_SERVER_URL:-https://app.nightloch.com}"
-WATCHDOG_URL="${NIGHTLOCH_WATCHDOG_URL:-}"
+WATCHDOG_URL="${NIGHTLOCH_WATCHDOG_URL:-$(watchdog_url_in_place)}"
 
 if [[ $EUID -ne 0 ]]; then
   echo "Run with sudo: sudo $0" >&2

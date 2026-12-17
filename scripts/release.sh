@@ -22,6 +22,7 @@ json_field() { FIELD="$1" perl -MJSON::PP -0777 -ne 'my $j = eval { decode_json(
 version="${1:-}"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || stop "Usage: $0 <version>, for example $0 0.2.0"
 source_version="$(sed -nE 's/.*static let releaseVersion = "([^"]+)".*/\1/p' "${REPO_ROOT}/agent/Sources/NightlochCore/AgentEngine.swift")"
+[[ -n "$source_version" ]] || stop "Could not read AgentEngine.releaseVersion from agent/Sources/NightlochCore/AgentEngine.swift."
 [[ "$version" == "$source_version" ]] ||
   stop "AgentEngine.releaseVersion is ${source_version}. Set it to ${version} and merge that first, so the Mac reports the version it was released as."
 tag="v${version}"
@@ -37,11 +38,11 @@ if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
 fi
 
 identity() {
-  security find-identity -v -p basic | sed -nE "s/.*\"(Developer ID $1: .*\(${TEAM_ID}\))\".*/\1/p" | head -n 1
+  { security find-identity -v -p basic 2>/dev/null || true; } | sed -nE "s/.*\"(Developer ID $1: .*\(${TEAM_ID}\))\".*/\1/p" | head -n 1
 }
 app_identity="$(identity Application)"
 installer_identity="$(identity Installer)"
-[[ -n "$app_identity" ]] || stop "Signing failed: no Developer ID Application certificate for team ${TEAM_ID} in the keychain."
+[[ -n "$app_identity" ]] || stop "Signing failed: no Developer ID Application certificate for team ${TEAM_ID} in the keychain (is it unlocked?)."
 [[ -n "$installer_identity" ]] || stop "Signing failed: no Developer ID Installer certificate for team ${TEAM_ID} in the keychain."
 
 work="$(mktemp -d)"

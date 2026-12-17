@@ -4,6 +4,13 @@
 
 DAEMON_PLIST="/Library/LaunchDaemons/com.nightloch.daemon.plist"
 
+# watchdog_url_in_place: the Watchdog URL the installed LaunchDaemon already uses, if any,
+# so reinstalling never silently switches a Partner's Watchdog off.
+watchdog_url_in_place() {
+  [[ -f "$DAEMON_PLIST" ]] || return 0
+  /usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:NIGHTLOCH_WATCHDOG_URL" "$DAEMON_PLIST" 2>/dev/null || true
+}
+
 # install_services <bin_dir> <secret_file> <server_url> <watchdog_url> <target_user>
 # Writes the LaunchDaemon and the target user's LaunchAgent, then (re)starts both.
 install_services() {
@@ -14,7 +21,7 @@ install_services() {
   agent_plist="${target_home}/Library/LaunchAgents/com.nightloch.agent.plist"
 
   echo "==> Installing LaunchDaemon (${daemon_plist})..."
-  cat > "$daemon_plist" <<PLIST
+  cat > "$daemon_plist" <<PLIST || return 1
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -45,12 +52,11 @@ install_services() {
 </dict>
 </plist>
 PLIST
-  chown root:wheel "$daemon_plist"
-  chmod 0644 "$daemon_plist"
+  chown root:wheel "$daemon_plist" && chmod 0644 "$daemon_plist" || return 1
 
   echo "==> Installing LaunchAgent (${agent_plist})..."
-  mkdir -p "${target_home}/Library/LaunchAgents"
-  cat > "$agent_plist" <<PLIST
+  mkdir -p "${target_home}/Library/LaunchAgents" || return 1
+  cat > "$agent_plist" <<PLIST || return 1
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -72,8 +78,7 @@ PLIST
 </dict>
 </plist>
 PLIST
-  chown "${target_user}:staff" "$agent_plist"
-  chmod 0644 "$agent_plist"
+  chown "${target_user}:staff" "$agent_plist" && chmod 0644 "$agent_plist" || return 1
 
   echo "==> Loading launchd jobs..."
   # Try both jobs even if the first fails: each reports on its own.
