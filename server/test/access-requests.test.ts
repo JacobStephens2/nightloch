@@ -129,6 +129,47 @@ it("approves an Access Request once and opens the new Monitored User's empty Das
   expect((await fetch("/dashboard", undefined, cookie)).headers.get("Location")).toBe("/login");
 });
 
+it("lets a newly approved Account invite its first Partner and requires acceptance before issuing an Enrollment Code", async () => {
+  const { fetch, openLink, sent, signIn } = setup();
+  const email = "robin@example.org";
+  const invitee = "alex@example.org";
+  expect((await fetch("https://nightloch.com/request-access", { name: "Robin", email })).status).toBe(200);
+  const operator = await signIn(OPERATOR, "/operator/login");
+  const id = approvalId(await (await fetch(REQUESTS, undefined, operator)).text());
+  expect((await fetch(REQUESTS, { id }, operator)).status).toBe(303);
+  const signedIn = await openLink(sent.at(-1)!);
+  expect(signedIn.status).toBe(303);
+  const dashboard = signedIn.headers.get("Location")!;
+  const cookie = signedIn.headers.get("Set-Cookie")!.split(";")[0];
+  const enrollmentCode = () => fetch(`${dashboard}/enrollment-code`, {}, cookie);
+  expect((await enrollmentCode()).status).toBe(400);
+
+  const invitationStart = sent.length;
+  expect((await fetch(`${dashboard}/invite`, { name: "Alex", email: invitee }, cookie)).status).toBe(303);
+  const invitations = sent.slice(invitationStart);
+  expect(invitations.map(({ to, cc }) => ({ to, cc }))).toEqual([{ to: [invitee], cc: [] }]);
+  const token = invitations[0].text.match(/\/invite\?token=([a-f0-9]{64})/)?.[1];
+  expect(token).toBeDefined();
+  expect((await fetch(`/invite?token=${token}`)).status).toBe(200);
+  expect((await enrollmentCode()).status).toBe(400);
+
+  expect((await fetch("/invite", { token: token! })).status).toBe(303);
+  expect(sent.slice(invitationStart + 1)).toMatchObject([
+    { to: [invitee], cc: [email], subject: "Nightloch: Alex is now a Partner" },
+  ]);
+  const code = await enrollmentCode();
+  expect(code.status).toBe(200);
+  expect(await code.text()).toMatch(/<pre>[a-f0-9]{64}<\/pre>/);
+
+  const nextStart = sent.length;
+  const nextInvitee = "sam@example.org";
+  expect((await fetch(`${dashboard}/invite`, { name: "Sam", email: nextInvitee }, cookie)).status).toBe(303);
+  expect(sent.slice(nextStart)).toMatchObject([
+    { to: [invitee], cc: [email], subject: "Nightloch: Sam was invited as a Partner" },
+    { to: [nextInvitee], cc: [], subject: "You're invited to be a Nightloch Partner" },
+  ]);
+});
+
 it("retries a failed approval email without creating another Account", async () => {
   const { fetch, failNextEmail, sent, signIn } = setup();
   const email = "robin@example.org";

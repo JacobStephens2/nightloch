@@ -46,13 +46,13 @@ async function inviteRefusal(env: Env, accountId: number, monitored: string, nam
       ? "That address already belongs to a Partner."
       : "That address belongs to a removed Partner. Bringing them back takes a change to the database.";
   }
-  if (!results.some((p) => p.active)) return "There's no active Partner to tell about the invitation.";
+  if (results.length > 0 && !results.some((p) => p.active)) return "There's no active Partner to tell about the invitation.";
   return null;
 }
 
 /**
  * The Monitored User invites someone to become a Partner. Nobody is added until the
- * invitee accepts, and the Partners are told before the invitee is emailed (ADR 0005).
+ * invitee accepts, and any existing Partners are told before the invitee is emailed (ADR 0005).
  */
 export async function handleInvite(request: Request, env: Env, viewer: DashboardViewer, deps: AuthDeps): Promise<Response> {
   const { accountId, monitoredUserEmail: monitored } = viewer;
@@ -172,7 +172,10 @@ export async function handleAcceptInvitation(request: Request, env: Env, deps: A
       const inserted = await env.DB.prepare(
         `INSERT INTO partners (account_id, name, email, is_primary, active)
          SELECT id, ?2, ?3, 0, 1 FROM accounts WHERE id = ?1
-           AND EXISTS (SELECT 1 FROM partners WHERE account_id = ?1 AND active = 1)
+           AND (
+             NOT EXISTS (SELECT 1 FROM partners WHERE account_id = ?1)
+             OR EXISTS (SELECT 1 FROM partners WHERE account_id = ?1 AND active = 1)
+           )
            AND NOT EXISTS (
              SELECT 1 FROM partners WHERE account_id = ?1 AND active = 1
                AND email NOT IN (SELECT value FROM json_each(?4))
