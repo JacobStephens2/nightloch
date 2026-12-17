@@ -51,13 +51,8 @@ function setup(deliver?: (message: EmailMessage) => Promise<void>) {
   const dashboard = (cookie: string, path = DASHBOARD) => request(path, { headers: { Cookie: cookie } });
   const change = (action: string, cookie?: string, macId = MAC_ID, path = DEPARTURE, departureId = "") =>
     post(path, { action, macId, departureId }, cookie);
-  async function checkIn(macId: string | null = MAC_ID, key = KEY, running = true, database?: D1Database) {
-    const sec = now / 1000;
-    const body = JSON.stringify({
-      ...heartbeat, macName: MAC_NAME, timestamp: new Date(now).toISOString(),
-      monitors: { ...heartbeat.monitors, everAccountableRunning: running },
-    });
-    return request("/v1/heartbeat", {
+  async function signedPost(path: string, body: string, macId: string | null, key: string, sec = now / 1000, database?: D1Database) {
+    return request(path, {
       method: "POST",
       headers: {
         ...(macId === null ? {} : { "X-Nightloch-Mac-Id": macId }),
@@ -67,10 +62,20 @@ function setup(deliver?: (message: EmailMessage) => Promise<void>) {
       body,
     }, database);
   }
+  function checkKey(macId: string | null = MAC_ID, key = KEY, sec = now / 1000) {
+    return signedPost("/v1/check-key", '{"kind":"key-check"}', macId, key, sec);
+  }
+  async function checkIn(macId: string | null = MAC_ID, key = KEY, running = true, database?: D1Database) {
+    const body = JSON.stringify({
+      ...heartbeat, macName: MAC_NAME, timestamp: new Date(now).toISOString(),
+      monitors: { ...heartbeat.monitors, everAccountableRunning: running },
+    });
+    return signedPost("/v1/heartbeat", body, macId, key, now / 1000, database);
+  }
   const advance = (seconds: number) => { now += seconds * 1000; };
   const scheduled = () => worker.scheduled({ cron: "* * * * *" } as ScheduledController, env);
   const notices = () => sent.filter((message) => message.subject === SUBJECT);
-  return { advance, change, checkIn, dashboard, notices, post, request, scheduled, sent, signIn };
+  return { advance, change, checkIn, checkKey, dashboard, notices, post, request, scheduled, sent, signIn };
 }
 
 beforeAll(async () => {
@@ -208,6 +213,45 @@ it("refuses the existing Mac's legacy key after its Departure", async () => {
   expect((await checkIn(null, env.HMAC_SECRET)).status).toBe(401);
   expect((await checkIn()).status).toBe(200);
   expect(notices().map((message) => message.to)).toEqual([["pat@example.com"], ["pat@example.com"]]);
+});
+
+it("checks active, unknown and revoked keys without recording a Heartbeat or notifying Partners", async () => {
+  const { advance, change, checkKey, dashboard, request, scheduled, sent, signIn } = setup();
+  const monitoredUser = await signIn(MONITORED);
+
+  for (const response of [await checkKey(), await checkKey(null, env.HMAC_SECRET)]) {
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ accepted: true });
+  }
+  for (const response of [await checkKey("unknown-mac"), await checkKey(MAC_ID, "wrong-key")]) {
+    expect(response.status).toBe(401);
+    expect(await response.json()).toEqual({ accepted: false });
+  }
+  const stale = await checkKey(MAC_ID, KEY, NOW / 1000 - 301);
+  expect(stale.status).toBe(401);
+  expect(await stale.json()).not.toHaveProperty("accepted");
+  for (const headers of [undefined, { "X-Nightloch-Mac-Id": "unknown-mac" }]) {
+    const unsigned = await request("/v1/check-key", { method: "POST", body: '{"kind":"key-check"}', headers });
+    expect(unsigned.status).toBe(401);
+    expect(await unsigned.json()).not.toHaveProperty("accepted");
+  }
+  expect(await (await dashboard(monitoredUser)).text()).toContain("No Heartbeats yet.");
+  expect(sent).toHaveLength(0);
+
+  expect((await change("start", monitoredUser)).status).toBe(303);
+  expect((await checkKey()).status).toBe(200);
+  advance(WEEK);
+  await scheduled();
+  const revoked = await checkKey();
+  expect(revoked.status).toBe(401);
+  expect(await revoked.json()).toEqual({ accepted: false });
+});
+
+it("gives no key decision for a stale check from a synthetic unknown Mac", async () => {
+  const { checkKey } = setup();
+  const stale = await checkKey("unknown-mac", KEY, NOW / 1000 - 301);
+  expect(stale.status).toBe(401);
+  expect(await stale.json()).not.toHaveProperty("accepted");
 });
 
 it("retries failed notices in order and keeps concurrent requests from starting the same Departure twice", async () => {

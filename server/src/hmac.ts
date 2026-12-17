@@ -36,33 +36,36 @@ function timingSafeEqualHex(a: string, b: string): boolean {
   return diff === 0;
 }
 
-export async function verifySignedRequest(
-  request: Request,
-  rawBody: string,
-  secret: string,
-  nowSec: number,
-  macId: string | null
-): Promise<{ ok: true; timestampSec: number } | { ok: false; reason: string }> {
+export function readSignatureHeaders(request: Request, nowSec: number) {
   const tsHeader = request.headers.get("X-Nightloch-Timestamp");
-  const sigHeader = request.headers.get("X-Nightloch-Signature");
+  const signature = request.headers.get("X-Nightloch-Signature")?.trim();
 
-  if (!tsHeader || !sigHeader) {
-    return { ok: false, reason: "Missing signature headers" };
+  if (!tsHeader || !signature) {
+    return { ok: false as const, reason: "Missing signature headers" };
   }
 
   if (!/^\d+$/.test(tsHeader.trim())) {
-    return { ok: false, reason: "Invalid timestamp header" };
+    return { ok: false as const, reason: "Invalid timestamp header" };
   }
 
   const timestampSec = Number.parseInt(tsHeader.trim(), 10);
   if (Math.abs(nowSec - timestampSec) > HMAC_MAX_SKEW_SECONDS) {
-    return { ok: false, reason: "Stale or future timestamp" };
+    return { ok: false as const, reason: "Stale or future timestamp" };
   }
 
-  const expected = await signPayload(secret, timestampSec, rawBody, macId);
-  if (!timingSafeEqualHex(sigHeader, expected)) {
-    return { ok: false, reason: "Invalid signature" };
+  if (!/^[0-9a-f]{64}$/i.test(signature)) {
+    return { ok: false as const, reason: "Invalid signature" };
   }
 
-  return { ok: true, timestampSec };
+  return { ok: true as const, timestampSec, signature };
+}
+
+export async function verifySignedRequest(
+  headers: { timestampSec: number; signature: string },
+  rawBody: string,
+  secret: string,
+  macId: string | null
+): Promise<boolean> {
+  const expected = await signPayload(secret, headers.timestampSec, rawBody, macId);
+  return timingSafeEqualHex(headers.signature, expected);
 }
