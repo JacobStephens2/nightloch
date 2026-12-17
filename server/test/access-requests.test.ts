@@ -259,7 +259,7 @@ it("keeps Access Request details out of a Partner's Email History even when the 
   for (const value of Object.values(fields)) expect(history).not.toContain(value);
 });
 
-it("notifies the first Partner before delivering an Invitation created as they join", async () => {
+async function sendInvitationWhileFirstPartnerJoins(name: string, email: string) {
   let joinBeforeSave: (() => Promise<Response>) | undefined;
   let accepted: Response | undefined;
   // Pause the real D1 batch to order the concurrent Worker requests deterministically.
@@ -288,17 +288,34 @@ it("notifies the first Partner before delivering an Invitation created as they j
   const dashboard = signedIn.headers.get("Location")!;
   const cookie = signedIn.headers.get("Set-Cookie")!.split(";")[0];
   const alex = "alex@example.org";
-  const sam = "sam@example.org";
   expect((await fetch(dashboard + "/invite", { name: "Alex", email: alex }, cookie)).status).toBe(303);
   const token = sent.at(-1)!.text.match(/\/invite\?token=([a-f0-9]{64})/)![1];
 
   joinBeforeSave = () => fetch("/invite", { token });
   const nextStart = sent.length;
-  expect((await fetch(dashboard + "/invite", { name: "Sam", email: sam }, cookie)).status).toBe(303);
+  const response = await fetch(dashboard + "/invite", { name, email }, cookie);
   expect(accepted?.status).toBe(303);
-  expect(sent.slice(nextStart)).toMatchObject([
-    { to: [alex], subject: "Nightloch: Alex is now a Partner" },
-    { to: [alex], subject: "Nightloch: Sam was invited as a Partner" },
-    { to: [sam], subject: "You're invited to be a Nightloch Partner" },
+  return { response, messages: sent.slice(nextStart) };
+}
+
+it("notifies the first Partner before delivering an Invitation created as they join", async () => {
+  const { response, messages } = await sendInvitationWhileFirstPartnerJoins("Sam", "sam@example.org");
+  expect(response.status).toBe(303);
+  expect(messages).toMatchObject([
+    { to: ["alex@example.org"], subject: "Nightloch: Alex is now a Partner" },
+    { to: ["alex@example.org"], subject: "Nightloch: Sam was invited as a Partner" },
+    { to: ["sam@example.org"], subject: "You're invited to be a Nightloch Partner" },
   ]);
+});
+
+it("refuses a resend when the original invitee joins before it is saved", async () => {
+  const { response, messages } = await sendInvitationWhileFirstPartnerJoins("Alex", "alex@example.org");
+  expect(messages.map(({ subject }) => subject)).toEqual(["Nightloch: Alex is now a Partner"]);
+  expect(response.status).toBe(400);
+});
+
+it("refuses an address alias when the original invitee joins before it is saved", async () => {
+  const { response, messages } = await sendInvitationWhileFirstPartnerJoins("Alex", "alex+tag@example.org");
+  expect(messages.map(({ subject }) => subject)).toEqual(["Nightloch: Alex is now a Partner"]);
+  expect(response.status).toBe(400);
 });
