@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Test the installer's credential setup with a fake enrollment endpoint and no sudo.
+# Test the installer's credential setup with a fake server and no sudo.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 source ./enrollment.sh
@@ -9,6 +9,7 @@ trap 'rm -rf "$work"' EXIT
 key="$work/nightloch/hmac.key"
 server_url="https://nightloch.example"
 expected_enrollment_url="$server_url/v1/enroll"
+expected_key_check_url="$server_url/v1/check-key"
 mac_id="0739c70d-c0aa-47b6-883c-1902699c0832"
 signing_key="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 rejection='Enrollment Code unavailable. Check the code and make sure your Account has an active Partner.'
@@ -16,7 +17,45 @@ export EXPECTED_MAC_NAME='Workshop "Demo" Mac'
 
 chown() { :; }
 scutil() { printf '%s\n' "$EXPECTED_MAC_NAME"; }
+date() { printf '1797516000\n'; }
+
+fake_key_check() {
+  local headers=() mac_header='' signature
+  printf 'key check\n' >> "$work/requests"
+  while [[ $# -gt 0 ]]; do
+    if [[ "$1" == --header ]]; then
+      headers+=("$2")
+      shift
+    fi
+    shift
+  done
+  if [[ "$(<"$key")" == *existing-operator-key* ]]; then
+    signature=65b0e72670df0b5fe5c32b1553a5935d23604f7bae3a6e3b06d2ff124d9f8443
+  else
+    signature=4d27784e00660b3c6212a1613fe4056cebf3b54ef97bf76fd4d7a1952a022c4d
+    mac_header="X-Nightloch-Mac-Id: $mac_id"
+  fi
+  [[ "$(cat)" == '{"kind":"key-check"}' ]] || return 1
+  [[ "${headers[*]}" == *'X-Nightloch-Timestamp: 1797516000'* && "${headers[*]}" == *"X-Nightloch-Signature: $signature"* ]] || return 1
+  if [[ -n "$mac_header" ]]; then
+    [[ "${headers[*]}" == *"$mac_header"* ]] || return 1
+  else
+    [[ "${headers[*]}" != *'X-Nightloch-Mac-Id:'* ]] || return 1
+  fi
+
+  case "${key_status:-accepted}" in
+    accepted) printf '{"accepted":true}\n200' ;;
+    refused) printf '{"accepted":false}\n401' ;;
+    other-401) printf '{"error":"Unknown Mac key"}\n401' ;;
+    unavailable) return 28 ;;
+  esac
+}
+
 curl() {
+  if [[ "${!#}" == "$expected_key_check_url" ]]; then
+    fake_key_check "$@"
+    return
+  fi
   local response_file code
   printf 'enrollment\n' >> "$work/requests"
   while [[ "$1" != --output ]]; do shift; done
@@ -77,18 +116,51 @@ echo 'ok: an interrupted exchange points to the Dashboard before a retry'
 printf 'accepted\n' | prepare_credentials "$key" "$server_url" > /dev/null
 expected="$(printf '{"macId":"%s","signingKey":"%s"}' "$mac_id" "$signing_key")"
 [[ "$(<"$key")" == "$expected" ]]
-[[ "$(stat -f %Sp "$key")" == '-rw-------' ]]
+perl -e 'exit (((stat($ARGV[0]))[2] & 0777) != 0600)' "$key"
 echo 'ok: enrollment stores both credentials with mode 0600'
 
 requests="$(<"$work/requests")"
-prepare_credentials "$key" "$server_url" < /dev/null > /dev/null
-[[ "$(<"$key")" == "$expected" && "$(<"$work/requests")" == "$requests" ]]
-echo 'ok: reinstall keeps the enrolled identity without a code'
+prepare_credentials "$key" "$server_url/prefix/?source=setup#mac" < /dev/null > /dev/null
+[[ "$(<"$key")" == "$expected" && "$(<"$work/requests")" == "$requests"$'\nkey check' ]] || {
+  echo 'FAIL: reinstall did not check the enrolled signing key before reusing it' >&2
+  exit 1
+}
+echo 'ok: reinstall checks the enrolled signing key at the server origin and reuses it without a code'
 
-printf '%s\n' 'existing-operator-key' > "$key"
+requests="$(<"$work/requests")"
+printf ' \texisting-operator-key\n' > "$key"
+cp "$key" "$work/operator-key"
 prepare_credentials "$key" "$server_url" < /dev/null > /dev/null
-[[ "$(<"$key")" == 'existing-operator-key' && "$(<"$work/requests")" == "$requests" ]]
-echo 'ok: reinstall keeps the Operator key without a code'
+cmp "$key" "$work/operator-key"
+[[ "$(<"$work/requests")" == "$requests"$'\nkey check' ]]
+echo 'ok: reinstall checks and reuses the legacy signing key without a code'
+
+for key_status in unavailable other-401; do
+  requests="$(<"$work/requests")"
+  if output="$(printf 'accepted\n' | prepare_credentials "$key" "$server_url" 2>&1)"; then
+    echo "FAIL: reinstall continued after an inconclusive key check ($key_status)" >&2
+    exit 1
+  fi
+  cmp "$key" "$work/operator-key"
+  [[ "$output" == *'Could not check'* && "$(<"$work/requests")" == "$requests"$'\nkey check' ]]
+  if compgen -G "$key.revoked.*" > /dev/null; then
+    echo 'FAIL: an inconclusive check archived the key' >&2
+    exit 1
+  fi
+done
+echo 'ok: a network failure or an unrelated 401 preserves the signing key and explains why setup stopped'
+
+key_status=refused
+requests="$(<"$work/requests")"
+output="$(printf 'accepted\n' | prepare_credentials "$key" "$server_url" 2>&1)"
+[[ "$(<"$key")" == "$expected" && "$output" == *'Enrollment Code'* ]]
+[[ "$(<"$work/requests")" == "$requests"$'\nkey check\nenrollment' ]]
+archives=("$key".revoked.*)
+[[ "${#archives[@]}" == 1 ]]
+cmp "${archives[0]}" "$work/operator-key"
+perl -e 'exit (((stat($ARGV[0]))[2] & 0777) != 0600)' "${archives[0]}"
+unset key_status
+echo 'ok: a refused key is set aside before enrollment with a new code'
 
 for partial_key in '' $' \t\n'; do
   printf '%s' "$partial_key" > "$key"

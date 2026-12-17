@@ -63,7 +63,7 @@ export async function authenticateMac(request: Request, rawBody: string, env: En
     .first<{ account_id: number; signing_key: string | null }>();
   const key = macId === LEGACY_MAC_ID ? env.HMAC_SECRET : row?.signing_key;
   if (!row || !key || (macId !== LEGACY_MAC_ID && key === env.HMAC_SECRET)) {
-    return { ok: false as const, reason: "Unknown Mac key" };
+    return { ok: false as const, reason: "Unknown Mac key", keyRefused: true as const };
   }
 
   const auth = await verifySignedRequest(request, rawBody, key, nowSec, claimedId);

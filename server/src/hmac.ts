@@ -42,7 +42,7 @@ export async function verifySignedRequest(
   secret: string,
   nowSec: number,
   macId: string | null
-): Promise<{ ok: true; timestampSec: number } | { ok: false; reason: string }> {
+): Promise<{ ok: true; timestampSec: number } | { ok: false; reason: string; keyRefused?: true }> {
   const tsHeader = request.headers.get("X-Nightloch-Timestamp");
   const sigHeader = request.headers.get("X-Nightloch-Signature");
 
@@ -61,7 +61,7 @@ export async function verifySignedRequest(
 
   const expected = await signPayload(secret, timestampSec, rawBody, macId);
   if (!timingSafeEqualHex(sigHeader, expected)) {
-    return { ok: false, reason: "Invalid signature" };
+    return { ok: false, reason: "Invalid signature", keyRefused: true };
   }
 
   return { ok: true, timestampSec };
