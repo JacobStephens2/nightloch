@@ -44,7 +44,14 @@ public final class AgentEngine: @unchecked Sendable {
             macName: snapshot.macName,
             agentStartedAt: startedAt
         )
-        return windowDetections + torDetections
+        // Without the permission the samples would be black or missing; report nothing.
+        let protectedVideoDetections = blackRegionDetector.evaluate(
+            darkness: snapshot.monitors.nightlochScreenRecordingGranted ? snapshot.windowDarkness : [],
+            audioStates: snapshot.audioStates,
+            now: snapshot.timestamp,
+            macName: snapshot.macName
+        )
+        return windowDetections + torDetections + protectedVideoDetections
     }
 
     /// Returns a detection only when it first appears. Heartbeats carry every
@@ -60,23 +67,6 @@ public final class AgentEngine: @unchecked Sendable {
     /// Signed when sent, not when seen: the server refuses signatures over 5 minutes old.
     public func buildDetection(_ detection: DetectionPayload, sentAt: Date) throws -> SignedRequest {
         try sign(detection, path: "/v1/detection", sentAt: sentAt)
-    }
-
-    public func evaluateProtectedVideo(
-        frames: [FrameSample],
-        audioStates: [AudioStateSnapshot],
-        now: Date,
-        macName: String
-    ) throws -> [SignedRequest] {
-        let detections = blackRegionDetector.evaluate(
-            frames: frames,
-            audioStates: audioStates,
-            now: now,
-            macName: macName
-        )
-        return try detections.map { detection in
-            try buildDetection(detection, sentAt: now)
-        }
     }
 
     public func buildHeartbeat(snapshot: SystemSnapshot) throws -> SignedRequest {

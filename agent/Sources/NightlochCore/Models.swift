@@ -120,16 +120,38 @@ public struct FrameSample: Sendable, Equatable {
     }
 }
 
-public struct AudioStateSnapshot: Sendable, Equatable {
+/// How much of one sampled window was near-black. The pixels it came from never leave
+/// the user agent: only this fraction is sent to nightlochd.
+public struct WindowDarkness: Sendable, Equatable, Codable {
+    public let pid: Int32
+    public let ownerName: String
+    public let darkFraction: Double
+
+    public init(pid: Int32, ownerName: String, darkFraction: Double) {
+        self.pid = pid
+        self.ownerName = ownerName
+        self.darkFraction = darkFraction
+    }
+}
+
+/// One process macOS lists as an audio client. Browsers play sound from a helper
+/// process (Safari's "Safari Graphics and Media", Chrome's helpers), so
+/// `responsiblePID` names the app that owns the helper, when macOS reports one.
+public struct AudioStateSnapshot: Sendable, Equatable, Codable {
     public let pid: Int32
     public let ownerName: String
     public let isPlayingAudio: Bool
+    public let responsiblePID: Int32?
 
-    public init(pid: Int32, ownerName: String, isPlayingAudio: Bool) {
+    public init(pid: Int32, ownerName: String, isPlayingAudio: Bool, responsiblePID: Int32? = nil) {
         self.pid = pid
         self.ownerName = ownerName
         self.isPlayingAudio = isPlayingAudio
+        self.responsiblePID = responsiblePID
     }
+
+    /// The app this sound belongs to: the responsible app if known, else the process itself.
+    public var appPID: Int32 { responsiblePID ?? pid }
 }
 
 /// One address and port a Tor relay listens on.
@@ -184,6 +206,9 @@ public struct SystemSnapshot: Sendable, Equatable {
     public let monitors: MonitorSnapshot
     /// Whether the Mac has any network connection, not whether the server is reachable.
     public let networkConnected: Bool
+    /// Darkness of the windows the user agent sampled: only those of apps playing sound.
+    public let windowDarkness: [WindowDarkness]
+    public let audioStates: [AudioStateSnapshot]
 
     public init(
         timestamp: Date,
@@ -194,8 +219,12 @@ public struct SystemSnapshot: Sendable, Equatable {
         connections: [SocketConnectionSnapshot] = [],
         processes: [ProcessSnapshot] = [],
         monitors: MonitorSnapshot,
-        networkConnected: Bool = true
+        networkConnected: Bool = true,
+        windowDarkness: [WindowDarkness] = [],
+        audioStates: [AudioStateSnapshot] = []
     ) {
+        self.windowDarkness = windowDarkness
+        self.audioStates = audioStates
         self.timestamp = timestamp
         self.macName = macName
         self.hardwareSerial = hardwareSerial

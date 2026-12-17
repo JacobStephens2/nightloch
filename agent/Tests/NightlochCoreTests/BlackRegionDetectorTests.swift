@@ -14,20 +14,30 @@ final class BlackRegionDetectorTests: XCTestCase {
             startedAt: t0,
             blackRegionConfig: BlackRegionConfig(lumaThreshold: 12, minDarkFraction: 0.25, minPersistenceSeconds: 10)
         )
-        let frame = makeFrame(luma: 0)
+        let darkness = [WindowDarkness(pid: 500, ownerName: "Safari", darkFraction: 1.0)]
         let audio = [AudioStateSnapshot(pid: 500, ownerName: "Safari", isPlayingAudio: true)]
+        func poll(_ offset: TimeInterval) -> [DetectionPayload] {
+            engine.evaluatePoll(snapshot: SystemSnapshot(
+                timestamp: t0.addingTimeInterval(offset),
+                macName: "MacBook-Pro",
+                hardwareSerial: "C02NIGHTLOCH1",
+                uptimeSeconds: 1000,
+                monitors: MonitorSnapshot(everAccountableRunning: true, sipEnabled: true, userAgentReachable: true, nightlochScreenRecordingGranted: true),
+                windowDarkness: darkness,
+                audioStates: audio
+            )).filter { $0.signal == .protectedVideo }
+        }
 
         // First sighting starts persistence timer -> no alert yet
-        let r0 = try engine.evaluateProtectedVideo(frames: [frame], audioStates: audio, now: t0, macName: "MacBook-Pro")
-        XCTAssertTrue(r0.isEmpty)
+        XCTAssertTrue(poll(0).isEmpty)
 
         // At 9 seconds -> still below 10s threshold
-        let r1 = try engine.evaluateProtectedVideo(frames: [frame], audioStates: audio, now: t0.addingTimeInterval(9), macName: "MacBook-Pro")
-        XCTAssertTrue(r1.isEmpty)
+        XCTAssertTrue(poll(9).isEmpty)
 
         // At 10 seconds -> fires protected_video alert with zero pixel/frame data in JSON
-        let r2 = try engine.evaluateProtectedVideo(frames: [frame], audioStates: audio, now: t0.addingTimeInterval(10), macName: "MacBook-Pro")
-        XCTAssertEqual(r2.count, 1)
+        let fired = poll(10)
+        XCTAssertEqual(fired.count, 1)
+        let r2 = try fired.map { try engine.buildDetection($0, sentAt: t0.addingTimeInterval(10)) }
 
         let bodyText = try XCTUnwrap(String(data: r2[0].body, encoding: .utf8))
         XCTAssertFalse(bodyText.contains("lumaBytes"))

@@ -44,15 +44,21 @@ public final class MacOSProbe: SystemProbe, @unchecked Sendable {
         let userAgentReachable: Bool
         let windows: [WindowSnapshot]
         let screenRecordingGranted: Bool
+        let windowDarkness: [WindowDarkness]
+        let audioStates: [AudioStateSnapshot]
 
         if let report, reportAge <= userAgentStaleAfterSeconds {
             userAgentReachable = true
             windows = report.windows
             screenRecordingGranted = report.screenRecordingGranted
+            windowDarkness = report.windowDarkness
+            audioStates = report.audioStates
         } else {
             userAgentReachable = false
             windows = []
             screenRecordingGranted = false
+            windowDarkness = []
+            audioStates = []
         }
 
         let monitors = MonitorSnapshot(
@@ -72,7 +78,9 @@ public final class MacOSProbe: SystemProbe, @unchecked Sendable {
             connections: connections,
             processes: processes,
             monitors: monitors,
-            networkConnected: Self.readNetworkConnected()
+            networkConnected: Self.readNetworkConnected(),
+            windowDarkness: windowDarkness,
+            audioStates: audioStates
         )
     }
 

@@ -44,11 +44,28 @@ func sendReport(_ report: UserAgentReport, to socketPath: String) {
     }
 }
 
+/// Window facts, plus the protected-video inputs: which processes play sound, and how
+/// dark the windows of those apps are. Without Screen Recording no window is sampled.
+func captureReport() async -> UserAgentReport {
+    let base = MacOSWindowProbe.captureReport()
+    let audio = MacOSAudioProbe.capture()
+    let toSample = base.screenRecordingGranted
+        ? ProtectedVideoSampling.windowsToSample(windows: base.windows, audioStates: audio)
+        : []
+    let darkness = await MacOSFrameProbe.darkness(of: toSample, lumaThreshold: BlackRegionConfig().lumaThreshold)
+    return UserAgentReport(
+        timestamp: base.timestamp,
+        screenRecordingGranted: base.screenRecordingGranted,
+        windows: base.windows,
+        windowDarkness: darkness,
+        audioStates: audio
+    )
+}
+
 let socketPath = ProcessInfo.processInfo.environment["NIGHTLOCH_SOCKET_PATH"] ?? NightlochIPC.defaultSocketPath
-let pollIntervalSeconds: UInt32 = 5
+let pollIntervalSeconds: UInt64 = 5
 
 while true {
-    let report = MacOSWindowProbe.captureReport()
-    sendReport(report, to: socketPath)
-    Darwin.sleep(pollIntervalSeconds)
+    sendReport(await captureReport(), to: socketPath)
+    try? await Task.sleep(nanoseconds: pollIntervalSeconds * 1_000_000_000)
 }

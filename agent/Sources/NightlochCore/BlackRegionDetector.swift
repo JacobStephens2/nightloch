@@ -29,8 +29,28 @@ public final class BlackRegionDetector: @unchecked Sendable {
         self.config = config
     }
 
+    /// Evaluates pixel samples by reducing each to its dark fraction first.
     public func evaluate(
         frames: [FrameSample],
+        audioStates: [AudioStateSnapshot],
+        now: Date,
+        macName: String
+    ) -> [DetectionPayload] {
+        let darkness = frames.map { frame in
+            WindowDarkness(
+                pid: frame.pid,
+                ownerName: frame.ownerName,
+                darkFraction: Self.computeDarkFraction(lumaBytes: frame.lumaBytes, threshold: config.lumaThreshold)
+            )
+        }
+        return evaluate(darkness: darkness, audioStates: audioStates, now: now, macName: macName)
+    }
+
+    /// A window counts when it stays near-black while its app plays sound. Sound counts
+    /// for the app responsible for the playing process, so a browser's helper counts
+    /// for the browser.
+    public func evaluate(
+        darkness: [WindowDarkness],
         audioStates: [AudioStateSnapshot],
         now: Date,
         macName: String
@@ -42,21 +62,20 @@ public final class BlackRegionDetector: @unchecked Sendable {
             if !trimmed.isEmpty {
                 audioByOwner[trimmed] = (audioByOwner[trimmed] ?? false) || audio.isPlayingAudio
             }
-            audioByPID[audio.pid] = (audioByPID[audio.pid] ?? false) || audio.isPlayingAudio
+            audioByPID[audio.appPID] = (audioByPID[audio.appPID] ?? false) || audio.isPlayingAudio
         }
 
         var seenSubjects = Set<String>()
         var detections: [DetectionPayload] = []
 
-        for frame in frames {
-            let trimmed = frame.ownerName.trimmingCharacters(in: .whitespacesAndNewlines)
-            let subject = trimmed.isEmpty ? "PID \(frame.pid)" : trimmed
+        for window in darkness {
+            let trimmed = window.ownerName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let subject = trimmed.isEmpty ? "PID \(window.pid)" : trimmed
             seenSubjects.insert(subject)
 
-            let isPlayingAudio = audioByPID[frame.pid] ?? audioByOwner[subject] ?? false
-            let darkFraction = Self.computeDarkFraction(lumaBytes: frame.lumaBytes, threshold: config.lumaThreshold)
+            let isPlayingAudio = audioByPID[window.pid] ?? audioByOwner[subject] ?? false
 
-            guard isPlayingAudio, darkFraction >= config.minDarkFraction else {
+            guard isPlayingAudio, window.darkFraction >= config.minDarkFraction else {
                 darkSinceBySubject.removeValue(forKey: subject)
                 continue
             }
@@ -78,7 +97,7 @@ public final class BlackRegionDetector: @unchecked Sendable {
             }
         }
 
-        // Clear subjects no longer present in current frames
+        // Clear subjects no longer present in current samples
         for existing in Array(darkSinceBySubject.keys) where !seenSubjects.contains(existing) {
             darkSinceBySubject.removeValue(forKey: existing)
         }
