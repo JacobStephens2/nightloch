@@ -340,15 +340,6 @@ it("checks Heartbeat Gaps when the Departure notice lease fails", async () => {
   }
 });
 
-it("does not acknowledge the start notice when there was no Partner to notify", async () => {
-  const { change, dashboard, notices, signIn } = setup();
-  const monitoredUserCookie = await signIn(MONITORED);
-  await env.DB.prepare("UPDATE partners SET active = 0 WHERE account_id = 2").run();
-  await change("start", monitoredUserCookie);
-  expect(notices()).toHaveLength(0);
-  expect(await (await dashboard(monitoredUserCookie)).text()).toContain("Waiting to email Partners");
-});
-
 it("keeps the Heartbeat Gap when a check-in closes it as Departure revokes the Mac", async () => {
   const { advance, change, checkIn, dashboard, scheduled, signIn } = setup();
   const monitoredUserCookie = await signIn(MONITORED);
@@ -457,4 +448,77 @@ it("closes the Monitor Episode when the Mac finishes Departure", async () => {
   const episode = rows.find((row) => row.includes("Stopped or became unhealthy"))!;
   expect(episode).toBeDefined();
   expect(episode).not.toContain("Ongoing");
+});
+
+it("delivers a deferred opening Heartbeat Gap Alert if the Mac reconnects before retry", async () => {
+  let now = NOW;
+  let failOpening = true;
+  const received: EmailMessage[] = [];
+  const worker = createWorker({
+    clock: { now: () => new Date(now) },
+    onionooFetcher: async () => '{"relays":[]}',
+    mailSender: {
+      async send(message) {
+        if (message.text.includes("has not received a Heartbeat") && failOpening) {
+          failOpening = false;
+          throw new Error("Temporary mail failure");
+        }
+        received.push(message);
+      },
+    },
+  });
+  const envWithAlerts = { ...env, DASHBOARD_ONLY_SIGNALS: "" };
+  const event = { cron: "* * * * *" } as ScheduledController;
+  const beat = async () => {
+    const sec = now / 1000;
+    const body = JSON.stringify({ ...heartbeat, macName: MAC_NAME, timestamp: new Date(now).toISOString() });
+    const request = new Request(ORIGIN + "/v1/heartbeat", {
+      method: "POST",
+      headers: {
+        "X-Nightloch-Mac-Id": MAC_ID,
+        "X-Nightloch-Timestamp": String(sec),
+        "X-Nightloch-Signature": await signPayload(KEY, sec, body, MAC_ID),
+      },
+      body,
+    });
+    expect((await worker.fetch(request, envWithAlerts)).status).toBe(200);
+  };
+
+  await beat();
+  now += 11 * 60_000;
+  await worker.scheduled(event, envWithAlerts);
+  expect(failOpening).toBe(false);
+  now += 1000;
+  await beat();
+  expect(received.some(({ text }) => text.includes("Heartbeats resumed"))).toBe(false);
+  now += 60_000;
+  await worker.scheduled(event, envWithAlerts);
+  expect(received.filter(({ text }) => text.includes(`did not receive a Heartbeat from ${MAC_NAME} for 11 minutes`)))
+    .toEqual([expect.objectContaining({ to: [PARTNER, OTHER_PARTNER], cc: [MONITORED] })]);
+});
+
+it("allows a Mac to depart after seven days when there are no active Partners", async () => {
+  const { advance, change, checkIn, dashboard, notices, scheduled, signIn } = setup();
+  const owner = await signIn(MONITORED);
+  await env.DB.prepare("UPDATE partners SET active = 0 WHERE account_id = 2").run();
+  expect((await change("start", owner)).status).toBe(303);
+  expect(await (await dashboard(owner)).text()).toContain("Departure ends");
+  expect((await checkIn()).status).toBe(200);
+  advance(WEEK);
+  await scheduled();
+  expect(notices()).toHaveLength(0);
+  expect((await checkIn()).status).toBe(401);
+});
+
+it.each([20, 2])("retains per-Mac Dashboard Coverage after Mac Departure completes (%i minutes since the last Heartbeat)", async (minutes) => {
+  const { advance, change, checkIn, dashboard, scheduled, signIn } = setup();
+  const cookie = await signIn(MONITORED);
+  expect((await change("start", cookie)).status).toBe(303);
+  advance(WEEK - minutes * 60);
+  expect((await checkIn()).status).toBe(200);
+  advance(minutes * 60);
+  await scheduled();
+  const html = await (await dashboard(cookie)).text();
+  const coverage = html.split("<h2>Coverage</h2>")[1].split("</table>")[0];
+  expect(coverage).toContain(MAC_NAME);
 });

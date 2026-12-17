@@ -159,23 +159,34 @@ export async function handleAcceptInvitation(request: Request, env: Env, deps: A
   if (await inviteRefusal(env, accountId, await monitoredUserEmail(env, accountId), row.name, row.email)) return invalid;
 
   try {
-    await deps.mailSenderFor(accountId).notifyPartners(
-      `Nightloch: ${row.name} is now a Partner`,
-      `${row.name} (${row.email}) accepted the invitation and is now a Partner. They'll get the same Alerts and Reports as everyone else.`,
-      { additionalRecipients: [row.email] }
-    );
+    const sender = deps.mailSenderFor(accountId);
+    const notified = new Set<string>();
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const notice = await sender.notifyPartners(
+        `Nightloch: ${row.name} is now a Partner`,
+        `${row.name} (${row.email}) accepted the invitation and is now a Partner. They'll get the same Alerts and Reports as everyone else.`,
+        { additionalRecipients: [row.email], alreadyNotified: notified, idempotencyScope: `invite-accept/${tokenHash}` }
+      );
+      for (const email of notice?.to ?? []) notified.add(email);
+      // A Partner can join during the send. Commit only when the current roster has been told.
+      const inserted = await env.DB.prepare(
+        `INSERT INTO partners (account_id, name, email, is_primary, active)
+         SELECT id, ?2, ?3, 0, 1 FROM accounts WHERE id = ?1
+           AND EXISTS (SELECT 1 FROM partners WHERE account_id = ?1 AND active = 1)
+           AND NOT EXISTS (
+             SELECT 1 FROM partners WHERE account_id = ?1 AND active = 1
+               AND email NOT IN (SELECT value FROM json_each(?4))
+           )`
+      ).bind(accountId, row.name, row.email, JSON.stringify([...notified])).run();
+      if (inserted.meta.changes === 1) return startSession(env, accountId, row.email, deps.nowSec);
+      if (!notice) break;
+    }
   } catch (err) {
     console.error("could not tell Partners about an acceptance", err);
-    // Give the link back so the invitee can try again.
-    await env.DB.prepare("UPDATE invitations SET accepted_at = NULL WHERE token_hash = ?").bind(tokenHash).run();
-    return NOT_TOLD(accountId);
   }
-
-  await env.DB.prepare("INSERT INTO partners (account_id, name, email, is_primary, active) VALUES (?, ?, ?, 0, 1)")
-    .bind(accountId, row.name, row.email)
-    .run();
-
-  return startSession(env, accountId, row.email, deps.nowSec);
+  // Give the link back so the invitee can try again.
+  await env.DB.prepare("UPDATE invitations SET accepted_at = NULL WHERE token_hash = ?").bind(tokenHash).run();
+  return NOT_TOLD(accountId);
 }
 
 /** The Partners section of the dashboard: who's a Partner, who's invited, and the invite form for the Monitored User. */

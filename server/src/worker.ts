@@ -16,7 +16,7 @@ import {
   recordLateSighting,
   recordSighting,
 } from "./episodes";
-import { deliverHeartbeatGapAlerts, explainGap, prepareGapRecord, prepareOpenHeartbeatGaps, recordClosedGap, recordGap, sendGapAlert, storeOfflinePeriods } from "./gaps";
+import { deliverClosedGapAlert, deliverHeartbeatGapAlerts, explainGap, prepareGapRecord, prepareOpenHeartbeatGaps, recordClosedGap, recordGap, sendGapAlert, storeOfflinePeriods } from "./gaps";
 import { recordHeartbeat } from "./heartbeats";
 import { Interval } from "./intervals";
 import { authenticateMac, Mac } from "./macs";
@@ -205,7 +205,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
             explanation,
             "alerted"
           );
-          if (recorded) {
+          if (recorded === "closed") {
             const reason = explanation.kind === "offline" ? ` ${explanation.detail}.` : "";
             await sendGapAlert(
               env,
@@ -433,14 +433,15 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       // 3. Check Heartbeat Gaps, and check for due Departures in the same D1 call.
       const hourly = nowDate.getUTCMinutes() === 0;
       const [, { results: [departureWork] }] = await env.DB.batch<{
-        completion_due: number; notice_due: number; gap_alert_due: number; account_notice_due: number;
+        completion_due: number; notice_due: number; gap_alert_due: number; closed_gap_alert_due: number; account_notice_due: number;
       }>([
         prepareOpenHeartbeatGaps(env, nowSec),
         env.DB.prepare(`SELECT
           EXISTS (SELECT 1 FROM mac_departures WHERE outcome IS NULL AND start_notified = 1 AND ends_at <= ?1) AS completion_due,
           EXISTS (SELECT 1 FROM mac_departures WHERE notice_retry_at <= ?1) AS notice_due,
           EXISTS (SELECT 1 FROM account_departures WHERE ${ACCOUNT_DEPARTURE_NOTICE_DUE}) AS account_notice_due,
-          EXISTS (SELECT 1 FROM mac_gap_state WHERE departure_ended_at IS NOT NULL AND email_retry_at <= ?1) AS gap_alert_due`
+          EXISTS (SELECT 1 FROM mac_gap_state WHERE departure_ended_at IS NOT NULL AND email_retry_at <= ?1) AS gap_alert_due,
+          EXISTS (SELECT 1 FROM episodes WHERE gap_alert_retry_at <= ?1) AS closed_gap_alert_due`
         ).bind(nowSec),
         ...(hourly ? [env.DB.prepare("DELETE FROM mac_gap_state WHERE departure_ended_at < ? AND email_retry_at IS NULL")
           .bind(nowSec - REPORT_HISTORY_DAYS * 86_400)] : []),
@@ -453,6 +454,13 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         }
       }
       await deliverHeartbeatGapAlerts(env, mailSenderFor, nowSec, "current");
+      if (departureWork.closed_gap_alert_due && deliveryFor(env, "heartbeat_gap") === "email") {
+        try {
+          await deliverClosedGapAlert(env, mailSenderFor, nowSec);
+        } catch (err) {
+          console.error("could not process closed Heartbeat Gap Alert", err);
+        }
+      }
 
       // 4. Refresh Tor relay list hourly from Onionoo
       await refreshTorRelays(env.DB, nowSec, getFetcher());

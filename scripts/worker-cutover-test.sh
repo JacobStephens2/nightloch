@@ -3,6 +3,11 @@
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 previous_worker=${1:-3d6c0436314c132b8a7e14fc5288187585320a37}
+# Legacy requests can still use the bridge after the new Worker answers health checks.
+if [[ $(<"$repo/.github/workflows/deploy.yml") == *account-cutover.sql* ]]; then
+  echo 'Deploy must leave the compatibility tables for the previous Worker to drain.' >&2
+  exit 1
+fi
 fixture=$(mktemp -d "${TMPDIR:-/tmp}/nightloch-cutover-test.XXXXXX")
 trap 'rm -rf "$fixture"' EXIT
 
@@ -76,6 +81,33 @@ it("continues accepting legacy sleep notices after migrations and before Worker 
 it("continues scheduled Gap checks after migrations and before Worker deployment", async () => {
   await expect(previous.scheduled(minute, env)).resolves.toBeUndefined();
   expect(sent).toEqual([]);
+});
+
+it("lets an in-flight legacy hourly run finish after the Account-aware Worker starts serving", async () => {
+  const previousTime = now;
+  let beginFetch!: () => void;
+  let finishFetch!: () => void;
+  const fetching = new Promise<void>((resolve) => { beginFetch = resolve; });
+  const release = new Promise<void>((resolve) => { finishFetch = resolve; });
+  now = Date.parse("2026-12-15T15:00:00Z") / 1000;
+  const drainingWorker = createPreviousWorker({
+    ...overrides,
+    onionooFetcher: async () => {
+      beginFetch();
+      await release;
+      return '{"relays":[]}';
+    },
+  });
+  const cron = drainingWorker.scheduled(minute, env);
+  try {
+    expect(await Promise.race([fetching.then(() => "fetching"), cron.then(() => "finished")])).toBe("fetching");
+    expect((await current.fetch(new Request(origin + "/operator/login"), env)).status).toBe(200);
+    now += 61;
+  } finally {
+    finishFetch();
+  }
+  await expect(cron).resolves.toBeUndefined();
+  now = previousTime;
 });
 
 it("preserves a sleep notice and the existing session after the switch and cleanup", async () => {

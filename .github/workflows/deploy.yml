@@ -44,9 +44,3 @@ jobs:
         run: npx --yes wrangler@4.152.0 deploy
       - name: Check health
         run: curl --fail --silent --show-error --retry 5 --retry-delay 5 https://app.nightloch.com/health
-      - name: Retire the legacy Account schema
-        run: |
-          curl --fail --silent --show-error --retry 5 --retry-delay 5 https://app.nightloch.com/operator/login > /dev/null
-          # Allow in-flight check-ins on the previous Worker to finish before dropping its tables.
-          sleep 60
-          npx --yes wrangler@4.152.0 d1 execute nightloch --remote --yes --file account-cutover.sql

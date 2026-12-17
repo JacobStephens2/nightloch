@@ -2,6 +2,7 @@ import { FIRST_ACCOUNT_ID, normalizeEmail } from "./accounts";
 import { deliveryFor } from "./delivery";
 import { EMAIL_DELIVERY_LEASE_SECONDS, MailSenderForAccount, partnerAudienceColumns } from "./email";
 import { RECOVERY_SIGNALS } from "./episodes";
+import { prepareAwakeCoverageRollup } from "./report";
 import { formatEastern } from "./time";
 import { Env } from "./types";
 
@@ -117,6 +118,7 @@ export async function completeMacDepartures(env: Env, nowSec: number): Promise<v
   // Close open Gaps into Episode history in the same transaction that revokes reporting.
   // Retain the closed Gap for Coverage and any Alert that still needs to be sent.
   await db.batch([
+    prepareAwakeCoverageRollup(db, `mac_id IN (${due})`, nowSec),
     db.prepare(
       `INSERT INTO episodes (mac_id, account_id, mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery, explained)
        SELECT mac_id, account_id, mac_name, 'heartbeat_gap', 'No Heartbeats',
@@ -222,7 +224,6 @@ export async function deliverMacDepartureNotices(
         idempotencyScope: `mac-departure/${notice.id}/${phase}`,
       });
       for (const email of sent?.to ?? []) notified.add(email);
-      if (phase === "started" && notified.size === 0) continue;
     } catch (err) {
       console.error("could not send Mac Departure notice", err);
       continue;

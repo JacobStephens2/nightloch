@@ -97,7 +97,7 @@ describe("Seam A: Nightloch Worker + D1", () => {
         "DELETE FROM mac_departures;",
         "DELETE FROM account_departures;",
         "DELETE FROM operator_fallback;",
-        "DELETE FROM macs WHERE id <> 'legacy';",
+        "DELETE FROM macs;",
         "INSERT OR IGNORE INTO accounts (id, monitored_user_email, created_at) VALUES (1, '', 0);",
         "INSERT OR IGNORE INTO macs (id, account_id) VALUES ('legacy', 1);",
         "DELETE FROM accounts WHERE id <> 1;",

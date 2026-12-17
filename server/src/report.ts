@@ -1,9 +1,8 @@
 import { accountPath } from "./accounts";
 import { DASHBOARD_URL, Delivery } from "./delivery";
 import { AccountMailSender, MailSenderForAccount } from "./email";
-import { LATEST_HEARTBEATS_CTE } from "./heartbeats";
 import { Interval } from "./intervals";
-import { Mac } from "./macs";
+import { Mac, macSupportDetails } from "./macs";
 import { BLIND_SPOTS } from "./types";
 
 export type CoverageBucket =
@@ -92,6 +91,21 @@ const REPORT_CLAIM_SECONDS = 20 * 60;
 export const HEARTBEAT_RETENTION_DAYS = 14;
 export const REPORT_HISTORY_DAYS = 365;
 
+/** Roll up Heartbeats selected by a fixed SQL predicate from the caller. */
+export function prepareAwakeCoverageRollup(db: D1Database, predicate: string, ...params: number[]): D1PreparedStatement {
+  return db.prepare(
+    `INSERT INTO mac_coverage_rollups (mac_id, account_id, mac_name, hour_start, awake_minutes)
+     SELECT mac_id, account_id, MAX(mac_name),
+            CAST(received_at / 3600 AS INTEGER) * 3600 AS hour_start,
+            MIN(60, COUNT(*))
+     FROM heartbeats
+     WHERE ${predicate}
+     GROUP BY +mac_id, account_id, hour_start
+     ON CONFLICT(mac_id, hour_start) DO UPDATE SET awake_minutes = excluded.awake_minutes
+     WHERE excluded.awake_minutes > mac_coverage_rollups.awake_minutes` // The + keeps SQLite from walking the whole Mac index.
+  ).bind(...params);
+}
+
 /**
  * Rolls recent Heartbeats into hourly Coverage, and deletes what's past retention.
  * Runs hourly, and reads only recent and expiring rows: D1 bills every row read.
@@ -101,17 +115,7 @@ export async function rollupAndPrune(db: D1Database, nowSec: number): Promise<vo
   const windowStart = Math.floor((nowSec - ROLLUP_WINDOW_SECONDS) / 3600) * 3600;
   const historyCutoff = nowSec - REPORT_HISTORY_DAYS * 86_400;
   await db.batch([
-    db.prepare(
-      `INSERT INTO mac_coverage_rollups (mac_id, account_id, mac_name, hour_start, awake_minutes)
-       SELECT mac_id, account_id, MAX(mac_name),
-              CAST(received_at / 3600 AS INTEGER) * 3600 AS hour_start,
-              MIN(60, COUNT(*))
-       FROM heartbeats
-       WHERE received_at >= ? OR received_at < ?
-       GROUP BY +mac_id, account_id, hour_start
-       ON CONFLICT(mac_id, hour_start) DO UPDATE SET awake_minutes = excluded.awake_minutes
-       WHERE excluded.awake_minutes > mac_coverage_rollups.awake_minutes` // The + keeps SQLite from walking the whole Mac index.
-    ).bind(windowStart, heartbeatCutoff),
+    prepareAwakeCoverageRollup(db, "received_at >= ? OR received_at < ?", windowStart, heartbeatCutoff),
     db.prepare("DELETE FROM heartbeats WHERE received_at < ?").bind(heartbeatCutoff),
     db.prepare("DELETE FROM mac_offline_periods WHERE ended_at < ?").bind(heartbeatCutoff),
     db.prepare("DELETE FROM mac_coverage_rollups WHERE hour_start < ?").bind(historyCutoff),
@@ -233,13 +237,14 @@ async function sendWeeklyReport(
 
   const { results: episodes } = await db
     .prepare(
-      `SELECT mac_name, signal, subject, started_at, last_seen_at, ended_at, delivery
+      `SELECT mac_id, mac_name, signal, subject, started_at, last_seen_at, ended_at, delivery
        FROM episodes
        WHERE account_id = ? AND started_at <= ? AND (ended_at IS NULL OR ended_at >= ?)
        ORDER BY started_at ASC`
     )
     .bind(accountId, weekEndSec, weekStartSec)
     .all<{
+      mac_id: string;
       mac_name: string;
       signal: string;
       subject: string;
@@ -256,12 +261,9 @@ async function sendWeeklyReport(
 
   const coverageRows = await coverageBetween(db, accountId, weekStartSec, weekEndSec);
 
-  const { results: latest } = await db
-    .prepare(`${LATEST_HEARTBEATS_CTE} SELECT mac_id, mac_name FROM latest WHERE account_id = ?`)
-    .bind(accountId)
-    .all<Pick<Mac, "mac_id" | "mac_name">>();
-  const currentNames = new Map(latest.map((mac) => [mac.mac_id, mac.mac_name]));
-  const currentName = (mac: Pick<Mac, "mac_id" | "mac_name">) => currentNames.get(mac.mac_id) ?? mac.mac_name;
+  const macs = await macSupportDetails(db, accountId);
+  const labels = new Map(macs.map((mac) => [mac.mac_id, mac.mac_label]));
+  const label = (mac: Pick<Mac, "mac_id" | "mac_name">) => labels.get(mac.mac_id) ?? mac.mac_name;
 
   const { results: monitors } = await db
     .prepare("SELECT mac_id, mac_name, monitor_key, is_healthy FROM mac_monitor_states WHERE account_id = ? ORDER BY mac_name, monitor_key")
@@ -276,7 +278,7 @@ async function sendWeeklyReport(
           const clippedStart = Math.max(ep.started_at, weekStartSec);
           const clippedEnd = Math.min(effectiveEnd, weekEndSec);
           const durationSec = Math.max(0, clippedEnd - clippedStart);
-          return `  - [${ep.mac_name}] ${ep.signal} (${ep.subject}): ${formatDurationMinutes(durationSec)} in-week`;
+          return `  - [${label(ep)}] ${ep.signal} (${ep.subject}): ${formatDurationMinutes(durationSec)} in-week`;
         });
 
   const coverageLines =
@@ -284,14 +286,14 @@ async function sendWeeklyReport(
       ? ["  Awake & reporting: 0.0h | Explained sleep/shutdown: 0.0h | Offline: 0.0h | Unexplained gaps: 0.0h"]
       : coverageRows.map(
           (c) =>
-            `  - ${currentName(c)}: Awake & reporting ${(c.awake_m / 60).toFixed(1)}h | Explained sleep/shutdown ${(c.sleep_m / 60).toFixed(1)}h | Offline ${(c.offline_m / 60).toFixed(1)}h | Unexplained gaps ${(c.gap_m / 60).toFixed(1)}h`
+            `  - ${label(c)}: Awake & reporting ${(c.awake_m / 60).toFixed(1)}h | Explained sleep/shutdown ${(c.sleep_m / 60).toFixed(1)}h | Offline ${(c.offline_m / 60).toFixed(1)}h | Unexplained gaps ${(c.gap_m / 60).toFixed(1)}h`
         );
 
   const monitorLines =
     monitors.length === 0
       ? ["  No monitors recorded yet"]
       : monitors.map(
-          (m) => `  - [${currentName(m)}] ${m.monitor_key}: ${m.is_healthy === 1 ? "healthy" : "UNHEALTHY"}`
+          (m) => `  - [${label(m)}] ${m.monitor_key}: ${m.is_healthy === 1 ? "healthy" : "UNHEALTHY"}`
         );
 
   const blindSpotLines = BLIND_SPOTS.map((spot) => `  - ${spot}`);

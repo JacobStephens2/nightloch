@@ -222,3 +222,22 @@ it("keeps Mac support labels unique when a reported name looks like a generated 
   expect([...coverage.matchAll(/<tr><td>(.*?)<\/td>/g)].map((row) => row[1]).filter((label) => label === outdated))
     .toEqual([outdated]);
 });
+
+it("matches the Dashboard's distinct Mac labels in emailed Coverage", async () => {
+  now = Date.parse("2026-12-14T01:00:00Z") / 1000;
+  await env.DB.prepare("UPDATE macs SET account_id = 1 WHERE id = 'jamie'").run();
+  await heartbeat("legacy", "Shared Mac", "1.0.0");
+  await heartbeat("jamie", "Shared Mac", "1.0.0");
+  await worker.scheduled({ cron: "* * * * *" } as ScheduledController, testEnv);
+  const report = sent.find(({ subject }) => subject.startsWith("Weekly Accountability Report"));
+  expect(report?.text).toContain("Shared Mac (legacy): Awake & reporting");
+  expect(report?.text).toContain("Shared Mac (jamie): Awake & reporting");
+});
+
+it("shows the installed version for each registered Mac on its Account Dashboard", async () => {
+  const cookie = await signIn(env.MONITORED_USER_EMAIL);
+  await heartbeat("legacy", "Alex Mac", "1.9.0");
+  const page = await (await request("/dashboard", undefined, cookie)).text();
+  const rows = page.match(/<tr>[\s\S]*?<\/tr>/g) ?? [];
+  expect(rows.some((row) => row.includes("Alex Mac") && row.includes("1.9.0"))).toBe(true);
+});

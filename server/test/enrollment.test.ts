@@ -387,3 +387,27 @@ it("keeps the last reported Mac name after raw Heartbeats expire", async () => {
   expect(await (await dashboard(owner)).text()).toContain("No Heartbeats yet.");
   expect(await getMacs()).toContain(`<td>${MAC_NAME}</td>`);
 });
+
+it("tells a Partner who joins while another invitation acceptance notice is in flight", async () => {
+  const joiningFirst = "first-pending@example.com";
+  const joiningSecond = "second-pending@example.com";
+  let acceptSecond: (() => Promise<Response>) | undefined;
+  const { post, sent, signIn } = setup(async (message) => {
+    if (message.subject === "Nightloch: First Pending is now a Partner" && acceptSecond) {
+      const accept = acceptSecond;
+      acceptSecond = undefined;
+      expect((await accept()).status).toBe(303);
+    }
+  });
+  const owner = await signIn(MONITORED);
+  const first = await post(DASHBOARD + "/invite", { name: "First Pending", email: joiningFirst }, owner);
+  const second = await post(DASHBOARD + "/invite", { name: "Second Pending", email: joiningSecond }, owner);
+  expect([first.status, second.status]).toEqual([303, 303]);
+  const tokenFor = (email: string) =>
+    sent.find((message) => message.to.includes(email))!.text.match(/\/invite\?token=([a-f0-9]{64})/)![1];
+  acceptSecond = () => post("/invite", { token: tokenFor(joiningSecond) });
+  expect((await post("/invite", { token: tokenFor(joiningFirst) })).status).toBe(303);
+  expect(sent.some((message) =>
+    message.subject === "Nightloch: First Pending is now a Partner" && message.to.includes(joiningSecond)
+  )).toBe(true);
+});

@@ -12,7 +12,7 @@ import { escapeHtml, htmlPage, redirect } from "./html";
 import { handleAcceptInvitation, handleInvite, invitationLanding, renderPartners } from "./invitations";
 import { MacSupportDetails, macSupportDetails } from "./macs";
 import { latestReleaseVersion } from "./releases";
-import { coverageBetween, formatDurationMinutes } from "./report";
+import { Coverage, coverageBetween, formatDurationMinutes } from "./report";
 import { formatEastern } from "./time";
 import { Env, EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, MonitorSnapshot } from "./types";
 
@@ -356,17 +356,23 @@ function renderMacs(viewer: DashboardViewer, macs: MacSupportDetails[], nowSec: 
       if (departure === null) action = departureForm(accountId, "confirm", { macId: mac.mac_id });
       else if (presentation?.canCancel) action = departureForm(accountId, "cancel", { macId: mac.mac_id, departureId: departure.id });
     }
-    return `<tr><td>${escapeHtml(mac.mac_label)}${status}</td><td>${added}</td>${viewer.isMonitoredUser ? `<td>${action}</td>` : ""}</tr>`;
+    return `<tr><td>${escapeHtml(mac.mac_label)}${status}</td><td>${added}</td><td>${escapeHtml(mac.agent_version ?? "Unknown")}</td>${viewer.isMonitoredUser ? `<td>${action}</td>` : ""}</tr>`;
   }).join("");
   const form = viewer.isMonitoredUser
     ? `<form method="post" action="${accountPath(accountId, "/dashboard/enrollment-code")}"><button type="submit">Generate Enrollment Code</button></form>`
     : "";
   return `<section aria-labelledby="macs-heading">
 <h2 id="macs-heading">Macs</h2>
-<table><tr><th>Mac</th><th>Added</th>${viewer.isMonitoredUser ? "<th>Actions</th>" : ""}</tr>${rows || `<tr><td colspan="${viewer.isMonitoredUser ? 3 : 2}" class="muted">No Macs yet.</td></tr>`}</table>
+<table><tr><th>Mac</th><th>Added</th><th>Nightloch version</th>${viewer.isMonitoredUser ? "<th>Actions</th>" : ""}</tr>${rows || `<tr><td colspan="${viewer.isMonitoredUser ? 4 : 3}" class="muted">No Macs yet.</td></tr>`}</table>
 ${code ? `<p>Enter this Enrollment Code in the installer on your Mac. The code works once and expires in 24 hours.</p><pre>${escapeHtml(code)}</pre>` : ""}
 ${form}
 </section>`;
+}
+
+function renderCoverage(coverage: Coverage): string {
+  const hours = (minutes: number) => `${(minutes / 60).toFixed(1)}h`;
+  const { awake_m, sleep_m, offline_m, gap_m } = coverage;
+  return `Awake about ${hours(awake_m)}<br>Asleep or off ${hours(sleep_m)}<br>${offline_m > 0 ? `Offline ${hours(offline_m)}<br>` : ""}<span class="${gap_m > 0 ? "bad" : "ok"}">Unexplained ${hours(gap_m)}</span>`;
 }
 
 async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number, enrollmentCode?: string): Promise<Response> {
@@ -414,6 +420,8 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
     .all<EpisodeRow>();
 
   const coverage = await coverageBetween(env.DB, accountId, nowSec - COVERAGE_WINDOW_DAYS * 86_400, nowSec);
+  const registeredMacIds = new Set(supportMacs.map((mac) => mac.mac_id));
+  const pastCoverage = coverage.filter((row) => !registeredMacIds.has(row.mac_id));
 
   const open = episodes.filter((e) => e.false_alarm === null);
   const serious = open.filter(needsConversation);
@@ -451,10 +459,10 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
     problems.length > 0
       ? `<strong class="bad">Needs attention now</strong><ul>${problems.map((p) => `<li>${escapeHtml(p)}</li>`).join("")}</ul>${pastNote}`
       : macs.length === 0
-        ? "<strong>No Heartbeats yet.</strong>"
+        ? pastCoverage.length > 0 ? "<strong>No Macs are currently reporting.</strong>" : "<strong>No Heartbeats yet.</strong>"
         : `<strong class="ok">No problems detected right now.</strong>${pastNote}`;
 
-  const macRows = macs
+  const currentRows = macs
     .map((m) => {
       const sleep = sleeps.find((s) => s.mac_id === m.mac_id && s.received_at >= m.received_at);
       const ageMin = Math.floor((nowSec - m.received_at) / 60);
@@ -462,13 +470,13 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
         ? `${sleep.kind === "shutdown" ? "Shut down" : "Asleep"} since ${formatEasternDateTime(sleep.received_at)}`
         : `${ageMin} min ago`;
       const c = coverage.find((row) => row.mac_id === m.mac_id);
-      const hours = (minutes: number) => `${(minutes / 60).toFixed(1)}h`;
-      const time = c
-        ? `Awake about ${hours(c.awake_m)}<br>Asleep or off ${hours(c.sleep_m)}<br>${c.offline_m > 0 ? `Offline ${hours(c.offline_m)}<br>` : ""}<span class="${c.gap_m > 0 ? "bad" : "ok"}">Unexplained ${hours(c.gap_m)}</span>`
-        : "";
+      const time = c ? renderCoverage(c) : "";
       return `<tr><td>${escapeHtml(macLabel(m))}</td><td>${escapeHtml(formatEasternDateTime(m.received_at))}<br><span class="muted">${escapeHtml(state)}</span></td><td>${time}</td><td>${renderChecks(parseMonitors(m.monitors_json), lostFor(m.mac_id))}</td></tr>`;
-    })
-    .join("");
+    });
+  const pastRows = pastCoverage.map((row) =>
+    `<tr><td>${escapeHtml(row.mac_name)}<br><span class="muted">Departed</span></td><td>—</td><td>${renderCoverage(row)}</td><td>—</td></tr>`
+  );
+  const macRows = [...currentRows, ...pastRows].join("");
 
   return htmlPage(
     "Dashboard",

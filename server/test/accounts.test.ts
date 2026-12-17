@@ -139,7 +139,7 @@ describe("Accounts: the single-user server becomes Account #1", () => {
   it("keeps accepting Heartbeats and sends nothing: no Alert, no config-change Alert, no Heartbeat Gap", async () => {
     const clock = new FakeClock(T0);
     const mail = new FakeMailSender();
-    const worker = createWorker({ clock, mailSender: mail });
+    const worker = createWorker({ clock, mailSender: mail, onionooFetcher: async () => '{"relays":[]}' });
 
     expect((await heartbeatAt(worker, T0, workerEnv())).status).toBe(200);
     // The updated agent's signed Mac ID uses the same key as the installed agent.
