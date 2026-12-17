@@ -105,8 +105,8 @@ function renderUpdateNotices(macs: MacSupportDetails[], latest: string | null): 
 
 function renderVersionChanges(changes: MacVersionChange[], macLabels: Map<string, string>): string {
   if (changes.length === 0) return "";
-  const items = changes.map(({ mac_id, previous_version, new_version, reported_at }) => {
-    const label = macLabels.get(mac_id) ?? mac_id;
+  const items = changes.map(({ mac_id, mac_name, previous_version, new_version, reported_at }) => {
+    const label = macLabels.get(mac_id) ?? mac_name;
     const verb = gt(new_version, previous_version) ? "updated" : "changed";
     const date = new Date(reported_at * 1000).toISOString();
     const time = formatEastern(reported_at, { ...DAY_AND_ZONE, year: "numeric", ...TIME });

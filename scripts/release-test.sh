@@ -69,6 +69,7 @@ echo 'ok: a rejected notarization shows Apple'"'"'s reason and publishes nothing
 
 output="$(run_release "$version")" || fail 'a good release failed'
 grep -q "^gh release create v${version} .*/Nightloch.pkg .*--latest" "$work/log" || fail 'not published as the latest Release'
+grep -qF 'After the next Heartbeat reports a version change, you and your Partners can see it on the Dashboard.' "$work/log" || fail 'the Release notes do not explain the Dashboard notice'
 grep -q '^xcrun stapler staple' "$work/log" || fail 'the ticket was not stapled'
 [[ "$output" == *"Published Nightloch ${version}"* ]] || fail 'no confirmation'
 
