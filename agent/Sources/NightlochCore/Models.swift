@@ -56,11 +56,15 @@ public struct ProcessSnapshot: Sendable, Equatable, Codable {
     public let pid: Int32
     public let name: String
     public let executablePath: String?
+    /// A Chrome-engine helper's `--utility-sub-type` value, read only for browser
+    /// helpers. The rest of the command line is never kept.
+    public let utilitySubType: String?
 
-    public init(pid: Int32, name: String, executablePath: String? = nil) {
+    public init(pid: Int32, name: String, executablePath: String? = nil, utilitySubType: String? = nil) {
         self.pid = pid
         self.name = name
         self.executablePath = executablePath
+        self.utilitySubType = utilitySubType
     }
 }
 

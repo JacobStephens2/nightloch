@@ -162,10 +162,45 @@ public final class MacOSProbe: SystemProbe, @unchecked Sendable {
                 procName = "PID \(pid)"
             }
 
-            result.append(ProcessSnapshot(pid: pid, name: procName, executablePath: exePath))
+            // Only a Chrome-engine browser's helpers have a sub-type worth reading (#73).
+            let subType = BrowserDRMDetector.browserName(executablePath: exePath) != nil && procName.contains("Helper")
+                ? readUtilitySubType(pid: pid)
+                : nil
+            result.append(ProcessSnapshot(pid: pid, name: procName, executablePath: exePath, utilitySubType: subType))
         }
 
         return result
+    }
+
+    /// The `--utility-sub-type=` value from a process's arguments. Only that value is
+    /// returned; the rest of the command line (which can hold URLs and profile paths)
+    /// is dropped here.
+    static func readUtilitySubType(pid: pid_t) -> String? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0 else { return nil }
+
+        // Layout: argc, the executable path, NUL padding, then argc NUL-terminated arguments.
+        let argc = buffer.withUnsafeBytes { $0.load(as: Int32.self) }
+        var index = MemoryLayout<Int32>.size
+        while index < size && buffer[index] != 0 { index += 1 }
+        while index < size && buffer[index] == 0 { index += 1 }
+
+        let prefix = Array("--utility-sub-type=".utf8)
+        var seen: Int32 = 0
+        while index < size && seen < argc {
+            let start = index
+            while index < size && buffer[index] != 0 { index += 1 }
+            let argument = buffer[start..<index]
+            if argument.starts(with: prefix) {
+                return String(decoding: argument.dropFirst(prefix.count), as: UTF8.self)
+            }
+            seen += 1
+            index += 1
+        }
+        return nil
     }
 
     public static func readOpenSockets(processes: [ProcessSnapshot]) -> [SocketConnectionSnapshot] {

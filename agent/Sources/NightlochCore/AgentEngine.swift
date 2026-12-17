@@ -51,7 +51,16 @@ public final class AgentEngine: @unchecked Sendable {
             now: snapshot.timestamp,
             macName: snapshot.macName
         )
-        return windowDetections + torDetections + protectedVideoDetections
+        let browserDRMDetections = BrowserDRMDetector.detect(
+            processes: snapshot.processes,
+            timestamp: snapshot.timestamp,
+            macName: snapshot.macName
+        )
+        // Both protected-video checks can name the same browser; it's one Episode.
+        var seen = Set<String>()
+        return (windowDetections + torDetections + protectedVideoDetections + browserDRMDetections).filter {
+            seen.insert("\($0.signal.rawValue)|\($0.subject)").inserted
+        }
     }
 
     /// Returns a detection only when it first appears. Heartbeats carry every
