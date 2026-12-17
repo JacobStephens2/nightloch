@@ -1,4 +1,4 @@
-import { lt } from "semver";
+import { gt, lt } from "semver";
 import { accountPath, FIRST_ACCOUNT_ID } from "./accounts";
 import { ACCESS_REQUESTS_PATH, authLanding, AuthDeps, currentViewer, DashboardViewer, handleAuth, handleLoginRequest, handleLogout, isOperator, loginForm, OPERATOR_AUTH_PATH, OPERATOR_LOGIN_PATH, OPERATOR_MACS_PATH, SIGN_IN_FORM_PATH, signInPath } from "./auth";
 import { handleOperatorAccessRequests } from "./accessRequests";
@@ -7,7 +7,7 @@ import { activeAccountDeparture, cancelAccountDeparture, cancelMacDeparture, del
 import { renderEmailHistory } from "./emailHistory";
 import { createEnrollmentCode } from "./enrollment";
 import { endsOnRecovery, MONITOR_LABELS } from "./episodes";
-import { LATEST_HEARTBEATS_CTE } from "./heartbeats";
+import { LATEST_HEARTBEATS_CTE, MacVersionChange, macVersionChanges } from "./heartbeats";
 import { escapeHtml, htmlPage, redirect } from "./html";
 import { handleAcceptInvitation, handleInvite, invitationLanding, renderPartners } from "./invitations";
 import { MacSupportDetails, macSupportDetails } from "./macs";
@@ -101,6 +101,21 @@ function renderUpdateNotices(macs: MacSupportDetails[], latest: string | null): 
     .filter((mac) => mac.agent_version !== null && lt(mac.agent_version, latest))
     .map((mac) => `<p class="note">${escapeHtml(mac.mac_label)}: Update available (Nightloch ${escapeHtml(latest)}).</p>`)
     .join("\n");
+}
+
+function renderVersionChanges(changes: MacVersionChange[], macLabels: Map<string, string>): string {
+  if (changes.length === 0) return "";
+  const items = changes.map(({ mac_id, mac_name, previous_version, new_version, reported_at_ms }) => {
+    const label = macLabels.get(mac_id) ?? `${mac_name} (${mac_id}, Departed)`;
+    const verb = gt(new_version, previous_version) ? "updated" : "changed";
+    const date = new Date(reported_at_ms).toISOString();
+    const time = formatEastern(reported_at_ms / 1000, { ...DAY_AND_ZONE, year: "numeric", ...TIME });
+    return `<li>${escapeHtml(label)}: Nightloch ${verb} from ${escapeHtml(previous_version)} to ${escapeHtml(new_version)} · <time datetime="${date}">${escapeHtml(time)}</time></li>`;
+  });
+  return `<section aria-labelledby="version-changes-heading">
+<h2 id="version-changes-heading">Nightloch version changes</h2>
+<ul>${items.join("\n")}</ul>
+</section>`;
 }
 
 /** "Dec 11, 11:34 AM – 12:25 PM EST (50m)", or a single time for one sighting. */
@@ -492,6 +507,7 @@ ${other.length > 0 ? `<h2>Other detections</h2>\n${renderEpisodes(other, episode
 <h2>Coverage</h2>
 <table><tr><th>Mac</th><th>Last Heartbeat</th><th>Last ${COVERAGE_WINDOW_DAYS} days</th><th>Checks</th></tr>${macRows || `<tr><td colspan="4" class="muted">No Heartbeats yet.</td></tr>`}</table>
 ${renderMacs(viewer, supportMacs, nowSec, enrollmentCode)}
+${renderVersionChanges(await macVersionChanges(env.DB, accountId), macLabels)}
 ${await renderPartners(env, viewer, nowSec)}
 ${await renderAccountDeparture(env.DB, viewer, nowSec)}
 ${renderFalseAlarms(falseAlarms, episodeMacLabel, nowSec)}

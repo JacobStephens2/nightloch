@@ -1,11 +1,62 @@
 # shellcheck shell=bash
 # Sourced by install.sh and the installer package's postinstall. Tested by enrollment-test.sh.
 
+# Returns 0 for accepted, 1 for refused, 2 for an inconclusive check, and 3 for an empty key file.
+check_signing_key() {
+  local secret_file="$1" server_origin="$2" timestamp signed signature mac_id reply status
+  local body='{"kind":"key-check"}' headers=()
+  timestamp="$(date -u +%s)" || return 2
+  # Read the key from stdin and match the daemon's JSON and legacy key formats.
+  if signed="$(perl -MDigest::SHA=hmac_sha256_hex -MJSON::PP -MEncode=decode,encode,FB_CROAK -0777 -e '
+    # Re-encode before coercing scalars so JSON numbers cannot pass as strings.
+    sub is_string { encode_json([$_[0]]) =~ /\A\["/ }
+    my ($timestamp, $body) = @ARGV;
+    my $key = eval { decode("UTF-8", <STDIN> // "", FB_CROAK) };
+    exit 2 unless defined $key;
+    $key =~ s/\A\s+|\s+\z//g;
+    exit 3 unless length($key);
+    my $mac_id;
+    if ($key =~ /\A\{/) {
+      my $credentials = eval { decode_json(encode("UTF-8", $key)) };
+      exit 2 unless ref($credentials) eq "HASH";
+      ($mac_id, $key) = @$credentials{qw(macId signingKey)};
+      exit 2 unless is_string($mac_id) && $mac_id =~ /\A[a-zA-Z0-9_-]{1,128}\z/
+        && is_string($key) && length($key);
+    }
+    my $prefix = defined($mac_id) ? "mac:$mac_id." : "";
+    print hmac_sha256_hex(encode("UTF-8", "$prefix$timestamp.$body"), encode("UTF-8", $key));
+    print " $mac_id" if defined $mac_id;
+  ' -- "$timestamp" "$body" < "$secret_file")"; then
+    IFS=' ' read -r signature mac_id <<< "$signed"
+  else
+    [[ $? -eq 3 ]] && return 3
+    printf 'The local signing key file is unreadable or invalid.\n'
+    return 2
+  fi
+  if [[ -n "$mac_id" ]]; then
+    headers+=(--header "X-Nightloch-Mac-Id: $mac_id")
+  fi
+  reply="$(printf '%s' "$body" | curl --disable --silent --show-error --proto '=https' \
+    --connect-timeout 10 --max-time 60 --globoff --header 'Content-Type: application/json' \
+    --header "X-Nightloch-Timestamp: $timestamp" --header "X-Nightloch-Signature: $signature" \
+    ${headers[@]+"${headers[@]}"} --data-binary @- --write-out '\n%{http_code}' \
+    "${server_origin}/v1/check-key")" || return 2
+  status="${reply##*$'\n'}"
+  printf '%s' "${reply%$'\n'*}" | perl -MJSON::PP -0777 -e '
+    my $reply = eval { decode_json(<STDIN> // "") };
+    exit 2 unless ref($reply) eq "HASH" && JSON::PP::is_bool($reply->{accepted});
+    exit 0 if $ARGV[0] eq "200" && $reply->{accepted};
+    exit 1 if $ARGV[0] eq "401" && !$reply->{accepted};
+    exit 2;
+  ' -- "$status"
+}
+
 prepare_credentials() (
   set +x
   umask 077
   local secret_file="$1" server_url="$2" secret_dir="${1%/*}"
-  local server_origin code mac_name response status scheme host port
+  local enroll="${3:-enroll_from_terminal}" server_origin scheme host port archive enrollment_note=''
+  local key_status=0 key_check_detail
   # Curl's own parser, not the characters on screen, chooses the host. Userinfo
   # ("@"), a backslash before "@", and a brace glob send the Enrollment Code to
   # another host, or to every host in the set. Allow one literal https host.
@@ -19,20 +70,7 @@ prepare_credentials() (
     return 1
   fi
 
-  if [[ -f "$secret_file" ]]; then
-    chown root:wheel "$secret_file" && chmod 0600 "$secret_file" || return 1
-    if grep -q '[^[:space:]]' "$secret_file"; then
-      echo "==> Reusing existing HMAC key at ${secret_file}"
-      return 0
-    elif [[ $? -ne 1 ]]; then
-      return 1
-    fi
-  elif [[ -e "$secret_file" || -L "$secret_file" ]]; then
-    printf 'Cannot store Nightloch credentials at %s. The path must be a regular file.\n' "$secret_file" >&2
-    return 1
-  fi
-
-  # As with daemon reports, /v1/enroll is rooted at the server origin.
+  # As with daemon reports, the credential endpoints are rooted at the server origin.
   if [[ ! "$server_url" =~ $origin_re ]]; then
     echo 'NIGHTLOCH_SERVER_URL must be an HTTPS URL to enroll this Mac.' >&2
     return 1
@@ -49,12 +87,48 @@ prepare_credentials() (
     server_origin="${server_origin}:${port}"
   fi
 
-  echo "Get an Enrollment Code from your Nightloch Dashboard at ${server_origin}."
+  if [[ -f "$secret_file" ]]; then
+    chown root:wheel "$secret_file" && chmod 0600 "$secret_file" || return 1
+    key_check_detail="$(check_signing_key "$secret_file" "$server_origin")" || key_status=$?
+    case "$key_status" in
+      0)
+        echo "==> Reusing existing HMAC key at ${secret_file}"
+        return 0 ;;
+      1)
+        archive="$(mktemp "${secret_file}.revoked.XXXXXX")" || return 1
+        if ! perl -e 'exit !rename($ARGV[0], $ARGV[1])' -- "$secret_file" "$archive"; then
+          rm -f "$archive"
+          echo "Nightloch refused this Mac's signing key, but the installer could not set it aside." >&2
+          return 1
+        fi
+        echo "Nightloch refused this Mac's signing key. The old key was saved at ${archive}."
+        enrollment_note="Nightloch no longer accepts this Mac's signing key. " ;;
+      3) ;; # An empty file needs initial enrollment.
+      *)
+        echo "Could not check this Mac's signing key with Nightloch. The existing key was kept. ${key_check_detail:-Check your connection and try again.}" >&2
+        return 1 ;;
+    esac
+  elif [[ -e "$secret_file" || -L "$secret_file" ]]; then
+    printf 'Cannot store Nightloch credentials at %s. The path must be a regular file.\n' "$secret_file" >&2
+    return 1
+  fi
+
+  "$enroll" "$secret_file" "$server_origin" "$enrollment_note"
+)
+
+enroll_from_terminal() {
+  local secret_file="$1" server_origin="$2" enrollment_note="$3" code
+  echo "${enrollment_note}Get an Enrollment Code from your Nightloch Dashboard at ${server_origin}."
   if ! IFS= read -r -s -p 'Enrollment Code: ' code || [[ -z "$code" ]]; then
     printf '\nAn Enrollment Code is required to install Nightloch on this Mac.\n' >&2
     return 1
   fi
   printf '\n'
+  enroll_mac "$secret_file" "$server_origin" "$code"
+}
+
+enroll_mac() (
+  local secret_file="$1" server_origin="$2" code="$3" mac_name response status
   mac_name="$(scutil --get ComputerName 2>/dev/null)" || mac_name="$(hostname -s)" || return 1
 
   response="$(mktemp "${secret_file}.XXXXXX")" || return 1

@@ -19,11 +19,12 @@ const START = Date.parse("2026-12-15T18:00:00Z") / 1000;
 const testEnv: Env = { ...env, OPERATOR_EMAIL: OPERATOR };
 
 let now = START;
+let milliseconds = 0;
 let releaseTag = "v1.10.0";
 let releaseStatus = 200;
 const sent: EmailMessage[] = [];
 const overrides = {
-  clock: { now: () => new Date(now * 1000) },
+  clock: { now: () => new Date(now * 1000 + milliseconds) },
   mailSender: { async send(message: EmailMessage) { sent.push(message); } },
   onionooFetcher: async () => '{"relays":[]}',
   releaseFetcher: async () => Response.json({ tag_name: releaseTag }, { status: releaseStatus }),
@@ -49,11 +50,11 @@ async function signIn(email: string, prefix = "") {
   return response.headers.get("Set-Cookie")!.split(";")[0];
 }
 
-async function heartbeat(macId: keyof typeof signingKeys, name: string, version?: unknown) {
+async function heartbeat(macId: keyof typeof signingKeys, name: string, version?: unknown, heartbeatEnv = testEnv) {
   const body = JSON.stringify({
     ...heartbeatContract,
     macName: name,
-    timestamp: new Date(now * 1000).toISOString(),
+    timestamp: new Date(now * 1000 + milliseconds).toISOString(),
     agentVersion: version,
   });
   const response = await worker.fetch(new Request(ORIGIN + "/v1/heartbeat", {
@@ -64,7 +65,7 @@ async function heartbeat(macId: keyof typeof signingKeys, name: string, version?
       "X-Nightloch-Signature": await signPayload(signingKeys[macId], now, body, macId),
     },
     body,
-  }), testEnv);
+  }), heartbeatEnv);
   expect(response.status).toBe(200);
 }
 
@@ -80,13 +81,17 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   now = START;
+  milliseconds = 0;
   releaseTag = "v1.10.0";
   releaseStatus = 200;
   sent.length = 0;
   await env.DB.batch([
     env.DB.prepare("DELETE FROM heartbeats"),
     env.DB.prepare("DELETE FROM latest_release"),
-    env.DB.prepare("UPDATE macs SET last_heartbeat_at = NULL, last_heartbeat_mac_name = NULL, agent_version = NULL"),
+    env.DB.prepare("DELETE FROM mac_version_changes"),
+    env.DB.prepare("DELETE FROM mac_departures"),
+    env.DB.prepare("INSERT OR IGNORE INTO macs (id, account_id) VALUES ('legacy', 1)"),
+    env.DB.prepare("UPDATE macs SET last_heartbeat_at = NULL, last_heartbeat_at_ms = NULL, last_heartbeat_mac_name = NULL, agent_version = NULL"),
     env.DB.prepare("UPDATE macs SET account_id = 2 WHERE id <> 'legacy'"),
   ]);
 });
@@ -240,4 +245,155 @@ it("shows the installed version for each registered Mac on its Account Dashboard
   const page = await (await request("/dashboard", undefined, cookie)).text();
   const rows = page.match(/<tr>[\s\S]*?<\/tr>/g) ?? [];
   expect(rows.some((row) => row.includes("Alex Mac") && row.includes("1.9.0"))).toBe(true);
+});
+
+it("shows each Nightloch version change on the Account Dashboard without emailing", async () => {
+  const monitoredCookie = await signIn(env.MONITORED_USER_EMAIL);
+  const partnerCookie = await signIn(PARTNER);
+  const otherAccountCookie = await signIn(SECOND_USER);
+  const emailCount = sent.length;
+  const dashboard = async (cookie: string, path = "/dashboard") => {
+    const response = await request(path, undefined, cookie);
+    expect(response.status).toBe(200);
+    return response.text();
+  };
+
+  await heartbeat("legacy", "Alex <Mac>", "0.1.0");
+  expect(await dashboard(partnerCookie)).not.toContain("Nightloch version changes");
+
+  now += 60;
+  await Promise.all([
+    heartbeat("legacy", "Alex <Mac>", "0.2.0"),
+    heartbeat("legacy", "Alex <Mac>", "0.2.0"),
+  ]);
+  now += 60;
+  await heartbeat("legacy", "Alex <Mac>");
+  await heartbeat("legacy", "Alex <Mac>", "invalid version");
+  await heartbeat("legacy", "Alex <Mac>", "0.1.0");
+  now += 60;
+  await heartbeat("legacy", "Alex <Mac>", "0.1.0");
+
+  for (const cookie of [partnerCookie, monitoredCookie]) {
+    const page = await dashboard(cookie);
+    expect(page).toMatch(/Alex &lt;Mac&gt;: Nightloch updated from 0\.1\.0 to 0\.2\.0.*Dec 15, 2026, 1:01 PM EST/);
+    expect(page).toMatch(/Alex &lt;Mac&gt;: Nightloch changed from 0\.2\.0 to 0\.1\.0.*Dec 15, 2026, 1:02 PM EST/);
+    expect(page.match(/Nightloch (?:updated|changed) from/g)).toHaveLength(2);
+  }
+  expect(await dashboard(otherAccountCookie, "/accounts/2/dashboard")).not.toContain("Nightloch version changes");
+  expect(sent).toHaveLength(emailCount);
+});
+
+function pauseHeartbeatWrite() {
+  let signalWriteStarted!: () => void;
+  let finishWrite!: () => void;
+  const writeStarted = new Promise<void>((resolve) => { signalWriteStarted = resolve; });
+  const paused = new Promise<void>((resolve) => { finishWrite = resolve; });
+  const delayedDB = {
+    prepare: env.DB.prepare.bind(env.DB),
+    async batch(statements: D1PreparedStatement[]) {
+      signalWriteStarted();
+      await paused;
+      return env.DB.batch(statements);
+    },
+  } as D1Database;
+  return { heartbeatEnv: { ...testEnv, DB: delayedDB }, writeStarted, finishWrite };
+}
+
+it("keeps both version changes when Heartbeat writes finish out of arrival order", async () => {
+  const cookie = await signIn(PARTNER);
+  await heartbeat("legacy", "Alex Mac", "0.1.0");
+  const { heartbeatEnv, writeStarted, finishWrite } = pauseHeartbeatWrite();
+  now += 60;
+  const upgrade = heartbeat("legacy", "Alex Mac", "0.2.0", heartbeatEnv);
+  await writeStarted;
+  try {
+    now += 1;
+    await heartbeat("legacy", "Alex Mac", "0.1.0");
+  } finally {
+    finishWrite();
+    await upgrade;
+  }
+  const html = await (await request("/dashboard", undefined, cookie)).text();
+  expect(html).toContain("Nightloch updated from 0.1.0 to 0.2.0");
+  expect(html).toContain("Nightloch changed from 0.2.0 to 0.1.0");
+});
+
+it("orders version reports received in the same second by receipt", async () => {
+  const cookie = await signIn(PARTNER);
+  await heartbeat("legacy", "Alex Mac", "0.1.0");
+  const { heartbeatEnv, writeStarted, finishWrite } = pauseHeartbeatWrite();
+  now += 60;
+  milliseconds = 100;
+  const old = heartbeat("legacy", "Alex Mac", "0.1.0", heartbeatEnv);
+  await writeStarted;
+  try {
+    milliseconds = 900;
+    await heartbeat("legacy", "Alex Mac", "0.2.0");
+  } finally {
+    finishWrite();
+    await old;
+  }
+  const html = await (await request("/dashboard", undefined, cookie)).text();
+  expect(html).toContain("Nightloch updated from 0.1.0 to 0.2.0");
+  expect(html).not.toContain("Nightloch changed from 0.2.0 to 0.1.0");
+  expect(html).toMatch(/<tr><td>Alex Mac<\/td><td>.*<\/td><td>0\.2\.0<\/td><\/tr>/);
+});
+
+it("shows the installed version as unknown after a versionless Heartbeat", async () => {
+  const cookie = await signIn(PARTNER);
+  await heartbeat("legacy", "Alex Mac", "0.2.0");
+  await worker.scheduled({ cron: "0 * * * *" } as ScheduledController, testEnv);
+  now += 60;
+  await heartbeat("legacy", "Alex Mac");
+  const html = await (await request("/dashboard", undefined, cookie)).text();
+  expect(html).toContain("<tr><td>Alex Mac</td>");
+  expect(html).toContain("<td>Unknown</td>");
+  expect(html).not.toContain("Alex Mac: Update available");
+});
+
+it("retains version notices after a Mac Departure completes", async () => {
+  const userCookie = await signIn(env.MONITORED_USER_EMAIL);
+  const partnerCookie = await signIn(PARTNER);
+  await heartbeat("legacy", "Alex Mac", "0.1.0");
+  now += 60;
+  await heartbeat("legacy", "Alex Mac", "0.2.0");
+  const departure = await request("/dashboard/departure", { action: "start", macId: "legacy" }, userCookie);
+  expect(departure.status).toBe(303);
+  now += 8 * 86_400;
+  await worker.scheduled({ cron: "* * * * *" } as ScheduledController, testEnv);
+  const html = await (await request("/dashboard", undefined, partnerCookie)).text();
+  expect(html).toContain("No Macs yet.");
+  expect(html).toContain("Nightloch updated from 0.1.0 to 0.2.0");
+});
+
+it.each([
+  {
+    test: "distinguishes version notices for same-name Macs after one Mac departs",
+    jamieFrom: "0.1.0",
+    jamieTo: "0.2.0",
+    notice: /<li>([^<]+): Nightloch updated from 0\.1\.0 to 0\.2\.0/g,
+  },
+  {
+    test: "distinguishes version histories of same-named Macs after one departs",
+    jamieFrom: "2.0.0",
+    jamieTo: "2.1.0",
+    notice: /<li>([^<]+): Nightloch updated from (?:0\.1\.0 to 0\.2\.0|2\.0\.0 to 2\.1\.0)/g,
+  },
+])("$test", async ({ jamieFrom, jamieTo, notice }) => {
+  await env.DB.prepare("UPDATE macs SET account_id = 1 WHERE id = 'jamie'").run();
+  const userCookie = await signIn(env.MONITORED_USER_EMAIL);
+  const partnerCookie = await signIn(PARTNER);
+  await heartbeat("legacy", "Shared Mac", "0.1.0");
+  await heartbeat("jamie", "Shared Mac", jamieFrom);
+  now += 60;
+  await heartbeat("legacy", "Shared Mac", "0.2.0");
+  await heartbeat("jamie", "Shared Mac", jamieTo);
+  const departure = await request("/dashboard/departure", { action: "start", macId: "legacy" }, userCookie);
+  expect(departure.status).toBe(303);
+  now += 8 * 86_400;
+  await worker.scheduled({ cron: "* * * * *" } as ScheduledController, testEnv);
+  const html = await (await request("/dashboard", undefined, partnerCookie)).text();
+  const labels = [...html.matchAll(notice)].map((match) => match[1]);
+  expect(labels).toHaveLength(2);
+  expect(new Set(labels).size).toBe(2);
 });

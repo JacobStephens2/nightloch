@@ -152,8 +152,17 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       }
 
       const rawBody = await request.text();
-      const nowSec = Math.floor(getClock().now().getTime() / 1000);
+      const checkingKey = url.pathname === "/v1/check-key";
+      // The HMAC covers the body but not the path. Require a body specific to this check.
+      if (checkingKey && rawBody !== '{"kind":"key-check"}') {
+        return jsonResponse({ error: "Invalid key check payload" }, 400);
+      }
+      const receivedAtMs = getClock().now().getTime();
+      const nowSec = Math.floor(receivedAtMs / 1000);
       const auth = await authenticateMac(request, rawBody, env, nowSec);
+      if (checkingKey && (auth.ok || "keyRefused" in auth)) {
+        return jsonResponse({ accepted: auth.ok }, auth.ok ? 200 : 401);
+      }
       if (!auth.ok) {
         return jsonResponse({ error: auth.reason }, 401);
       }
@@ -184,7 +193,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           ? null
           : await unconfirmedSilence(env.DB, mac.mac_id, nowSec);
 
-        await recordHeartbeat(env.DB, mac, payload, nowSec);
+        await recordHeartbeat(env.DB, mac, payload, receivedAtMs);
 
         await env.DB.prepare("DELETE FROM mac_uninstall_state WHERE mac_id = ?")
           .bind(mac.mac_id)

@@ -104,7 +104,7 @@ gh release create "$tag" "$installer" --repo "$REPO" --target "$commit" --title 
 
 SHA-256 of Nightloch.pkg: \`${checksum}\`
 
-Installing asks for an Enrollment Code from your Nightloch Dashboard. Installing over an earlier version keeps this Mac's enrollment and permissions, and your Partners are told it was reinstalled." ||
+Reinstalling keeps this Mac's permissions and reuses a signing key Nightloch still accepts. On a first install or if Nightloch refuses the existing signing key, enter an Enrollment Code from your Nightloch Dashboard. Your Partners are told when a Mac is enrolled. After the next Heartbeat reports a version change, you and your Partners can see it on the Dashboard." ||
   stop "GitHub did not accept the Release. Check the Releases page: if a draft or tag ${tag} was left behind, delete it before trying again."
 
 echo "Published Nightloch ${version}: https://github.com/${REPO}/releases/tag/${tag}"
