@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# Sourced by install.sh. Tested by enrollment-test.sh.
+# Sourced by install.sh and the installer package's postinstall. Tested by enrollment-test.sh.
 
 prepare_credentials() (
   set +x

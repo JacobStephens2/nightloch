@@ -4,18 +4,15 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "${REPO_ROOT}/scripts/launchd.sh"
 source "${REPO_ROOT}/scripts/enrollment.sh"
+source "${REPO_ROOT}/scripts/services.sh"
 BIN_DIR="/usr/local/libexec"
 SECRET_DIR="/etc/nightloch"
 SECRET_FILE="${SECRET_DIR}/hmac.key"
-DAEMON_PLIST="/Library/LaunchDaemons/com.nightloch.daemon.plist"
 
 TARGET_USER="${SUDO_USER:-$USER}"
-TARGET_UID="$(id -u "$TARGET_USER")"
-TARGET_HOME="$(dscl . -read "/Users/${TARGET_USER}" NFSHomeDirectory | awk '{print $2}')"
-AGENT_PLIST="${TARGET_HOME}/Library/LaunchAgents/com.nightloch.agent.plist"
 
 SERVER_URL="${NIGHTLOCH_SERVER_URL:-https://app.nightloch.com}"
-WATCHDOG_URL="${NIGHTLOCH_WATCHDOG_URL:-}"
+WATCHDOG_URL="${NIGHTLOCH_WATCHDOG_URL:-$(watchdog_url_in_place)}"
 
 if [[ $EUID -ne 0 ]]; then
   echo "Run with sudo: sudo $0" >&2
@@ -44,78 +41,7 @@ codesign --force --sign - --identifier com.nightloch.daemon \
 codesign --force --sign - --identifier com.nightloch.agent \
   -r='designated => identifier "com.nightloch.agent"' "${BIN_DIR}/nightloch-agent"
 
-echo "==> Installing LaunchDaemon (${DAEMON_PLIST})..."
-cat > "$DAEMON_PLIST" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>com.nightloch.daemon</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>${BIN_DIR}/nightlochd</string>
-  </array>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>NIGHTLOCH_SERVER_URL</key>
-    <string>${SERVER_URL}</string>
-    <key>NIGHTLOCH_SECRET_PATH</key>
-    <string>${SECRET_FILE}</string>
-    <key>NIGHTLOCH_WATCHDOG_URL</key>
-    <string>${WATCHDOG_URL}</string>
-  </dict>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>StandardOutPath</key>
-  <string>/var/log/nightlochd.log</string>
-  <key>StandardErrorPath</key>
-  <string>/var/log/nightlochd.err.log</string>
-</dict>
-</plist>
-PLIST
-chown root:wheel "$DAEMON_PLIST"
-chmod 0644 "$DAEMON_PLIST"
-
-echo "==> Installing LaunchAgent (${AGENT_PLIST})..."
-mkdir -p "${TARGET_HOME}/Library/LaunchAgents"
-cat > "$AGENT_PLIST" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>com.nightloch.agent</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>${BIN_DIR}/nightloch-agent</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>StandardOutPath</key>
-  <string>${TARGET_HOME}/Library/Logs/nightloch-agent.log</string>
-  <key>StandardErrorPath</key>
-  <string>${TARGET_HOME}/Library/Logs/nightloch-agent.err.log</string>
-</dict>
-</plist>
-PLIST
-chown "${TARGET_USER}:staff" "$AGENT_PLIST"
-chmod 0644 "$AGENT_PLIST"
-
-echo "==> Loading launchd jobs..."
-# Try both jobs even if the first fails: each reports on its own.
-failed=0
-reload_job system com.nightloch.daemon "$DAEMON_PLIST" || failed=1
-reload_job "gui/${TARGET_UID}" com.nightloch.agent "$AGENT_PLIST" || failed=1
-if ((failed)); then
-  echo "" >&2
-  echo "Nightloch is installed but NOT fully running. See the errors above." >&2
-  exit 1
-fi
+install_services "$BIN_DIR" "$SECRET_FILE" "$SERVER_URL" "$WATCHDOG_URL" "$TARGET_USER"
 
 echo ""
 echo "Nightloch installed and running."

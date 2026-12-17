@@ -1,5 +1,6 @@
 .obsidian/
 agent/.build/
+dist/
 server/node_modules/
 server/.wrangler/
 

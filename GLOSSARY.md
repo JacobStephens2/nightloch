@@ -103,3 +103,7 @@ _Avoid_: signup, registration
 **Coverage**:
 How much of a period the Mac was awake and sending Heartbeats, explained as asleep or shut down, explained as offline, or silent without explanation.
 _Avoid_: uptime
+
+**Release**:
+A numbered, signed Nightloch installer published for anyone to download and compare with the source. A Mac running an older one shows Update available on the Dashboard; installing is always done by the **Monitored User**. See ADR 0007.
+_Avoid_: build, update (as a noun), version (fine in prose)

@@ -1,0 +1,76 @@
+#!/bin/bash
+# The installer package's postinstall, run as root after the signed binaries are in
+# /usr/local/libexec. Asks the person at the Mac for an Enrollment Code (unless this
+# Mac is already enrolled), starts Nightloch, then walks through the two permissions.
+set -uo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+source "${here}/launchd.sh"
+source "${here}/enrollment.sh"
+source "${here}/services.sh"
+
+BIN_DIR="/usr/local/libexec"
+SECRET_FILE="/etc/nightloch/hmac.key"
+SERVER_URL="https://app.nightloch.com"
+ATTEMPTS=3
+
+console_user="$(stat -f %Su /dev/console)"
+if [[ -z "$console_user" || "$console_user" == root || "$console_user" == loginwindow ]]; then
+  echo "Nightloch needs someone logged in at this Mac to finish setup. Log in, then run the installer again." >&2
+  exit 1
+fi
+console_uid="$(id -u "$console_user")" || { echo "Could not look up the logged-in user ${console_user}." >&2; exit 1; }
+
+# as_user <command...>: run in the logged-in person's session, where dialogs and System Settings appear.
+as_user() { launchctl asuser "$console_uid" sudo -u "$console_user" "$@"; }
+
+# ask_code <message>: prints the code typed, or fails if the person cancels.
+ask_code() {
+  as_user osascript -e 'on run argv' \
+    -e 'display dialog (item 1 of argv) default answer "" with hidden answer with title "Nightloch" buttons {"Cancel", "Enroll"} default button "Enroll" cancel button "Cancel" with icon note' \
+    -e 'text returned of result' -e 'end run' "$1"
+}
+
+# tell_user <message> <button for later> <button to go ahead>: succeeds if they go ahead.
+tell_user() {
+  [[ "$(as_user osascript -e 'on run argv' \
+    -e 'button returned of (display dialog (item 1 of argv) with title "Nightloch" buttons {item 2 of argv, item 3 of argv} default button 2 with icon note)' \
+    -e 'end run' "$1" "$2" "$3" 2>/dev/null)" == "$3" ]]
+}
+
+enroll() {
+  local message="Enter the Enrollment Code from your Nightloch Dashboard (${SERVER_URL}). Each code works once." code error attempt
+  for ((attempt = 1; attempt <= ATTEMPTS; attempt++)); do
+    code="$(ask_code "$message")" || { echo "Setup was cancelled before this Mac was enrolled." >&2; return 1; }
+    if error="$(printf '%s\n' "$code" | prepare_credentials "$SECRET_FILE" "$SERVER_URL" 2>&1 >/dev/null)"; then
+      return 0
+    fi
+    echo "$error" >&2
+    message="${error##*$'\n'} Get a new Enrollment Code from your Dashboard and try again."
+  done
+  return 1
+}
+
+# The same test prepare_credentials uses for "already enrolled".
+if [[ -f "$SECRET_FILE" ]] && grep -q '[^[:space:]]' "$SECRET_FILE"; then
+  prepare_credentials "$SECRET_FILE" "$SERVER_URL" </dev/null || exit 1
+else
+  enroll || exit 1
+fi
+
+install_services "$BIN_DIR" "$SECRET_FILE" "$SERVER_URL" "$(watchdog_url_in_place)" "$console_user" || exit 1
+
+# Permissions can only be granted by the person at the Mac, in System Settings.
+if tell_user "Nightloch is running. One permission is left: Screen Recording, so it can notice video that screen capture can't see. It never keeps or sends what's on screen.
+
+Click Open: System Settings opens at Screen & System Audio Recording, and Finder shows nightloch-agent. Drag it into the list and turn it on." "Later" "Open"; then
+  as_user open -R "${BIN_DIR}/nightloch-agent"
+  as_user open "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+fi
+if tell_user "Last, Full Disk Access lets Nightloch check that your other accountability app still has its Screen Recording permission. It only reads macOS's permission list and never changes it.
+
+Click Open: System Settings opens at Full Disk Access, and Finder shows nightlochd. Drag it into the list and turn it on." "Later" "Open"; then
+  as_user open -R "${BIN_DIR}/nightlochd"
+  as_user open "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
+fi
+exit 0

@@ -2,6 +2,8 @@ import { valid } from "semver";
 
 export const RELEASE_REFRESH_CRON = "0 * * * *";
 const LATEST_RELEASE_URL = "https://api.github.com/repos/JacobStephens2/nightloch/releases/latest";
+/** scripts/release.sh attaches the installer under this name, so this link always gets the latest one. */
+export const LATEST_INSTALLER_URL = "https://github.com/JacobStephens2/nightloch/releases/latest/download/Nightloch.pkg";
 
 /** Refresh once per hour so serving a Dashboard never depends on GitHub being reachable. */
 export async function refreshLatestRelease(db: D1Database, fetchRelease: typeof fetch = fetch): Promise<void> {
