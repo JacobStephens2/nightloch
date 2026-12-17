@@ -77,7 +77,7 @@ echo 'ok: an interrupted exchange points to the Dashboard before a retry'
 printf 'accepted\n' | prepare_credentials "$key" "$server_url" > /dev/null
 expected="$(printf '{"macId":"%s","signingKey":"%s"}' "$mac_id" "$signing_key")"
 [[ "$(<"$key")" == "$expected" ]]
-[[ "$(LC_ALL=C ls -ld "$key")" == '-rw------- '* ]]
+[[ "$(stat -f %Sp "$key")" == '-rw-------' ]]
 echo 'ok: enrollment stores both credentials with mode 0600'
 
 requests="$(<"$work/requests")"

@@ -22,6 +22,14 @@ It never captures what's on the screen. Partners get event facts only: what, whe
 
 The design reasons are in [`docs/adr/`](docs/adr/), and the terms are defined in [`GLOSSARY.md`](GLOSSARY.md). Start with [ADR 0001](docs/adr/0001-report-only-silence-is-a-report.md): report only, and silence is a report.
 
+## Installing
+
+Download the signed installer from the [latest Release](https://github.com/JacobStephens2/nightloch/releases/latest). It asks for an Enrollment Code from your Nightloch Dashboard, then walks you through allowing Screen Recording and Full Disk Access. Installing a newer Release over it keeps the Mac's enrollment and permissions. There are no automatic updates ([ADR 0007](docs/adr/0007-signed-installer-from-github-releases-no-auto-update.md)): the Dashboard says when one is available.
+
+To build from source instead: `sudo ./scripts/install.sh`.
+
+Releases are made on the Operator's Mac with `scripts/release.sh <version>`. It builds, signs, notarizes and publishes the installer, and stops without publishing if signing or notarization fails.
+
 ## Limits
 
 Nightloch makes impulsive evasion visible. It isn't built to stop someone determined to forge its reports ([ADR 0002](docs/adr/0002-tamper-evident-against-impulse-not-forgery.md)), and it can't see other devices. The weekly Report lists what it can't see.

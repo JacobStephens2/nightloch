@@ -1,4 +1,4 @@
-# Sourced by install.sh. Tested by launchd-test.sh.
+# Sourced by install.sh and the installer package's postinstall. Tested by launchd-test.sh.
 
 LAUNCHD_WAIT_SECONDS="${LAUNCHD_WAIT_SECONDS:-15}"
 

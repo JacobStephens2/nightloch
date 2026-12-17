@@ -73,7 +73,7 @@ describe("nightloch.com", () => {
   });
 
   beforeEach(async () => {
-    await env.DB.exec("DELETE FROM access_requests; DELETE FROM sent_emails;");
+    await env.DB.exec("DELETE FROM access_requests; DELETE FROM sent_emails; DELETE FROM latest_release;");
   });
 
   it("shows the Nightloch page with a sign-in link in the header and a request-access form", async () => {
@@ -107,6 +107,18 @@ describe("nightloch.com", () => {
     const diagrams = html.match(/<svg[^>]*role="img"[^>]*aria-label="[^"]+"/g) ?? [];
     expect(diagrams).toHaveLength(2);
     expect(html).not.toMatch(/<svg[\s\S]*?<script/);
+  });
+
+  it("links to the latest Release's installer once there is one", async () => {
+    const { get } = setup();
+    const before = await (await get("https://nightloch.com/")).text();
+    expect(before).not.toContain("/releases/");
+
+    await env.DB.prepare("INSERT INTO latest_release (id, version) VALUES (1, '1.2.0')").run();
+    const home = await get("https://nightloch.com/");
+    expect(
+      await textAt(home, 'a[href="https://github.com/JacobStephens2/nightloch/releases/latest/download/Nightloch.pkg"]')
+    ).toBe("Download Nightloch 1.2.0 for Mac");
   });
 
   it("sends www to the bare domain", async () => {

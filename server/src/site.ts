@@ -1,3 +1,4 @@
+import { LATEST_INSTALLER_URL, latestReleaseVersion } from "./releases";
 import { normalizeEmail, operatorEmail } from "./accounts";
 import { ACCESS_REQUEST_DAYS } from "./accessRequests";
 import { ACCESS_REQUESTS_PATH, isValidEmail } from "./auth";
@@ -145,7 +146,10 @@ function requestForm(values: { name?: string; email?: string; note?: string } = 
 </form>`;
 }
 
-function homePage(): Response {
+function homePage(latestVersion: string | null): Response {
+  const download = latestVersion
+    ? `\n    <a class="button ghost" href="${LATEST_INSTALLER_URL}">Download Nightloch ${escapeHtml(latestVersion)} for Mac</a>`
+    : "";
   return sitePage(
     "Nightloch · Accountability that notices when it's being got around",
     `<div class="hero"><div class="wrap hero-grid">
@@ -154,8 +158,8 @@ function homePage(): Response {
   <p>Nightloch is for someone who wants to stop looking at pornography and has chosen to put friction and accountability in place. It watches your Mac for the quiet ways around your other accountability tools, and tells your accountability&nbsp;partners.</p>
   <div class="cta">
     <a class="button" href="#request">Request access</a>
-    <a class="button ghost" href="${CODE_URL}">Read the source</a>
-  </div>
+    <a class="button ghost" href="${CODE_URL}">Read the source</a>${download}
+  </div>${latestVersion ? `\n  <p class="fine">The installer asks for an Enrollment Code from your Nightloch Dashboard.</p>` : ""}
   </div>
   <figure class="mail" aria-label="An example Alert email a Partner receives">
     <div class="mail-bar"><span></span><span></span><span></span></div>
@@ -368,7 +372,7 @@ async function handleAccessRequest(request: Request, env: Env, deps: SiteDeps): 
 /** Every request to nightloch.com. The app's pages and API are never served here. */
 export async function handleSiteRequest(request: Request, env: Env, deps: SiteDeps): Promise<Response> {
   const url = new URL(request.url);
-  if (url.pathname === "/" && request.method === "GET") return homePage();
+  if (url.pathname === "/" && request.method === "GET") return homePage(await latestReleaseVersion(env.DB));
   if (url.pathname === PRIVACY_PATH && request.method === "GET") return privacyPage();
   if (url.pathname === "/request-access" && request.method === "POST") return handleAccessRequest(request, env, deps);
   return sitePage("Not found · Nightloch", `<div class="message"><div class="wrap"><h1>Page not found</h1><p class="lead"><a href="/">Back to Nightloch</a></p></div></div>`, 404);

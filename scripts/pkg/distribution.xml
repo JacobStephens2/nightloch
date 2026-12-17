@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- release.sh fills in @VERSION@ and signs the product with the Developer ID Installer certificate. -->
+<installer-gui-script minSpecVersion="2">
+    <title>Nightloch @VERSION@</title>
+    <options customize="never" require-scripts="true" hostArchitectures="arm64,x86_64"/>
+    <domains enable_localSystem="true" enable_anywhere="false" enable_currentUserHome="false"/>
+    <allowed-os-versions>
+        <os-version min="14.2"/>
+    </allowed-os-versions>
+    <choices-outline>
+        <line choice="default">
+            <line choice="com.nightloch.installer"/>
+        </line>
+    </choices-outline>
+    <choice id="default"/>
+    <choice id="com.nightloch.installer" visible="false">
+        <pkg-ref id="com.nightloch.installer"/>
+    </choice>
+    <pkg-ref id="com.nightloch.installer" version="@VERSION@" onConclusion="none">Nightloch-component.pkg</pkg-ref>
+</installer-gui-script>
