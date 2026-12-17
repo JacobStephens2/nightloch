@@ -258,3 +258,47 @@ it("keeps Access Request details out of a Partner's Email History even when the 
   expect(history).toContain("Failed");
   for (const value of Object.values(fields)) expect(history).not.toContain(value);
 });
+
+it("notifies the first Partner before delivering an Invitation created as they join", async () => {
+  let joinBeforeSave: (() => Promise<Response>) | undefined;
+  let accepted: Response | undefined;
+  // Pause the real D1 batch to order the concurrent Worker requests deterministically.
+  const DB = new Proxy(env.DB, {
+    get(db, key) {
+      if (key === "batch") {
+        return async (statements: D1PreparedStatement[]) => {
+          if (joinBeforeSave) {
+            const join = joinBeforeSave;
+            joinBeforeSave = undefined;
+            accepted = await join();
+          }
+          return db.batch(statements);
+        };
+      }
+      const value = Reflect.get(db, key, db);
+      return typeof value === "function" ? value.bind(db) : value;
+    },
+  });
+  const { fetch, openLink, sent, signIn } = setup({ DB });
+  await fetch("https://nightloch.com/request-access", { name: "Robin", email: "robin@example.org" });
+  const operator = await signIn(OPERATOR, "/operator/login");
+  const id = approvalId(await (await fetch(REQUESTS, undefined, operator)).text());
+  expect((await fetch(REQUESTS, { id }, operator)).status).toBe(303);
+  const signedIn = await openLink(sent.at(-1)!);
+  const dashboard = signedIn.headers.get("Location")!;
+  const cookie = signedIn.headers.get("Set-Cookie")!.split(";")[0];
+  const alex = "alex@example.org";
+  const sam = "sam@example.org";
+  expect((await fetch(dashboard + "/invite", { name: "Alex", email: alex }, cookie)).status).toBe(303);
+  const token = sent.at(-1)!.text.match(/\/invite\?token=([a-f0-9]{64})/)![1];
+
+  joinBeforeSave = () => fetch("/invite", { token });
+  const nextStart = sent.length;
+  expect((await fetch(dashboard + "/invite", { name: "Sam", email: sam }, cookie)).status).toBe(303);
+  expect(accepted?.status).toBe(303);
+  expect(sent.slice(nextStart)).toMatchObject([
+    { to: [alex], subject: "Nightloch: Alex is now a Partner" },
+    { to: [alex], subject: "Nightloch: Sam was invited as a Partner" },
+    { to: [sam], subject: "You're invited to be a Nightloch Partner" },
+  ]);
+});

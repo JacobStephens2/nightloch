@@ -3,11 +3,12 @@ import { AuthDeps, DashboardViewer, isValidEmail, SIGN_IN_FORM_PATH, startSessio
 import { randomToken, sha256Hex, TOKEN_PATTERN } from "./crypto";
 import { DEFAULT_FROM_EMAIL } from "./email";
 import { escapeHtml, htmlPage, redirect } from "./html";
-import { Env } from "./types";
+import { EmailMessage, Env } from "./types";
 
 export const INVITATION_TTL_SECONDS = 7 * 86_400;
 const INVITATION_TTL_DAYS = INVITATION_TTL_SECONDS / 86_400;
 export const MAX_NAME_LENGTH = 80;
+const MAX_NOTIFICATION_ROUNDS = 3;
 const PRIVACY_URL = "https://nightloch.com/privacy";
 const WATCHDOG_GUIDE_URL = "https://github.com/JacobStephens2/nightloch/blob/main/docs/partner-watchdog-guide.md";
 
@@ -32,22 +33,47 @@ function refusal(accountId: number, title: string, message: string, status: numb
 const NOT_TOLD = (accountId: number) =>
   refusal(accountId, "Nothing changed", "The Partners couldn't be emailed, so nothing was changed. Please try again later.", 503);
 
+// Invitation writes bind the Account ID at ?1 and the notified addresses at ?4.
+const ROSTER_ALLOWS_INVITATION = `(
+  NOT EXISTS (SELECT 1 FROM partners WHERE account_id = ?1)
+  OR EXISTS (SELECT 1 FROM partners WHERE account_id = ?1 AND active = 1)
+)`;
+const ACTIVE_PARTNERS_NOTIFIED = `NOT EXISTS (
+  SELECT 1 FROM partners WHERE account_id = ?1 AND active = 1
+    AND email NOT IN (SELECT value FROM json_each(?4))
+)`;
+
 /** Why this address can't be invited, or null if it can. Every Partner row counts, removed ones too. */
 async function inviteRefusal(env: Env, accountId: number, monitored: string, name: string, email: string): Promise<string | null> {
   if (name.length === 0 || name.length > MAX_NAME_LENGTH || !isValidEmail(email)) {
     return `Give a name (up to ${MAX_NAME_LENGTH} characters) and an email address.`;
   }
   if (mailbox(email) === mailbox(monitored)) return "You can't be your own Partner.";
-  const { results } = await env.DB.prepare("SELECT email, active FROM partners WHERE account_id = ?")
-    .bind(accountId).all<{ email: string; active: number }>();
+  const { results } = await env.DB.prepare(
+    `SELECT email, active, ${ROSTER_ALLOWS_INVITATION} AS can_invite FROM partners WHERE account_id = ?1`
+  ).bind(accountId).all<{ email: string; active: number; can_invite: number }>();
   const match = results.find((p) => mailbox(p.email) === mailbox(email));
   if (match) {
     return match.active
       ? "That address already belongs to a Partner."
       : "That address belongs to a removed Partner. Bringing them back takes a change to the database.";
   }
-  if (results.length > 0 && !results.some((p) => p.active)) return "There's no active Partner to tell about the invitation.";
+  if (results[0]?.can_invite === 0) return "There's no active Partner to tell about the invitation.";
   return null;
+}
+
+async function commitAfterNotifyingPartners(
+  notify: (alreadyNotified: ReadonlySet<string>) => Promise<EmailMessage | null>,
+  commit: (notifiedEmails: string) => Promise<boolean>
+): Promise<boolean> {
+  const notified = new Set<string>();
+  for (let round = 0; round < MAX_NOTIFICATION_ROUNDS; round++) {
+    const notice = await notify(notified);
+    for (const email of notice?.to ?? []) notified.add(email);
+    // A Partner can join during the send. Each write checks that the current roster has been told.
+    if (await commit(JSON.stringify([...notified]))) return true;
+  }
+  return false;
 }
 
 /**
@@ -66,29 +92,42 @@ export async function handleInvite(request: Request, env: Env, viewer: Dashboard
   const refused = await inviteRefusal(env, accountId, monitored, name, email);
   if (refused) return refusal(accountId, "Invitation not sent", refused, 400);
   const mailSender = deps.mailSenderFor(accountId);
+  const token = randomToken();
+  const tokenHash = await sha256Hex(token);
 
   try {
-    await mailSender.notifyPartners(
-      `Nightloch: ${name} was invited as a Partner`,
-      `${monitored} invited ${name} (${email}) to be a Partner.
+    const saved = await commitAfterNotifyingPartners(
+      (alreadyNotified) => mailSender.notifyPartners(
+        `Nightloch: ${name} was invited as a Partner`,
+        `${monitored} invited ${name} (${email}) to be a Partner.
 
 ${name} becomes a Partner only by accepting within ${INVITATION_TTL_DAYS} days. You'll get another email if they do. Every Partner gets the same Alerts and Reports, and any Partner can mark an Episode as Talked About.
 
-If you don't know who this is, ask about it.`
+If you don't know who this is, ask about it.`,
+        { alreadyNotified }
+      ),
+      async (notifiedEmails) => {
+        // A saved Invitation replaces earlier links to the same address.
+        const [inserted] = await env.DB.batch([
+          env.DB.prepare(
+            `INSERT INTO invitations (token_hash, account_id, name, email, invited_at, expires_at)
+             SELECT ?5, id, ?2, ?3, ?6, ?7 FROM accounts WHERE id = ?1
+               AND ${ROSTER_ALLOWS_INVITATION}
+               AND ${ACTIVE_PARTNERS_NOTIFIED}`
+          ).bind(accountId, name, email, notifiedEmails, tokenHash, deps.nowSec, deps.nowSec + INVITATION_TTL_SECONDS),
+          env.DB.prepare(
+            `DELETE FROM invitations WHERE account_id = ?1 AND email = ?2 AND accepted_at IS NULL
+               AND token_hash <> ?3 AND EXISTS (SELECT 1 FROM invitations WHERE token_hash = ?3)`
+          ).bind(accountId, email, tokenHash),
+        ]);
+        return inserted.meta.changes === 1;
+      }
     );
+    if (!saved) return NOT_TOLD(accountId);
   } catch (err) {
-    console.error("could not tell Partners about an invitation", err);
+    console.error("could not notify Partners and save an invitation", err);
     return NOT_TOLD(accountId);
   }
-
-  // A new invitation to the same address replaces any earlier link.
-  const token = randomToken();
-  await env.DB.batch([
-    env.DB.prepare("DELETE FROM invitations WHERE account_id = ? AND email = ? AND accepted_at IS NULL").bind(accountId, email),
-    env.DB.prepare(
-      "INSERT INTO invitations (token_hash, account_id, name, email, invited_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)"
-    ).bind(await sha256Hex(token), accountId, name, email, deps.nowSec, deps.nowSec + INVITATION_TTL_SECONDS),
-  ]);
 
   const origin = new URL(request.url).origin;
   await mailSender.send({
@@ -160,30 +199,23 @@ export async function handleAcceptInvitation(request: Request, env: Env, deps: A
 
   try {
     const sender = deps.mailSenderFor(accountId);
-    const notified = new Set<string>();
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const notice = await sender.notifyPartners(
+    const added = await commitAfterNotifyingPartners(
+      (alreadyNotified) => sender.notifyPartners(
         `Nightloch: ${row.name} is now a Partner`,
         `${row.name} (${row.email}) accepted the invitation and is now a Partner. They'll get the same Alerts and Reports as everyone else.`,
-        { additionalRecipients: [row.email], alreadyNotified: notified, idempotencyScope: `invite-accept/${tokenHash}` }
-      );
-      for (const email of notice?.to ?? []) notified.add(email);
-      // A Partner can join during the send. Commit only when the current roster has been told.
-      const inserted = await env.DB.prepare(
-        `INSERT INTO partners (account_id, name, email, is_primary, active)
-         SELECT id, ?2, ?3, 0, 1 FROM accounts WHERE id = ?1
-           AND (
-             NOT EXISTS (SELECT 1 FROM partners WHERE account_id = ?1)
-             OR EXISTS (SELECT 1 FROM partners WHERE account_id = ?1 AND active = 1)
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM partners WHERE account_id = ?1 AND active = 1
-               AND email NOT IN (SELECT value FROM json_each(?4))
-           )`
-      ).bind(accountId, row.name, row.email, JSON.stringify([...notified])).run();
-      if (inserted.meta.changes === 1) return startSession(env, accountId, row.email, deps.nowSec);
-      if (!notice) break;
-    }
+        { additionalRecipients: [row.email], alreadyNotified, idempotencyScope: `invite-accept/${tokenHash}` }
+      ),
+      async (notifiedEmails) => {
+        const inserted = await env.DB.prepare(
+          `INSERT INTO partners (account_id, name, email, is_primary, active)
+           SELECT id, ?2, ?3, 0, 1 FROM accounts WHERE id = ?1
+             AND ${ROSTER_ALLOWS_INVITATION}
+             AND ${ACTIVE_PARTNERS_NOTIFIED}`
+        ).bind(accountId, row.name, row.email, notifiedEmails).run();
+        return inserted.meta.changes === 1;
+      }
+    );
+    if (added) return startSession(env, accountId, row.email, deps.nowSec);
   } catch (err) {
     console.error("could not tell Partners about an acceptance", err);
   }
