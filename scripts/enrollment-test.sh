@@ -170,7 +170,8 @@ if output="$(printf 'accepted\n' | prepare_credentials "$key" "$server_url" 2>&1
   exit 1
 fi
 [[ "$(<"$key")" == "$malformed_credentials" && "$(<"$work/requests")" == "$requests" ]]
-echo 'ok: malformed credentials are kept without making a request'
+[[ "$output" == *'existing key was kept'* && "$output" == *'local signing key file is unreadable or invalid'* ]]
+echo 'ok: setup keeps malformed credentials and explains the local error without making a request'
 
 for partial_key in '' $' \t\n' $'\302\240'; do
   printf '%s' "$partial_key" > "$key"

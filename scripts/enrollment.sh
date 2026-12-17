@@ -30,6 +30,7 @@ check_signing_key() {
     IFS=' ' read -r signature mac_id <<< "$signed"
   else
     [[ $? -eq 3 ]] && return 3
+    printf 'The local signing key file is unreadable or invalid.\n'
     return 2
   fi
   if [[ -n "$mac_id" ]]; then
@@ -54,7 +55,8 @@ prepare_credentials() (
   set +x
   umask 077
   local secret_file="$1" server_url="$2" secret_dir="${1%/*}"
-  local enroll="${3:-enroll_from_terminal}" server_origin scheme host port archive enrollment_note='' key_status=0
+  local enroll="${3:-enroll_from_terminal}" server_origin scheme host port archive enrollment_note=''
+  local key_status=0 key_check_detail
   # Curl's own parser, not the characters on screen, chooses the host. Userinfo
   # ("@"), a backslash before "@", and a brace glob send the Enrollment Code to
   # another host, or to every host in the set. Allow one literal https host.
@@ -87,7 +89,7 @@ prepare_credentials() (
 
   if [[ -f "$secret_file" ]]; then
     chown root:wheel "$secret_file" && chmod 0600 "$secret_file" || return 1
-    check_signing_key "$secret_file" "$server_origin" || key_status=$?
+    key_check_detail="$(check_signing_key "$secret_file" "$server_origin")" || key_status=$?
     case "$key_status" in
       0)
         echo "==> Reusing existing HMAC key at ${secret_file}"
@@ -103,7 +105,7 @@ prepare_credentials() (
         enrollment_note="Nightloch no longer accepts this Mac's signing key. " ;;
       3) ;; # An empty file needs initial enrollment.
       *)
-        echo "Could not check this Mac's signing key with Nightloch. The existing key was kept. Check your connection and try again." >&2
+        echo "Could not check this Mac's signing key with Nightloch. The existing key was kept. ${key_check_detail:-Check your connection and try again.}" >&2
         return 1 ;;
     esac
   elif [[ -e "$secret_file" || -L "$secret_file" ]]; then
