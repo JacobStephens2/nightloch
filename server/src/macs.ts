@@ -1,4 +1,4 @@
-import { verifySignedRequest } from "./hmac";
+import { readSignatureHeaders, verifySignedRequest } from "./hmac";
 import { Env } from "./types";
 
 const LEGACY_MAC_ID = "legacy";
@@ -58,6 +58,9 @@ export async function authenticateMac(request: Request, rawBody: string, env: En
   const macId = claimedId ?? LEGACY_MAC_ID;
   if (!MAC_ID_PATTERN.test(macId)) return { ok: false as const, reason: "Invalid Mac ID" };
 
+  const headers = readSignatureHeaders(request, nowSec);
+  if (!headers.ok) return headers;
+
   const row = await env.DB.prepare("SELECT account_id, signing_key FROM macs WHERE id = ?")
     .bind(macId)
     .first<{ account_id: number; signing_key: string | null }>();
@@ -66,7 +69,8 @@ export async function authenticateMac(request: Request, rawBody: string, env: En
     return { ok: false as const, reason: "Unknown Mac key", keyRefused: true as const };
   }
 
-  const auth = await verifySignedRequest(request, rawBody, key, nowSec, claimedId);
-  if (!auth.ok) return auth;
+  if (!(await verifySignedRequest(headers, rawBody, key, claimedId))) {
+    return { ok: false as const, reason: "Invalid signature", keyRefused: true as const };
+  }
   return { ok: true as const, mac_id: macId, account_id: row.account_id };
 }

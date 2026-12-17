@@ -43,9 +43,9 @@ fake_key_check() {
     [[ "${headers[*]}" != *'X-Nightloch-Mac-Id:'* ]] || return 1
   fi
 
-  case "${key_status:-accepted}" in
+  case "${fake_key_status:-accepted}" in
     accepted) printf '{"accepted":true}\n200' ;;
-    refused) printf '{"accepted":false}\n401' ;;
+    refused) printf '{ "accepted": false }\n401' ;;
     other-401) printf '{"error":"Unknown Mac key"}\n401' ;;
     unavailable) return 28 ;;
   esac
@@ -135,10 +135,10 @@ cmp "$key" "$work/operator-key"
 [[ "$(<"$work/requests")" == "$requests"$'\nkey check' ]]
 echo 'ok: reinstall checks and reuses the legacy signing key without a code'
 
-for key_status in unavailable other-401; do
+for fake_key_status in unavailable other-401; do
   requests="$(<"$work/requests")"
   if output="$(printf 'accepted\n' | prepare_credentials "$key" "$server_url" 2>&1)"; then
-    echo "FAIL: reinstall continued after an inconclusive key check ($key_status)" >&2
+    echo "FAIL: reinstall continued after an inconclusive key check ($fake_key_status)" >&2
     exit 1
   fi
   cmp "$key" "$work/operator-key"
@@ -150,7 +150,7 @@ for key_status in unavailable other-401; do
 done
 echo 'ok: a network failure or an unrelated 401 preserves the signing key and explains why setup stopped'
 
-key_status=refused
+fake_key_status=refused
 requests="$(<"$work/requests")"
 output="$(printf 'accepted\n' | prepare_credentials "$key" "$server_url" 2>&1)"
 [[ "$(<"$key")" == "$expected" && "$output" == *'Enrollment Code'* ]]
@@ -159,12 +159,22 @@ archives=("$key".revoked.*)
 [[ "${#archives[@]}" == 1 ]]
 cmp "${archives[0]}" "$work/operator-key"
 perl -e 'exit (((stat($ARGV[0]))[2] & 0777) != 0600)' "${archives[0]}"
-unset key_status
+unset fake_key_status
 echo 'ok: a refused key is set aside before enrollment with a new code'
 
-for partial_key in '' $' \t\n'; do
+requests="$(<"$work/requests")"
+malformed_credentials='{"macId":"legacy","signingKey":1234}'
+printf '%s' "$malformed_credentials" > "$key"
+if output="$(printf 'accepted\n' | prepare_credentials "$key" "$server_url" 2>&1)"; then
+  echo 'FAIL: setup accepted a JSON number as a signing key' >&2
+  exit 1
+fi
+[[ "$(<"$key")" == "$malformed_credentials" && "$(<"$work/requests")" == "$requests" ]]
+echo 'ok: malformed credentials are kept without making a request'
+
+for partial_key in '' $' \t\n' $'\302\240'; do
   printf '%s' "$partial_key" > "$key"
-  printf 'accepted\n' | prepare_credentials "$key" "$server_url" > /dev/null
+  printf 'accepted\n' | LC_ALL=C prepare_credentials "$key" "$server_url" > /dev/null
   if [[ "$(<"$key")" != "$expected" ]]; then
     echo 'FAIL: installer reported success but did not replace the empty signing key' >&2
     exit 1

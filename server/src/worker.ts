@@ -159,7 +159,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       }
       const nowSec = Math.floor(getClock().now().getTime() / 1000);
       const auth = await authenticateMac(request, rawBody, env, nowSec);
-      if (checkingKey && (auth.ok || auth.keyRefused)) {
+      if (checkingKey && (auth.ok || "keyRefused" in auth)) {
         return jsonResponse({ accepted: auth.ok }, auth.ok ? 200 : 401);
       }
       if (!auth.ok) {

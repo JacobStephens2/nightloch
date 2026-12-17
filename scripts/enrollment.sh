@@ -1,31 +1,37 @@
 # shellcheck shell=bash
 # Sourced by install.sh and the installer package's postinstall. Tested by enrollment-test.sh.
 
-# Returns 0 for accepted, 1 for refused, and 2 when the server's decision is unknown.
+# Returns 0 for accepted, 1 for refused, 2 for an inconclusive check, and 3 for an empty key file.
 check_signing_key() {
-  local secret_file="$1" server_origin="$2" timestamp signed signature mac_id reply
+  local secret_file="$1" server_origin="$2" timestamp signed signature mac_id reply status
   local body='{"kind":"key-check"}' headers=()
   timestamp="$(date -u +%s)" || return 2
   # Read the key from stdin and match the daemon's JSON and legacy key formats.
-  signed="$(perl -MDigest::SHA=hmac_sha256_hex -MJSON::PP -MEncode=decode,encode,FB_CROAK -0777 -e '
+  if signed="$(perl -MDigest::SHA=hmac_sha256_hex -MJSON::PP -MEncode=decode,encode,FB_CROAK -0777 -e '
+    # Re-encode before coercing scalars so JSON numbers cannot pass as strings.
+    sub is_string { encode_json([$_[0]]) =~ /\A\["/ }
     my ($timestamp, $body) = @ARGV;
     my $key = eval { decode("UTF-8", <STDIN> // "", FB_CROAK) };
-    exit 1 unless defined $key;
+    exit 2 unless defined $key;
     $key =~ s/\A\s+|\s+\z//g;
+    exit 3 unless length($key);
     my $mac_id;
     if ($key =~ /\A\{/) {
       my $credentials = eval { decode_json(encode("UTF-8", $key)) };
-      exit 1 unless ref($credentials) eq "HASH";
+      exit 2 unless ref($credentials) eq "HASH";
       ($mac_id, $key) = @$credentials{qw(macId signingKey)};
-      exit 1 unless defined($mac_id) && $mac_id =~ /\A[a-zA-Z0-9_-]{1,128}\z/
-        && defined($key) && !ref($key) && length($key);
+      exit 2 unless is_string($mac_id) && $mac_id =~ /\A[a-zA-Z0-9_-]{1,128}\z/
+        && is_string($key) && length($key);
     }
-    exit 1 unless length($key);
     my $prefix = defined($mac_id) ? "mac:$mac_id." : "";
     print hmac_sha256_hex(encode("UTF-8", "$prefix$timestamp.$body"), encode("UTF-8", $key));
     print " $mac_id" if defined $mac_id;
-  ' -- "$timestamp" "$body" < "$secret_file")" || return 2
-  IFS=' ' read -r signature mac_id <<< "$signed"
+  ' -- "$timestamp" "$body" < "$secret_file")"; then
+    IFS=' ' read -r signature mac_id <<< "$signed"
+  else
+    [[ $? -eq 3 ]] && return 3
+    return 2
+  fi
   if [[ -n "$mac_id" ]]; then
     headers+=(--header "X-Nightloch-Mac-Id: $mac_id")
   fi
@@ -34,18 +40,21 @@ check_signing_key() {
     --header "X-Nightloch-Timestamp: $timestamp" --header "X-Nightloch-Signature: $signature" \
     ${headers[@]+"${headers[@]}"} --data-binary @- --write-out '\n%{http_code}' \
     "${server_origin}/v1/check-key")" || return 2
-  case "$reply" in
-    $'{"accepted":true}\n200') return 0 ;;
-    $'{"accepted":false}\n401') return 1 ;;
-    *) return 2 ;;
-  esac
+  status="${reply##*$'\n'}"
+  printf '%s' "${reply%$'\n'*}" | perl -MJSON::PP -0777 -e '
+    my $reply = eval { decode_json(<STDIN> // "") };
+    exit 2 unless ref($reply) eq "HASH" && JSON::PP::is_bool($reply->{accepted});
+    exit 0 if $ARGV[0] eq "200" && $reply->{accepted};
+    exit 1 if $ARGV[0] eq "401" && !$reply->{accepted};
+    exit 2;
+  ' -- "$status"
 }
 
 prepare_credentials() (
   set +x
   umask 077
   local secret_file="$1" server_url="$2" secret_dir="${1%/*}"
-  local enroll="${3:-enroll_from_terminal}" server_origin scheme host port archive enrollment_note=''
+  local enroll="${3:-enroll_from_terminal}" server_origin scheme host port archive enrollment_note='' key_status=0
   # Curl's own parser, not the characters on screen, chooses the host. Userinfo
   # ("@"), a backslash before "@", and a brace glob send the Enrollment Code to
   # another host, or to every host in the set. Allow one literal https host.
@@ -78,26 +87,25 @@ prepare_credentials() (
 
   if [[ -f "$secret_file" ]]; then
     chown root:wheel "$secret_file" && chmod 0600 "$secret_file" || return 1
-    if grep -q '[^[:space:]]' "$secret_file"; then
-      if check_signing_key "$secret_file" "$server_origin"; then
+    check_signing_key "$secret_file" "$server_origin" || key_status=$?
+    case "$key_status" in
+      0)
         echo "==> Reusing existing HMAC key at ${secret_file}"
-        return 0
-      elif [[ $? -ne 1 ]]; then
+        return 0 ;;
+      1)
+        archive="$(mktemp "${secret_file}.revoked.XXXXXX")" || return 1
+        if ! perl -e 'exit !rename($ARGV[0], $ARGV[1])' -- "$secret_file" "$archive"; then
+          rm -f "$archive"
+          echo "Nightloch refused this Mac's signing key, but the installer could not set it aside." >&2
+          return 1
+        fi
+        echo "Nightloch refused this Mac's signing key. The old key was saved at ${archive}."
+        enrollment_note="Nightloch no longer accepts this Mac's signing key. " ;;
+      3) ;; # An empty file needs initial enrollment.
+      *)
         echo "Could not check this Mac's signing key with Nightloch. The existing key was kept. Check your connection and try again." >&2
-        return 1
-      fi
-
-      archive="$(mktemp "${secret_file}.revoked.XXXXXX")" || return 1
-      if ! perl -e 'exit !rename($ARGV[0], $ARGV[1])' -- "$secret_file" "$archive"; then
-        rm -f "$archive"
-        echo "Nightloch refused this Mac's signing key, but the installer could not set it aside." >&2
-        return 1
-      fi
-      echo "Nightloch refused this Mac's signing key. The old key was saved at ${archive}."
-      enrollment_note="Nightloch no longer accepts this Mac's signing key. "
-    elif [[ $? -ne 1 ]]; then
-      return 1
-    fi
+        return 1 ;;
+    esac
   elif [[ -e "$secret_file" || -L "$secret_file" ]]; then
     printf 'Cannot store Nightloch credentials at %s. The path must be a regular file.\n' "$secret_file" >&2
     return 1

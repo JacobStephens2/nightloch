@@ -230,9 +230,11 @@ it("checks active, unknown and revoked keys without recording a Heartbeat or not
   const stale = await checkKey(MAC_ID, KEY, NOW / 1000 - 301);
   expect(stale.status).toBe(401);
   expect(await stale.json()).not.toHaveProperty("accepted");
-  const unsigned = await request("/v1/check-key", { method: "POST", body: '{"kind":"key-check"}' });
-  expect(unsigned.status).toBe(401);
-  expect(await unsigned.json()).not.toHaveProperty("accepted");
+  for (const headers of [undefined, { "X-Nightloch-Mac-Id": "unknown-mac" }]) {
+    const unsigned = await request("/v1/check-key", { method: "POST", body: '{"kind":"key-check"}', headers });
+    expect(unsigned.status).toBe(401);
+    expect(await unsigned.json()).not.toHaveProperty("accepted");
+  }
   expect(await (await dashboard(monitoredUser)).text()).toContain("No Heartbeats yet.");
   expect(sent).toHaveLength(0);
 
@@ -243,6 +245,13 @@ it("checks active, unknown and revoked keys without recording a Heartbeat or not
   const revoked = await checkKey();
   expect(revoked.status).toBe(401);
   expect(await revoked.json()).toEqual({ accepted: false });
+});
+
+it("gives no key decision for a stale check from a synthetic unknown Mac", async () => {
+  const { checkKey } = setup();
+  const stale = await checkKey("unknown-mac", KEY, NOW / 1000 - 301);
+  expect(stale.status).toBe(401);
+  expect(await stale.json()).not.toHaveProperty("accepted");
 });
 
 it("retries failed notices in order and keeps concurrent requests from starting the same Departure twice", async () => {
