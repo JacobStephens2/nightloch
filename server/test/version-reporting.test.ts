@@ -86,6 +86,7 @@ beforeEach(async () => {
   await env.DB.batch([
     env.DB.prepare("DELETE FROM heartbeats"),
     env.DB.prepare("DELETE FROM latest_release"),
+    env.DB.prepare("DELETE FROM mac_version_changes"),
     env.DB.prepare("UPDATE macs SET last_heartbeat_at = NULL, last_heartbeat_mac_name = NULL, agent_version = NULL"),
     env.DB.prepare("UPDATE macs SET account_id = 2 WHERE id <> 'legacy'"),
   ]);
@@ -240,4 +241,40 @@ it("shows the installed version for each registered Mac on its Account Dashboard
   const page = await (await request("/dashboard", undefined, cookie)).text();
   const rows = page.match(/<tr>[\s\S]*?<\/tr>/g) ?? [];
   expect(rows.some((row) => row.includes("Alex Mac") && row.includes("1.9.0"))).toBe(true);
+});
+
+it("shows each Nightloch version change on the Account Dashboard without emailing", async () => {
+  const monitoredCookie = await signIn(env.MONITORED_USER_EMAIL);
+  const partnerCookie = await signIn(PARTNER);
+  const otherAccountCookie = await signIn(SECOND_USER);
+  const emailCount = sent.length;
+  const dashboard = async (cookie: string, path = "/dashboard") => {
+    const response = await request(path, undefined, cookie);
+    expect(response.status).toBe(200);
+    return response.text();
+  };
+
+  await heartbeat("legacy", "Alex <Mac>", "0.1.0");
+  expect(await dashboard(partnerCookie)).not.toContain("Nightloch version changes");
+
+  now += 60;
+  await Promise.all([
+    heartbeat("legacy", "Alex <Mac>", "0.2.0"),
+    heartbeat("legacy", "Alex <Mac>", "0.2.0"),
+  ]);
+  now += 60;
+  await heartbeat("legacy", "Alex <Mac>");
+  await heartbeat("legacy", "Alex <Mac>", "invalid version");
+  await heartbeat("legacy", "Alex <Mac>", "0.1.0");
+  now += 60;
+  await heartbeat("legacy", "Alex <Mac>", "0.1.0");
+
+  for (const cookie of [partnerCookie, monitoredCookie]) {
+    const page = await dashboard(cookie);
+    expect(page).toMatch(/Alex &lt;Mac&gt;: Nightloch updated from 0\.1\.0 to 0\.2\.0.*Dec 15, 2026, 1:01 PM EST/);
+    expect(page).toMatch(/Alex &lt;Mac&gt;: Nightloch changed from 0\.2\.0 to 0\.1\.0.*Dec 15, 2026, 1:02 PM EST/);
+    expect(page.match(/Nightloch (?:updated|changed) from/g)).toHaveLength(2);
+  }
+  expect(await dashboard(otherAccountCookie, "/accounts/2/dashboard")).not.toContain("Nightloch version changes");
+  expect(sent).toHaveLength(emailCount);
 });

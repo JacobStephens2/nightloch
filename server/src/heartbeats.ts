@@ -13,6 +13,22 @@ export const LATEST_HEARTBEATS_CTE = `WITH latest AS (
   )
 )`;
 
+export interface MacVersionChange {
+  mac_id: string;
+  previous_version: string;
+  new_version: string;
+  reported_at: number;
+}
+
+export async function macVersionChanges(db: D1Database, accountId: number): Promise<MacVersionChange[]> {
+  const { results } = await db.prepare(
+    `SELECT mac_id, previous_version, new_version, reported_at FROM mac_version_changes
+     WHERE mac_id IN (SELECT id FROM macs WHERE account_id = ?)
+     ORDER BY reported_at DESC, id DESC`
+  ).bind(accountId).all<MacVersionChange>();
+  return results;
+}
+
 /** Keep the first and latest Heartbeat facts after raw history ages out. */
 export async function recordHeartbeat(db: D1Database, mac: Mac, payload: HeartbeatPayload, nowSec: number): Promise<void> {
   const version = typeof payload.agentVersion === "string" && valid(payload.agentVersion) ? payload.agentVersion : null;
@@ -40,7 +56,7 @@ export async function recordHeartbeat(db: D1Database, mac: Mac, payload: Heartbe
          first_reported_at = CASE WHEN added_at IS NULL THEN MIN(COALESCE(first_reported_at, ?1), ?1) ELSE first_reported_at END,
          last_heartbeat_at = CASE WHEN incoming.is_latest THEN ?1 ELSE last_heartbeat_at END,
          last_heartbeat_mac_name = CASE WHEN incoming.is_latest THEN ?2 ELSE last_heartbeat_mac_name END,
-         agent_version = CASE WHEN incoming.is_latest THEN ?3 ELSE agent_version END
+         agent_version = CASE WHEN incoming.is_latest THEN COALESCE(?3, agent_version) ELSE agent_version END
        FROM incoming WHERE macs.id = incoming.id`
     ).bind(nowSec, mac.mac_name, version, mac.mac_id),
   ]);
