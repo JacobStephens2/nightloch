@@ -121,6 +121,14 @@ describe("nightloch.com", () => {
     ).toBe("Download Nightloch 1.2.0 for Mac");
   });
 
+  it("says how to get started, in order: request access, invite a Partner, install on the Mac", async () => {
+    const { get } = setup();
+    const html = await (await get("https://nightloch.com/")).text();
+    const start = html.slice(html.indexOf('id="start"'), html.indexOf('id="request"'));
+    const steps = [...start.matchAll(/<h3>([^<]+)<\/h3>/g)].map((m) => m[1]);
+    expect(steps).toEqual(["Request access", "Invite a partner", "Install on your Mac"]);
+  });
+
   it("sends www to the bare domain", async () => {
     const { get } = setup();
     const res = await get("https://www.nightloch.com/anything");
