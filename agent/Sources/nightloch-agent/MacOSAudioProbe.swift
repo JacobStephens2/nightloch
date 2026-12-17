@@ -68,8 +68,8 @@ public enum MacOSAudioProbe {
     }
 
     private static func processName(_ pid: pid_t) -> String {
-        var buffer = [CChar](repeating: 0, count: 256)
+        var buffer = [UInt8](repeating: 0, count: 256)
         let length = proc_name(pid, &buffer, UInt32(buffer.count))
-        return length > 0 ? String(cString: buffer) : ""
+        return length > 0 ? String(decoding: buffer.prefix(Int(length)), as: UTF8.self) : ""
     }
 }
