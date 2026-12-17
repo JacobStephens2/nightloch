@@ -105,11 +105,11 @@ function renderUpdateNotices(macs: MacSupportDetails[], latest: string | null): 
 
 function renderVersionChanges(changes: MacVersionChange[], macLabels: Map<string, string>): string {
   if (changes.length === 0) return "";
-  const items = changes.map(({ mac_id, mac_name, previous_version, new_version, reported_at }) => {
-    const label = macLabels.get(mac_id) ?? mac_name;
+  const items = changes.map(({ mac_id, mac_name, previous_version, new_version, reported_at_ms }) => {
+    const label = macLabels.get(mac_id) ?? `${mac_name} (${mac_id}, Departed)`;
     const verb = gt(new_version, previous_version) ? "updated" : "changed";
-    const date = new Date(reported_at * 1000).toISOString();
-    const time = formatEastern(reported_at, { ...DAY_AND_ZONE, year: "numeric", ...TIME });
+    const date = new Date(reported_at_ms).toISOString();
+    const time = formatEastern(reported_at_ms / 1000, { ...DAY_AND_ZONE, year: "numeric", ...TIME });
     return `<li>${escapeHtml(label)}: Nightloch ${verb} from ${escapeHtml(previous_version)} to ${escapeHtml(new_version)} · <time datetime="${date}">${escapeHtml(time)}</time></li>`;
   });
   return `<section aria-labelledby="version-changes-heading">
