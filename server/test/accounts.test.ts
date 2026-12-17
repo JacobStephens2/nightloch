@@ -43,7 +43,7 @@ function workerEnv(overrides: Partial<Env> = {}): Env {
   };
 }
 
-async function heartbeatAt(worker: ReturnType<typeof createWorker>, sec: number, e: Env): Promise<Response> {
+async function heartbeatAt(worker: ReturnType<typeof createWorker>, sec: number, e: Env, macId: string | null = null): Promise<Response> {
   const body = JSON.stringify({ ...heartbeatContract, timestamp: new Date(sec * 1000).toISOString() });
   return worker.fetch(
     new Request("https://app.nightloch.com/v1/heartbeat", {
@@ -51,7 +51,8 @@ async function heartbeatAt(worker: ReturnType<typeof createWorker>, sec: number,
       headers: {
         "Content-Type": "application/json",
         "X-Nightloch-Timestamp": String(sec),
-        "X-Nightloch-Signature": await signPayload(env.HMAC_SECRET, sec, body),
+        "X-Nightloch-Signature": await signPayload(env.HMAC_SECRET, sec, body, macId),
+        ...(macId === null ? {} : { "X-Nightloch-Mac-Id": macId }),
       },
       body,
     }),
@@ -105,6 +106,20 @@ async function seedSingleUserServer(): Promise<void> {
     )
   );
   await env.DB.batch(statements);
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO heartbeats
+         (mac_name, serial, uptime_seconds, received_at, monitors_json, relay_list_version, active_detections_json)
+       SELECT 'Former Mac name', serial, uptime_seconds, ?, monitors_json, relay_list_version, active_detections_json
+       FROM heartbeats WHERE mac_name = ?`
+    ).bind(T0 - 3_600, heartbeatContract.macName),
+    env.DB.prepare(
+      `INSERT INTO gap_state (mac_name, alert_sent_at, gap_started_at)
+       VALUES ('Former Mac name', ?, ?)`
+    ).bind(T0 - 2_900, T0 - 3_600),
+    env.DB.prepare("INSERT INTO power_notices (mac_name, kind, received_at) VALUES ('Former Mac name', 'shutdown', ?)")
+      .bind(T0 - 3_000),
+  ]);
 }
 
 describe("Accounts: the single-user server becomes Account #1", () => {
@@ -113,12 +128,22 @@ describe("Accounts: the single-user server becomes Account #1", () => {
     await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
   });
 
+  it("ignores an old-name shutdown notice after migration", async () => {
+    const later = T0 + 11 * 60;
+    const mail = new FakeMailSender();
+    const worker = createWorker({ clock: new FakeClock(later), mailSender: mail });
+    expect((await heartbeatAt(worker, later, workerEnv())).status).toBe(200);
+    expect(mail.sent).toEqual([]);
+  });
+
   it("keeps accepting Heartbeats and sends nothing: no Alert, no config-change Alert, no Heartbeat Gap", async () => {
     const clock = new FakeClock(T0);
     const mail = new FakeMailSender();
-    const worker = createWorker({ clock, mailSender: mail });
+    const worker = createWorker({ clock, mailSender: mail, onionooFetcher: async () => '{"relays":[]}' });
 
     expect((await heartbeatAt(worker, T0, workerEnv())).status).toBe(200);
+    // The updated agent's signed Mac ID uses the same key as the installed agent.
+    expect((await heartbeatAt(worker, T0, workerEnv(), "legacy")).status).toBe(200);
     await worker.scheduled({} as ScheduledController, workerEnv());
     clock.advanceSeconds(60);
     expect((await heartbeatAt(worker, T0 + 60, workerEnv())).status).toBe(200);

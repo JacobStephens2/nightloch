@@ -33,7 +33,7 @@ describe("Losing the network", () => {
 
   beforeEach(async () => {
     await env.DB.exec(
-      "DELETE FROM partners; DELETE FROM heartbeats; DELETE FROM episodes; DELETE FROM config_baseline; DELETE FROM monitor_states; DELETE FROM gap_state; DELETE FROM power_notices; DELETE FROM coverage_rollups; DELETE FROM uninstall_state; DELETE FROM report_state; DELETE FROM offline_periods;"
+      "DELETE FROM partners; DELETE FROM heartbeats; DELETE FROM episodes; DELETE FROM account_config_baseline; DELETE FROM mac_monitor_states; DELETE FROM mac_gap_state; DELETE FROM mac_power_notices; DELETE FROM mac_coverage_rollups; DELETE FROM mac_uninstall_state; DELETE FROM account_report_state; DELETE FROM mac_offline_periods;"
     );
     await env.DB.prepare("INSERT INTO partners (name, email, is_primary, active) VALUES ('P', 'partner@example.com', 1, 1)").run();
   });
@@ -108,7 +108,7 @@ describe("Losing the network", () => {
     ).results;
   const coverage = () =>
     env.DB.prepare(
-      "SELECT SUM(explained_sleep_minutes) AS sleep, SUM(unexplained_gap_minutes) AS gap, SUM(offline_minutes) AS offline FROM coverage_rollups"
+      "SELECT SUM(explained_sleep_minutes) AS sleep, SUM(unexplained_gap_minutes) AS gap, SUM(offline_minutes) AS offline FROM mac_coverage_rollups"
     ).first();
 
   it("lists a gap the Mac was offline for under Other detections, with the reason", async () => {
@@ -217,7 +217,7 @@ describe("Losing the network", () => {
     expect((await post("/v1/offline", { ...offlineContract, periods: "all day" }, t0)).status).toBe(400);
     expect((await post("/v1/offline", { ...offlineContract, agentStartedAt: "whenever" }, t0)).status).toBe(400);
     await offline([[t0 - 60, t0 - 120], [t0 + 600, t0 + 900]], t0);
-    expect((await env.DB.prepare("SELECT * FROM offline_periods").all()).results).toEqual([]);
+    expect((await env.DB.prepare("SELECT * FROM mac_offline_periods").all()).results).toEqual([]);
   });
 
   it("shows offline time in the weekly Report", async () => {
@@ -292,7 +292,7 @@ describe("Losing the network", () => {
 
     it("explains starting up with no network, but not a later restart", async () => {
       for (const [agentStart, explained] of [[t0 + 60 * MIN + 20, 1], [t0 + 80 * MIN, 0]]) {
-        await env.DB.exec("DELETE FROM episodes; DELETE FROM heartbeats; DELETE FROM offline_periods; DELETE FROM power_notices;");
+        await env.DB.exec("DELETE FROM episodes; DELETE FROM heartbeats; DELETE FROM mac_offline_periods; DELETE FROM mac_power_notices;");
         const { post, beat, offline } = setup();
         await beat(t0);
         await offline([[agentStart, end]], end, agentStart);

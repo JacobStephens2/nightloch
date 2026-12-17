@@ -1,12 +1,11 @@
-import { monitoredUserEmail, normalizeEmail } from "./accounts";
+import { FIRST_ACCOUNT_ID, monitoredUserEmail, normalizeEmail } from "./accounts";
 import { sha256Hex } from "./crypto";
 import { dashboardOnlySignals } from "./delivery";
-import { getActivePartnerEmails, sendEmailToRecipients } from "./email";
+import { EMAIL_DELIVERY_LEASE_SECONDS, MailSenderForAccount } from "./email";
 import {
   EPISODE_CLOSE_THRESHOLD_SECONDS,
   Env,
   HEARTBEAT_GAP_THRESHOLD_SECONDS,
-  MailSender,
 } from "./types";
 
 interface SecretSummary {
@@ -22,7 +21,6 @@ interface ConfigSnapshot {
   /** Absent in baselines written before dashboard-only delivery existed. */
   dashboardOnlySignals?: string[];
   secrets: {
-    HMAC_SECRET: SecretSummary;
     RESEND_API_KEY: SecretSummary;
   };
 }
@@ -35,19 +33,11 @@ async function summarizeSecret(value: string | undefined): Promise<SecretSummary
   return { present: true, fingerprint: full.slice(0, 12) };
 }
 
-async function buildConfigSnapshot(db: D1Database, env: Env): Promise<ConfigSnapshot> {
-  const partnerEmails = (await getActivePartnerEmails(db)).slice().sort();
-  return {
-    partnerEmails,
-    monitoredUserEmail: await monitoredUserEmail(env),
-    heartbeatGapThresholdSeconds: HEARTBEAT_GAP_THRESHOLD_SECONDS,
-    episodeCloseThresholdSeconds: EPISODE_CLOSE_THRESHOLD_SECONDS,
-    dashboardOnlySignals: dashboardOnlySignals(env),
-    secrets: {
-      HMAC_SECRET: await summarizeSecret(env.HMAC_SECRET),
-      RESEND_API_KEY: await summarizeSecret(env.RESEND_API_KEY),
-    },
-  };
+function diffDeliveryPolicy(prev: ConfigSnapshot, next: ConfigSnapshot): string | null {
+  const before = prev.dashboardOnlySignals ?? [];
+  const after = next.dashboardOnlySignals ?? [];
+  if (JSON.stringify(before) === JSON.stringify(after)) return null;
+  return `Signals recorded on the dashboard but no longer emailed changed:\n  old: ${before.join(", ") || "(none)"}\n  new: ${after.join(", ") || "(none)"}`;
 }
 
 function diffConfigs(prev: ConfigSnapshot, next: ConfigSnapshot): string[] {
@@ -75,87 +65,110 @@ function diffConfigs(prev: ConfigSnapshot, next: ConfigSnapshot): string[] {
     );
   }
 
-  const prevDashboardOnly = prev.dashboardOnlySignals ?? [];
-  const nextDashboardOnly = next.dashboardOnlySignals ?? [];
-  if (JSON.stringify(prevDashboardOnly) !== JSON.stringify(nextDashboardOnly)) {
-    changes.push(
-      `Signals recorded on the dashboard but no longer emailed changed:\n  old: ${prevDashboardOnly.join(", ") || "(none)"}\n  new: ${nextDashboardOnly.join(", ") || "(none)"}`
-    );
-  }
+  const deliveryChange = diffDeliveryPolicy(prev, next);
+  if (deliveryChange) changes.push(deliveryChange);
 
-  for (const key of ["HMAC_SECRET", "RESEND_API_KEY"] as const) {
-    const oldS = prev.secrets[key];
-    const newS = next.secrets[key];
-    if (!oldS.present && newS.present) {
-      changes.push(`Secret ${key} was added.`);
-    } else if (oldS.present && !newS.present) {
-      changes.push(`Secret ${key} was removed.`);
-    } else if (oldS.fingerprint !== newS.fingerprint) {
-      changes.push(`Secret ${key} was rotated.`);
-    }
+  const oldResend = prev.secrets.RESEND_API_KEY;
+  const newResend = next.secrets.RESEND_API_KEY;
+  if (!oldResend.present && newResend.present) {
+    changes.push("Secret RESEND_API_KEY was added.");
+  } else if (oldResend.present && !newResend.present) {
+    changes.push("Secret RESEND_API_KEY was removed.");
+  } else if (oldResend.fingerprint !== newResend.fingerprint) {
+    changes.push("Secret RESEND_API_KEY was rotated.");
   }
 
   return changes;
 }
 
 export async function checkConfigChanges(
-  db: D1Database,
   env: Env,
-  mailSender: MailSender,
+  mailSenderFor: MailSenderForAccount,
   nowSec: number
-): Promise<boolean> {
-  const snapshot = await buildConfigSnapshot(db, env);
-  const snapshotJson = JSON.stringify(snapshot);
-  const configHash = await sha256Hex(snapshotJson);
+): Promise<void> {
+  const { DB: db } = env;
+  const { results: accounts } = await db.prepare(
+    `SELECT accounts.id, monitored_user_email, config_hash, snapshot_json,
+            (SELECT json_group_array(email) FROM partners WHERE account_id = accounts.id AND active = 1) AS partner_emails
+     FROM accounts LEFT JOIN account_config_baseline ON account_config_baseline.account_id = accounts.id
+     ORDER BY accounts.id`
+  ).all<{
+    id: number;
+    monitored_user_email: string;
+    config_hash: string | null;
+    snapshot_json: string | null;
+    partner_emails: string;
+  }>();
+  const resend = await summarizeSecret(env.RESEND_API_KEY);
+  const dashboardOnly = dashboardOnlySignals(env);
+  const updates: D1PreparedStatement[] = [];
 
-  const existing = await db
-    .prepare("SELECT config_hash, snapshot_json FROM config_baseline WHERE id = 1")
-    .first<{ config_hash: string; snapshot_json: string }>();
+  for (const account of accounts) {
+    const id = account.id;
+    const monitored = normalizeEmail(account.monitored_user_email);
+    const snapshot: ConfigSnapshot = {
+      partnerEmails: (JSON.parse(account.partner_emails) as string[]).sort(),
+      monitoredUserEmail: monitored || (id === FIRST_ACCOUNT_ID ? await monitoredUserEmail(env, id) : ""),
+      heartbeatGapThresholdSeconds: HEARTBEAT_GAP_THRESHOLD_SECONDS,
+      episodeCloseThresholdSeconds: EPISODE_CLOSE_THRESHOLD_SECONDS,
+      dashboardOnlySignals: dashboardOnly,
+      secrets: { RESEND_API_KEY: resend },
+    };
+    const snapshotJson = JSON.stringify(snapshot);
+    const configHash = await sha256Hex(snapshotJson);
+    if (account.config_hash === configHash) continue;
 
-  if (!existing) {
-    await db
-      .prepare(
-        "INSERT INTO config_baseline (id, config_hash, snapshot_json, updated_at) VALUES (1, ?, ?, ?)"
-      )
-      .bind(configHash, snapshotJson, nowSec)
-      .run();
-    return false;
+    // Advance the baseline and queue its notification atomically, before any external delivery.
+    updates.push(db.prepare(
+      `INSERT INTO account_config_baseline (account_id, config_hash, snapshot_json, updated_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT(account_id) DO UPDATE SET config_hash = excluded.config_hash,
+         snapshot_json = excluded.snapshot_json, updated_at = excluded.updated_at
+       WHERE account_config_baseline.config_hash = ?`
+    ).bind(id, configHash, snapshotJson, nowSec, account.config_hash));
+
+    if (account.snapshot_json) {
+      const prev = JSON.parse(account.snapshot_json) as ConfigSnapshot;
+      const changes = diffConfigs(prev, snapshot);
+      if (changes.length > 0 && snapshot.partnerEmails.length > 0) {
+        const body = "Nightloch server configuration changed:\n\n" + changes.join("\n");
+        // Only queue a transition if the preceding upsert advanced the baseline.
+        updates.push(db.prepare(
+          `INSERT INTO config_alerts (account_id, body, email_retry_at)
+           SELECT ?, ?, ? WHERE changes() > 0`
+        ).bind(id, body, nowSec));
+      }
+    }
   }
+  if (updates.length > 0) await db.batch(updates);
 
-  if (existing.config_hash === configHash) {
-    return false;
+  // Keep each Account's transitions in order and leave D1 capacity for the other scheduled work.
+  const leasedUntil = nowSec + EMAIL_DELIVERY_LEASE_SECONDS;
+  const { results: pending } = await db.prepare(
+    `UPDATE config_alerts SET email_retry_at = ?
+     WHERE id IN (
+       SELECT alert.id FROM config_alerts alert
+       WHERE alert.email_retry_at <= ? AND NOT EXISTS (
+         SELECT 1 FROM config_alerts older WHERE older.account_id = alert.account_id AND older.id < alert.id
+       )
+       ORDER BY alert.email_retry_at, alert.id LIMIT 4
+     )
+     RETURNING id, account_id, body`
+  ).bind(leasedUntil, nowSec).all<{ id: number; account_id: number; body: string }>();
+
+  const completed: D1PreparedStatement[] = [];
+  for (const alert of pending) {
+    try {
+      await mailSenderFor(alert.account_id).notifyPartners(
+        "Accountability check-in needed (server config)",
+        alert.body
+      );
+      completed.push(db.prepare("DELETE FROM config_alerts WHERE id = ? AND email_retry_at = ?").bind(alert.id, leasedUntil));
+    } catch (err) {
+      console.error("could not send config-change Alert", err);
+      completed.push(db.prepare(
+        "UPDATE config_alerts SET email_retry_at = ? WHERE id = ? AND email_retry_at = ?"
+      ).bind(nowSec, alert.id, leasedUntil));
+    }
   }
-
-  const prev = JSON.parse(existing.snapshot_json) as ConfigSnapshot;
-  const diffLines = diffConfigs(prev, snapshot);
-
-  const unionRecipients = Array.from(
-    new Set([...prev.partnerEmails, ...snapshot.partnerEmails])
-  ).sort();
-
-  // Save the new baseline first, so a failed write can't resend this every minute.
-  await db
-    .prepare(
-      "UPDATE config_baseline SET config_hash = ?, snapshot_json = ?, updated_at = ? WHERE id = 1"
-    )
-    .bind(configHash, snapshotJson, nowSec)
-    .run();
-
-  if (diffLines.length > 0 && unionRecipients.length > 0) {
-    const body = [
-      "Nightloch server configuration changed:",
-      "",
-      ...diffLines,
-    ].join("\n");
-
-    await sendEmailToRecipients(
-      env,
-      mailSender,
-      unionRecipients,
-      "Accountability check-in needed (server config)",
-      body
-    );
-  }
-
-  return true;
+  if (completed.length > 0) await db.batch(completed);
 }

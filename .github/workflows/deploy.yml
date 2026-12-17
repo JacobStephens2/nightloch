@@ -27,6 +27,8 @@ jobs:
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -35,6 +37,7 @@ jobs:
       - run: npm ci
       - run: npx tsc --noEmit
       - run: npx vitest run
+      - run: bash ../scripts/worker-cutover-test.sh
       - name: Apply D1 migrations
         run: npx --yes wrangler@4.152.0 d1 migrations apply nightloch --remote
       - name: Deploy the Worker

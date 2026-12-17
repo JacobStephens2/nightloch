@@ -1,7 +1,10 @@
-import { monitoredUserEmail } from "./accounts";
-import { DetectionPayload, EmailMessage, Env, MailSender } from "./types";
+import { FIRST_ACCOUNT_ID, monitoredUserEmail, normalizeEmail } from "./accounts";
+import { sha256Hex } from "./crypto";
+import { RecordingMailSender } from "./emailHistory";
+import { Clock, DetectionPayload, EmailMessage, Env, MailSender } from "./types";
 
 export const DEFAULT_FROM_EMAIL = "alerts@nightloch.com";
+export const EMAIL_DELIVERY_LEASE_SECONDS = 5 * 60;
 
 export class ResendMailSender implements MailSender {
   private readonly apiKey: string;
@@ -10,13 +13,15 @@ export class ResendMailSender implements MailSender {
     this.apiKey = apiKey;
   }
 
-  async send(message: EmailMessage): Promise<void> {
+  async send(message: EmailMessage, idempotencyKey?: string): Promise<void> {
+    const headers = new Headers({
+      Authorization: `Bearer ${this.apiKey}`,
+      "Content-Type": "application/json",
+    });
+    if (idempotencyKey) headers.set("Idempotency-Key", idempotencyKey);
     const resp = await fetch("https://api.resend.com/emails", {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${this.apiKey}`,
-        "Content-Type": "application/json",
-      },
+      headers,
       body: JSON.stringify(message),
     });
     if (!resp.ok) {
@@ -26,49 +31,68 @@ export class ResendMailSender implements MailSender {
   }
 }
 
-export async function getActivePartnerEmails(db: D1Database): Promise<string[]> {
-  const { results } = await db
-    .prepare("SELECT email FROM partners WHERE active = 1 ORDER BY is_primary DESC, id ASC")
-    .all<{ email: string }>();
-  return results.map((r) => r.email);
+interface PartnerAudience {
+  partner_emails: string;
+  monitored_user_email: string | null;
 }
 
-export async function sendEmailToRecipients(
-  env: Env,
-  mailSender: MailSender,
-  recipients: string[],
-  subject: string,
-  text: string
-): Promise<void> {
-  if (recipients.length === 0) {
-    return;
-  }
-  const monitored = await monitoredUserEmail(env);
-  const cc = monitored ? [monitored] : [];
-  await mailSender.send({
-    from: env.FROM_EMAIL || DEFAULT_FROM_EMAIL,
-    to: recipients,
-    cc,
-    subject,
-    text,
-  });
+export function partnerAudienceColumns(accountId: string): string {
+  return `(SELECT monitored_user_email FROM accounts WHERE id = ${accountId}) AS monitored_user_email,
+    (SELECT json_group_array(email ORDER BY is_primary DESC, id)
+     FROM partners WHERE account_id = ${accountId} AND active = 1) AS partner_emails`;
 }
 
-export async function sendAlertEmail(
-  db: D1Database,
+export interface AccountMailSender extends MailSender {
+  notifyPartners(subject: string, text: string, options?: {
+    additionalRecipients?: string[];
+    alreadyNotified?: ReadonlySet<string>;
+    idempotencyScope?: string;
+    audience?: PartnerAudience;
+  }): Promise<EmailMessage | null>;
+}
+
+export type MailSenderForAccount = (accountId: number) => AccountMailSender;
+
+/** Bind recipients, the Monitored User and Email History to the same Account. */
+export function accountMailSender(
   env: Env,
-  mailSender: MailSender,
-  macName: string,
-  text: string
-): Promise<void> {
-  const recipients = await getActivePartnerEmails(db);
-  await sendEmailToRecipients(
-    env,
-    mailSender,
-    recipients,
-    `Accountability check-in needed (${macName})`,
-    text
-  );
+  accountId: number,
+  inner: MailSender,
+  clock: Clock
+): AccountMailSender {
+  const sender = new RecordingMailSender(env.DB, inner, clock, accountId);
+  return {
+    send: (message, idempotencyKey) => sender.send(message, idempotencyKey),
+    async notifyPartners(subject, text, { additionalRecipients = [], alreadyNotified, idempotencyScope, audience } = {}) {
+      const { partner_emails, monitored_user_email } = audience ?? (await env.DB
+        .prepare(`SELECT ${partnerAudienceColumns("?1")}`).bind(accountId).first<PartnerAudience>())!;
+      const recipients = [...(JSON.parse(partner_emails) as string[]), ...additionalRecipients]
+        .filter((email) => !alreadyNotified?.has(email));
+      if (recipients.length === 0) return null;
+      let monitored = normalizeEmail(monitored_user_email ?? "");
+      if (!monitored && accountId === FIRST_ACCOUNT_ID && env.MONITORED_USER_EMAIL) {
+        monitored = await monitoredUserEmail(env, accountId);
+      }
+      const message = {
+        from: env.FROM_EMAIL || DEFAULT_FROM_EMAIL,
+        to: recipients,
+        cc: monitored ? [monitored] : [],
+        subject,
+        text,
+      };
+      // Resend deduplicates identical requests for 24 hours. Changes to the notice or
+      // its recipients need a new key so those recipients still receive the notice.
+      const idempotencyKey = idempotencyScope === undefined
+        ? undefined
+        : await sha256Hex(JSON.stringify([idempotencyScope, message]));
+      await sender.send(message, idempotencyKey);
+      return message;
+    },
+  };
+}
+
+export async function sendAlertEmail(mailSender: AccountMailSender, macName: string, text: string): Promise<void> {
+  await mailSender.notifyPartners(`Accountability check-in needed (${macName})`, text);
 }
 
 function formatEasternTime(isoTimestamp: string): string {

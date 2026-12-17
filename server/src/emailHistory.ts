@@ -1,7 +1,10 @@
+import { accountPath, FIRST_ACCOUNT_ID } from "./accounts";
 import { escapeHtml, htmlPage } from "./html";
 import { Clock, EmailMessage, MailSender } from "./types";
 
 export const EMAIL_HISTORY_DAYS = 90;
+// Account IDs are positive. Access Requests belong to the service and survive any Account's Departure.
+export const ACCESS_REQUEST_EMAIL_HISTORY_SCOPE = 0;
 const EMAIL_HISTORY_LIMIT = 200;
 
 /**
@@ -23,16 +26,22 @@ export class RecordingMailSender implements MailSender {
   constructor(
     private readonly db: D1Database,
     private readonly inner: MailSender,
-    private readonly clock: Clock
+    private readonly clock: Clock,
+    private readonly accountId: number
   ) {}
 
-  async send(message: EmailMessage): Promise<void> {
+  async send(message: EmailMessage, idempotencyKey?: string): Promise<void> {
     const { history, ...outgoing } = message;
     let error: string | null = null;
     try {
-      await this.inner.send(outgoing);
+      await this.inner.send(outgoing, idempotencyKey);
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      // A provider error can echo the private details omitted from the history.
+      if (history) {
+        error = "The email could not be sent.";
+      } else {
+        error = err instanceof Error ? err.message : String(err);
+      }
       throw err;
     } finally {
       await this.record(history ? { ...outgoing, ...history } : outgoing, error);
@@ -42,8 +51,9 @@ export class RecordingMailSender implements MailSender {
   private async record(message: EmailMessage, error: string | null): Promise<void> {
     try {
       await this.db
-        .prepare("INSERT INTO sent_emails (sent_at, to_json, cc_json, subject, text, error) VALUES (?, ?, ?, ?, ?, ?)")
+        .prepare("INSERT INTO sent_emails (account_id, sent_at, to_json, cc_json, subject, text, error) VALUES (?, ?, ?, ?, ?, ?, ?)")
         .bind(
+          this.accountId,
           Math.floor(this.clock.now().getTime() / 1000),
           JSON.stringify(message.to),
           JSON.stringify(message.cc),
@@ -79,11 +89,17 @@ function addresses(json: string): string {
   }
 }
 
-export async function renderEmailHistory(db: D1Database, formatTime: (epochSec: number) => string): Promise<Response> {
+export async function renderEmailHistory(
+  db: D1Database, accountId: number, formatTime: (epochSec: number) => string
+): Promise<Response> {
+  // Account #1 has always shown redacted Access Request mail to its Monitored User and Partners.
+  const accessRequestScope = accountId === FIRST_ACCOUNT_ID ? ACCESS_REQUEST_EMAIL_HISTORY_SCOPE : accountId;
   const { results } = await db
     .prepare(
-      `SELECT sent_at, to_json, cc_json, subject, text, error FROM sent_emails ORDER BY sent_at DESC, id DESC LIMIT ${EMAIL_HISTORY_LIMIT}`
+      `SELECT sent_at, to_json, cc_json, subject, text, error FROM sent_emails
+       WHERE account_id IN (?, ?) ORDER BY sent_at DESC, id DESC LIMIT ${EMAIL_HISTORY_LIMIT}`
     )
+    .bind(accountId, accessRequestScope)
     .all<SentEmailRow>();
 
   const items = results
@@ -101,7 +117,7 @@ export async function renderEmailHistory(db: D1Database, formatTime: (epochSec: 
   return htmlPage(
     "Emails",
     `<h1>Emails sent</h1>
-<p><a href="/dashboard">Back to the dashboard</a></p>
+<p><a href="${accountPath(accountId, "/dashboard")}">Back to the dashboard</a></p>
 <p class="muted">Every email Nightloch sent or tried to send in the last ${EMAIL_HISTORY_DAYS} days, newest first${results.length === EMAIL_HISTORY_LIMIT ? ` (the latest ${EMAIL_HISTORY_LIMIT})` : ""}. Sign-in and invitation links are removed. Times are Eastern.</p>
 ${items || `<p class="muted">No emails yet.</p>`}`
   );

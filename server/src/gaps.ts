@@ -1,8 +1,10 @@
 import { deliveryFor } from "./delivery";
-import { sendAlertEmail } from "./email";
+import { AccountMailSender, EMAIL_DELIVERY_LEASE_SECONDS, MailSenderForAccount, partnerAudienceColumns, sendAlertEmail } from "./email";
+import { LATEST_HEARTBEATS_CTE } from "./heartbeats";
 import { clip, Interval, subtract, totalSeconds } from "./intervals";
-import { addCoverage } from "./report";
-import { Env, HEARTBEAT_GAP_THRESHOLD_SECONDS, MailSender, OfflinePayload, PowerEvent } from "./types";
+import { Mac } from "./macs";
+import { prepareCoverage } from "./report";
+import { Env, HEARTBEAT_GAP_THRESHOLD_SECONDS, OfflinePayload, PowerEvent } from "./types";
 
 export type GapExplanation =
   | { kind: "sleep" }
@@ -43,16 +45,16 @@ function lastBoot(events: PowerEvent[], gap: Interval): number | null {
  */
 async function offlineIntervals(
   db: D1Database,
-  macName: string,
+  macId: string,
   gap: Interval,
   bootedAt: number | null
 ): Promise<Interval[]> {
   const { results } = await db
     .prepare(
-      `SELECT started_at, ended_at FROM offline_periods
-       WHERE mac_name = ? AND started_at < ? AND ended_at > ? AND (agent_started_at <= ? OR agent_started_at >= ?)`
+      `SELECT started_at, ended_at FROM mac_offline_periods
+       WHERE mac_id = ? AND started_at < ? AND ended_at > ? AND (agent_started_at <= ? OR agent_started_at >= ?)`
     )
-    .bind(macName, gap[1], gap[0], gap[0], bootedAt ?? gap[1])
+    .bind(macId, gap[1], gap[0], gap[0], bootedAt ?? gap[1])
     .all<{ started_at: number; ended_at: number }>();
   return results.map((r) => [r.started_at, r.ended_at]);
 }
@@ -60,7 +62,7 @@ async function offlineIntervals(
 /** Sleep alone explains a gap first. Offline time is used only when sleep isn't enough. */
 export async function explainGap(
   db: D1Database,
-  macName: string,
+  macId: string,
   gap: Interval,
   powerEvents: PowerEvent[]
 ): Promise<GapExplanation> {
@@ -71,7 +73,7 @@ export async function explainGap(
   if (gap[1] - gap[0] <= HEARTBEAT_GAP_THRESHOLD_SECONDS || covers(asleep)) {
     return { kind: "sleep" };
   }
-  const offline = clip(await offlineIntervals(db, macName, gap, lastBoot(powerEvents, gap)), gap);
+  const offline = clip(await offlineIntervals(db, macId, gap, lastBoot(powerEvents, gap)), gap);
   if (!covers(clip([...asleep, ...offline], gap))) {
     return { kind: "unexplained" };
   }
@@ -87,42 +89,90 @@ export async function explainGap(
   };
 }
 
+/** Which open Gap row the Episode may consume. Departure completion closes that row in the same transaction as revocation. */
+export type OpenGapGuard = "alerted" | "started";
+
+function activeGapCondition(guard: OpenGapGuard): string {
+  const ready = guard === "alerted" ? "alert_sent_at IS NOT NULL" : "gap_started_at IS NOT NULL";
+  return `departure_ended_at IS NULL AND ${ready}`;
+}
+
+function openGapPredicate(guard: OpenGapGuard | undefined): string {
+  if (!guard) return "";
+  return ` AND EXISTS (SELECT 1 FROM mac_gap_state WHERE mac_id = ?1 AND ${activeGapCondition(guard)})`;
+}
+
 /**
  * Records a finished Heartbeat Gap as an Episode and in Coverage. Coverage waits for
  * the end because until then the Mac may still explain the silence.
+ * When `guard` is set, the write is a no-op once Departure has closed that Gap.
  */
-export async function recordGap(
+export function prepareGapRecord(
   env: Env,
-  macName: string,
+  mac: Mac,
   gap: Interval,
   unexplainedDetail: string,
-  explanation: GapExplanation = { kind: "unexplained" }
-): Promise<void> {
+  explanation: GapExplanation = { kind: "unexplained" },
+  guard?: OpenGapGuard
+): D1PreparedStatement[] {
   const explained = explanation.kind === "offline";
-  await env.DB.prepare(
-    `INSERT INTO episodes (mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery, explained)
-     VALUES (?, 'heartbeat_gap', 'No Heartbeats', ?, ?, ?, ?, ?, ?)`
+  const openGap = openGapPredicate(guard);
+  const retryAt = guard ? "(SELECT email_retry_at FROM mac_gap_state WHERE mac_id = ?1)" : "NULL";
+  const episode = env.DB.prepare(
+    `INSERT INTO episodes (mac_id, account_id, mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery, explained, gap_alert_retry_at)
+     SELECT ?1, ?2, ?3, 'heartbeat_gap', 'No Heartbeats', ?4, ?5, ?6, ?7, ?8, ?9, ${retryAt}
+     WHERE EXISTS (SELECT 1 FROM macs WHERE id = ?1)${openGap}
+     RETURNING gap_alert_retry_at`
   )
     .bind(
-      macName,
+      mac.mac_id,
+      mac.account_id,
+      mac.mac_name,
       explained ? explanation.detail : unexplainedDetail,
       gap[0],
       gap[1],
       gap[1],
       deliveryFor(env, "heartbeat_gap"),
       explained ? 1 : 0
-    )
-    .run();
+    );
   if (explained) {
-    await addCoverage(env.DB, macName, explanation.offline, "offline_minutes");
-    await addCoverage(env.DB, macName, explanation.asleep, "explained_sleep_minutes");
-  } else {
-    await addCoverage(env.DB, macName, [gap], "unexplained_gap_minutes");
+    return [episode, ...prepareCoverage(env.DB, mac, explanation.offline, "offline_minutes", openGap),
+      ...prepareCoverage(env.DB, mac, explanation.asleep, "explained_sleep_minutes", openGap)];
   }
+  return [episode, ...prepareCoverage(env.DB, mac, [gap], "unexplained_gap_minutes", openGap)];
+}
+
+/**
+ * Save the Episode and drop the open Gap in one transaction. Doing those as separate
+ * statements lets Departure completion revoke the Mac after the Gap is gone and before
+ * the Episode insert, which then matches no Mac, so the silence is recorded by neither.
+ */
+export async function recordClosedGap(
+  env: Env,
+  mac: Mac,
+  gap: Interval,
+  detail: string,
+  explanation: GapExplanation | undefined,
+  guard: OpenGapGuard
+): Promise<"closed" | "alert-pending" | null> {
+  const [episode] = await env.DB.batch<{ gap_alert_retry_at: number | null }>([
+    ...prepareGapRecord(env, mac, gap, detail, explanation, guard),
+    env.DB.prepare(
+      `DELETE FROM mac_gap_state WHERE mac_id = ? AND ${activeGapCondition(guard)}`
+    ).bind(mac.mac_id),
+  ]);
+  if (episode.results.length === 0) return null;
+  return episode.results[0].gap_alert_retry_at === null ? "closed" : "alert-pending";
+}
+
+export async function recordGap(
+  env: Env, mac: Mac, gap: Interval, detail: string, explanation?: GapExplanation
+): Promise<void> {
+  await env.DB.batch(prepareGapRecord(env, mac, gap, detail, explanation));
 }
 
 /** Stores the Mac's offline periods. Returns false if the report is malformed. */
-export async function storeOfflinePeriods(db: D1Database, payload: OfflinePayload, nowSec: number): Promise<boolean> {
+export async function storeOfflinePeriods(db: D1Database, mac: Mac, payload: OfflinePayload, nowSec: number): Promise<boolean> {
   const seconds = (raw: unknown) => Math.floor(Date.parse(String(raw)) / 1000);
   const agentStartedAt = seconds(payload.agentStartedAt);
   if (!Array.isArray(payload.periods) || !Number.isFinite(agentStartedAt)) {
@@ -134,22 +184,131 @@ export async function storeOfflinePeriods(db: D1Database, payload: OfflinePayloa
   // One statement however many periods there are: D1 limits queries per request.
   await db
     .prepare(
-      `INSERT OR REPLACE INTO offline_periods (mac_name, started_at, ended_at, agent_started_at)
-       SELECT ?, json_extract(value, '$[0]'), json_extract(value, '$[1]'), ? FROM json_each(?)`
+      `INSERT OR REPLACE INTO mac_offline_periods (mac_id, account_id, mac_name, started_at, ended_at, agent_started_at)
+       SELECT ?, ?, ?, json_extract(value, '$[0]'), json_extract(value, '$[1]'), ? FROM json_each(?)`
     )
-    .bind(payload.macName, agentStartedAt, JSON.stringify(rows))
+    .bind(mac.mac_id, mac.account_id, mac.mac_name, agentStartedAt, JSON.stringify(rows))
     .run();
   return true;
+}
+
+/** Open gaps on the Dashboard and queue any email Alerts. */
+export function prepareOpenHeartbeatGaps(env: Env, nowSec: number): D1PreparedStatement {
+  const { DB: db } = env;
+  const emailGaps = deliveryFor(env, "heartbeat_gap") === "email";
+  return db.prepare(
+    `${LATEST_HEARTBEATS_CTE}
+     INSERT INTO mac_gap_state (mac_id, account_id, mac_name, alert_sent_at, gap_started_at, email_retry_at)
+     SELECT latest.mac_id, latest.account_id, latest.mac_name, ?, COALESCE(notice.received_at, latest.received_at), ?
+     FROM latest
+     LEFT JOIN mac_power_notices notice
+       ON notice.mac_id = latest.mac_id
+       AND notice.received_at >= latest.received_at
+     WHERE (notice.kind IS NULL OR notice.kind = 'wake')
+       AND COALESCE(notice.received_at, latest.received_at) < ?
+       AND NOT EXISTS (
+         SELECT 1 FROM mac_uninstall_state uninstalled
+         WHERE uninstalled.mac_id = latest.mac_id
+           AND uninstalled.uninstalled_at >= latest.received_at
+       )
+     ON CONFLICT(mac_id) DO UPDATE SET
+       mac_name = excluded.mac_name, alert_sent_at = excluded.alert_sent_at, gap_started_at = excluded.gap_started_at,
+       email_retry_at = excluded.email_retry_at
+     WHERE mac_gap_state.alert_sent_at IS NULL AND mac_gap_state.departure_ended_at IS NULL`
+  ).bind(nowSec, emailGaps ? nowSec : null, nowSec - HEARTBEAT_GAP_THRESHOLD_SECONDS);
+}
+
+export async function deliverHeartbeatGapAlerts(
+  env: Env, mailSenderFor: MailSenderForAccount, nowSec: number, scope: "current" | "departed"
+): Promise<void> {
+  if (deliveryFor(env, "heartbeat_gap") !== "email") return;
+  const { DB: db } = env;
+
+  // Claim work and read the recipients in one query. A stopped run's claims expire.
+  const leasedUntil = nowSec + EMAIL_DELIVERY_LEASE_SECONDS;
+  const current = scope === "current";
+  const { results: pending } = await db.prepare(
+    `UPDATE mac_gap_state SET email_retry_at = ?
+     WHERE rowid IN (
+       SELECT rowid FROM mac_gap_state WHERE email_retry_at <= ? AND departure_ended_at IS ${current ? "NULL" : "NOT NULL"}
+       ORDER BY email_retry_at, mac_id LIMIT ${current ? 20 : 1}
+     )
+     RETURNING mac_id, account_id, mac_name, gap_started_at, departure_ended_at,
+       ${partnerAudienceColumns("mac_gap_state.account_id")}`
+  ).bind(leasedUntil, nowSec).all<{
+    mac_id: string;
+    account_id: number;
+    mac_name: string;
+    gap_started_at: number;
+    departure_ended_at: number | null;
+    monitored_user_email: string | null;
+    partner_emails: string;
+  }>();
+
+  const completed: D1PreparedStatement[] = [];
+  for (const gap of pending) {
+    let retryAt: number | null = null;
+    const minutesSilent = Math.floor(((gap.departure_ended_at ?? nowSec) - gap.gap_started_at) / 60);
+    try {
+      const text = gap.departure_ended_at === null
+        ? `Nightloch has not received a Heartbeat from ${gap.mac_name} for ${minutesSilent} minutes.`
+        : `Nightloch has not received a Heartbeat from ${gap.mac_name}. The Heartbeat Gap lasted ${minutesSilent} minutes before the Mac completed its Departure.`;
+      await mailSenderFor(gap.account_id).notifyPartners(`Accountability check-in needed (${gap.mac_name})`, text, { audience: gap });
+    } catch (err) {
+      console.error("could not send Heartbeat Gap Alert", err);
+      retryAt = nowSec;
+    }
+    completed.push(db.prepare(
+      `UPDATE mac_gap_state SET email_retry_at = ?
+       WHERE mac_id = ? AND gap_started_at = ? AND email_retry_at = ?`
+    ).bind(retryAt, gap.mac_id, gap.gap_started_at, leasedUntil));
+  }
+  if (completed.length > 0) await db.batch(completed);
+}
+
+/** A Gap that closes before its opening Alert is sent still needs an accurate Alert. */
+export async function deliverClosedGapAlert(env: Env, mailSenderFor: MailSenderForAccount, nowSec: number): Promise<void> {
+  const leasedUntil = nowSec + EMAIL_DELIVERY_LEASE_SECONDS;
+  const gap = await env.DB.prepare(
+    `UPDATE episodes SET gap_alert_retry_at = ?1
+     WHERE id = (SELECT id FROM episodes WHERE gap_alert_retry_at <= ?2 ORDER BY gap_alert_retry_at, id LIMIT 1)
+     RETURNING id, account_id, mac_name, started_at, ended_at, detail,
+       ${partnerAudienceColumns("episodes.account_id")}`
+  ).bind(leasedUntil, nowSec).first<{
+    id: number;
+    account_id: number;
+    mac_name: string;
+    started_at: number;
+    ended_at: number;
+    detail: string;
+    monitored_user_email: string | null;
+    partner_emails: string;
+  }>();
+  if (!gap) return;
+
+  const duration = Math.floor((gap.ended_at - gap.started_at) / 60);
+  try {
+    await mailSenderFor(gap.account_id).notifyPartners(
+      `Accountability check-in needed (${gap.mac_name})`,
+      `Nightloch did not receive a Heartbeat from ${gap.mac_name} for ${duration} minutes. This Heartbeat Gap has ended. ${gap.detail}.`,
+      { audience: gap, idempotencyScope: `closed-gap/${gap.id}` },
+    );
+  } catch (error) {
+    console.error("could not send closed Heartbeat Gap Alert", error);
+    return;
+  }
+  await env.DB.prepare("UPDATE episodes SET gap_alert_retry_at = NULL WHERE id = ? AND gap_alert_retry_at = ?")
+    .bind(gap.id, leasedUntil).run();
 }
 
 /** Emails a Heartbeat Gap Alert unless gaps are on Dashboard-Only Delivery. */
 export async function sendGapAlert(
   env: Env,
-  mailSender: MailSender,
+  mailSender: AccountMailSender,
   macName: string,
   text: string
 ): Promise<void> {
   if (deliveryFor(env, "heartbeat_gap") === "email") {
-    await sendAlertEmail(env.DB, env, mailSender, macName, text);
+    await sendAlertEmail(mailSender, macName, text);
   }
 }

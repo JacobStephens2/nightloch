@@ -1,16 +1,47 @@
+import { valid } from "semver";
+import { Mac } from "./macs";
+import { HeartbeatPayload } from "./types";
+
 /**
- * Each Mac's newest Heartbeat time, as a CTE named `latest (mac_name, received_at)`.
- * It jumps from Mac to Mac in the (mac_name, received_at) index. A plain GROUP BY reads
- * every Heartbeat, and D1 bills every row read.
+ * Each registered Mac's newest Heartbeat. The correlated lookup uses the Mac's
+ * index instead of reading every Heartbeat, since D1 bills each row read.
  */
-export const LATEST_HEARTBEATS_CTE = `WITH RECURSIVE
-  macs (mac_name) AS (
-    SELECT MIN(mac_name) FROM heartbeats
-    UNION ALL
-    SELECT (SELECT MIN(h.mac_name) FROM heartbeats h WHERE h.mac_name > macs.mac_name)
-    FROM macs WHERE macs.mac_name IS NOT NULL
-  ),
-  latest (mac_name, received_at) AS (
-    SELECT mac_name, (SELECT MAX(h.received_at) FROM heartbeats h WHERE h.mac_name = macs.mac_name)
-    FROM macs WHERE mac_name IS NOT NULL
-  )`;
+export const LATEST_HEARTBEATS_CTE = `WITH latest AS (
+  SELECT m.id AS mac_id, m.account_id, h.mac_name, h.received_at, h.monitors_json
+  FROM macs m JOIN heartbeats h ON h.id = (
+    SELECT id FROM heartbeats WHERE mac_id = m.id ORDER BY received_at DESC, id DESC LIMIT 1
+  )
+)`;
+
+/** Keep the first and latest Heartbeat facts after raw history ages out. */
+export async function recordHeartbeat(db: D1Database, mac: Mac, payload: HeartbeatPayload, nowSec: number): Promise<void> {
+  const version = typeof payload.agentVersion === "string" && valid(payload.agentVersion) ? payload.agentVersion : null;
+  await db.batch([
+    db.prepare(
+      `INSERT INTO heartbeats
+       (mac_id, account_id, mac_name, serial, uptime_seconds, received_at, monitors_json, relay_list_version, active_detections_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(
+      mac.mac_id,
+      mac.account_id,
+      mac.mac_name,
+      payload.serial,
+      payload.uptimeSeconds,
+      nowSec,
+      JSON.stringify(payload.monitors),
+      payload.relayListVersion ?? null,
+      JSON.stringify(payload.activeDetections ?? [])
+    ),
+    db.prepare(
+      `WITH incoming AS (
+         SELECT id, last_heartbeat_at IS NULL OR last_heartbeat_at <= ?1 AS is_latest FROM macs WHERE id = ?4
+       )
+       UPDATE macs SET
+         first_reported_at = CASE WHEN added_at IS NULL THEN MIN(COALESCE(first_reported_at, ?1), ?1) ELSE first_reported_at END,
+         last_heartbeat_at = CASE WHEN incoming.is_latest THEN ?1 ELSE last_heartbeat_at END,
+         last_heartbeat_mac_name = CASE WHEN incoming.is_latest THEN ?2 ELSE last_heartbeat_mac_name END,
+         agent_version = CASE WHEN incoming.is_latest THEN ?3 ELSE agent_version END
+       FROM incoming WHERE macs.id = incoming.id`
+    ).bind(nowSec, mac.mac_name, version, mac.mac_id),
+  ]);
+}

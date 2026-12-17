@@ -1,11 +1,19 @@
-import { authLanding, AuthDeps, currentSessionEmail, handleAuth, handleLoginRequest, handleLogout, loginForm, partnerName } from "./auth";
+import { lt } from "semver";
+import { accountPath, FIRST_ACCOUNT_ID } from "./accounts";
+import { ACCESS_REQUESTS_PATH, authLanding, AuthDeps, currentViewer, DashboardViewer, handleAuth, handleLoginRequest, handleLogout, isOperator, loginForm, OPERATOR_AUTH_PATH, OPERATOR_LOGIN_PATH, OPERATOR_MACS_PATH, SIGN_IN_FORM_PATH, signInPath } from "./auth";
+import { handleOperatorAccessRequests } from "./accessRequests";
 import { Delivery, dashboardOnlySignals, SIGNAL_LABELS } from "./delivery";
+import { activeAccountDeparture, cancelAccountDeparture, cancelMacDeparture, deliverAccountDepartureNotices, deliverMacDepartureNotices, departureEndTime, startAccountDeparture, startMacDeparture } from "./departures";
 import { renderEmailHistory } from "./emailHistory";
+import { createEnrollmentCode } from "./enrollment";
 import { endsOnRecovery, MONITOR_LABELS } from "./episodes";
 import { LATEST_HEARTBEATS_CTE } from "./heartbeats";
 import { escapeHtml, htmlPage, redirect } from "./html";
 import { handleAcceptInvitation, handleInvite, invitationLanding, renderPartners } from "./invitations";
-import { coverageBetween, formatDurationMinutes } from "./report";
+import { MacSupportDetails, macSupportDetails } from "./macs";
+import { latestReleaseVersion } from "./releases";
+import { Coverage, coverageBetween, formatDurationMinutes } from "./report";
+import { formatEastern } from "./time";
 import { Env, EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, MonitorSnapshot } from "./types";
 
 const EPISODE_WINDOW_DAYS = 14;
@@ -27,6 +35,7 @@ function needsConversation(e: EpisodeRow): boolean {
 }
 interface EpisodeRow {
   id: number;
+  mac_id: string;
   mac_name: string;
   signal: EpisodeSignal;
   subject: string;
@@ -42,13 +51,10 @@ interface EpisodeRow {
 }
 
 interface MacRow {
+  mac_id: string;
   mac_name: string;
   received_at: number;
   monitors_json: string;
-}
-
-function formatEastern(epochSec: number, options: Intl.DateTimeFormatOptions): string {
-  return new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", ...options }).format(new Date(epochSec * 1000));
 }
 
 const DAY: Intl.DateTimeFormatOptions = { month: "short", day: "numeric" };
@@ -71,6 +77,30 @@ function formatSightingStatus(e: EpisodeRow, nowSec: number): string {
   const deadline = sightingDeadline(e);
   const status = nowSec > deadline ? "no new sighting by" : "over if not seen again by";
   return `Last seen ${lastSeen} · ${status} ${formatTime(deadline)}`;
+}
+
+async function renderOperatorMacs(request: Request, env: Env, nowSec: number): Promise<Response> {
+  if (!(await isOperator(request, env, nowSec))) return redirect(OPERATOR_LOGIN_PATH);
+  const macs = await macSupportDetails(env.DB, "all");
+  const rows = macs.map((mac) => {
+    const lastHeartbeat = mac.last_heartbeat_at === null
+      ? "Last Heartbeat unavailable"
+      : formatEastern(mac.last_heartbeat_at, { ...DAY, year: "numeric", ...TIME, timeZoneName: "short" });
+    return `<tr><td>Account ${mac.account_id}</td><td>${escapeHtml(mac.mac_label)}</td><td>${escapeHtml(lastHeartbeat)}</td><td>${escapeHtml(mac.agent_version ?? "Unknown")}</td></tr>`;
+  }).join("\n");
+  return htmlPage("Mac support", `<h1>Mac support</h1>
+<p><a href="${ACCESS_REQUESTS_PATH}">Access Requests</a></p>
+<form action="/operator/logout" method="post"><button type="submit">Sign out</button></form>
+<table><tr><th>Account</th><th>Mac</th><th>Last Heartbeat</th><th>Nightloch version</th></tr>
+${rows || '<tr><td colspan="4" class="muted">No registered Macs.</td></tr>'}</table>`);
+}
+
+function renderUpdateNotices(macs: MacSupportDetails[], latest: string | null): string {
+  if (!latest) return "";
+  return macs
+    .filter((mac) => mac.agent_version !== null && lt(mac.agent_version, latest))
+    .map((mac) => `<p class="note">${escapeHtml(mac.mac_label)}: Update available (Nightloch ${escapeHtml(latest)}).</p>`)
+    .join("\n");
 }
 
 /** "Dec 11, 11:34 AM – 12:25 PM EST (50m)", or a single time for one sighting. */
@@ -130,14 +160,13 @@ function renderChecks(monitors: Partial<MonitorSnapshot>, lost: Set<string>): st
 }
 
 /** Marks an Episode as talked about, or undoes it. Only finished "Needs a conversation" Episodes count. */
-async function markTalked(request: Request, env: Env, nowSec: number): Promise<Response> {
-  const email = await currentSessionEmail(request, env, nowSec);
-  if (!email) return redirect("/login");
-  const name = await partnerName(env, email);
-  if (!name) {
+async function markTalked(request: Request, env: Env, viewer: DashboardViewer, nowSec: number): Promise<Response> {
+  const { accountId, partnerName } = viewer;
+  const dashboard = accountPath(accountId, "/dashboard");
+  if (!partnerName) {
     return htmlPage(
       "Not allowed",
-      `<h1>Only a Partner can do that</h1><p>A Partner confirms that a conversation happened. <a href="/dashboard">Back to the dashboard</a>.</p>`,
+      `<h1>Only a Partner can do that</h1><p>A Partner confirms that a conversation happened. <a href="${dashboard}">Back to the dashboard</a>.</p>`,
       403
     );
   }
@@ -145,49 +174,51 @@ async function markTalked(request: Request, env: Env, nowSec: number): Promise<R
   const undo = form.get("undo") === "1";
   await env.DB.prepare(
     `UPDATE episodes SET talked_at = ?, talked_by = ?
-     WHERE id = ? AND ended_at IS NOT NULL AND false_alarm IS NULL AND talked_at IS ${undo ? "NOT NULL" : "NULL"}
+     WHERE account_id = ? AND id = ? AND ended_at IS NOT NULL AND false_alarm IS NULL AND talked_at IS ${undo ? "NOT NULL" : "NULL"}
        AND ${NEEDS_CONVERSATION_SQL}`
   )
-    .bind(undo ? null : nowSec, undo ? null : name, Number(form.get("id")), ...CONVERSATION_SIGNALS)
+    .bind(undo ? null : nowSec, undo ? null : partnerName, accountId, Number(form.get("id")), ...CONVERSATION_SIGNALS)
     .run();
-  return redirect("/dashboard");
+  return redirect(dashboard);
 }
 
-function talkedForm(e: EpisodeRow, undo: boolean): string {
-  return `<form method="post" action="/dashboard/talked" class="inline"><input type="hidden" name="id" value="${e.id}">${
+function talkedForm(e: EpisodeRow, accountId: number, undo: boolean): string {
+  return `<form method="post" action="${accountPath(accountId, "/dashboard/talked")}" class="inline"><input type="hidden" name="id" value="${e.id}">${
     undo ? `<input type="hidden" name="undo" value="1">` : ""
   }<button type="submit">${undo ? "Move back" : "We talked about this"}</button></form>`;
 }
 
 /** The last column for Episodes that need, or had, a conversation. */
-function talkedCell(e: EpisodeRow, viewerIsPartner: boolean, nowSec: number): string {
+function talkedCell(e: EpisodeRow, viewer: DashboardViewer, nowSec: number): string {
   if (e.talked_at !== null) {
     const by = `${escapeHtml(e.talked_by ?? "A Partner")}, ${escapeHtml(formatEasternDateTime(e.talked_at))}`;
-    return viewerIsPartner ? `${by}<br>${talkedForm(e, true)}` : by;
+    return viewer.partnerName !== null ? `${by}<br>${talkedForm(e, viewer.accountId, true)}` : by;
   }
   if (e.ended_at === null) {
     if (endsOnRecovery(e.signal)) return `<span class="muted">Still going</span>`;
     const status = nowSec > sightingDeadline(e) ? "Waiting for Nightloch to record the end" : "Waiting for the Episode to end";
     return `<span class="muted">${status}</span>`;
   }
-  return viewerIsPartner ? talkedForm(e, false) : `<span class="muted">Waiting for a Partner to confirm you talked</span>`;
+  return viewer.partnerName !== null ? talkedForm(e, viewer.accountId, false) : `<span class="muted">Waiting for a Partner to confirm you talked</span>`;
 }
 
-function renderEpisodes(episodes: EpisodeRow[], showMac: boolean, nowSec: number, lastCell?: (e: EpisodeRow) => string): string {
+type MacLabel = (mac: Pick<EpisodeRow, "mac_id" | "mac_name">) => string;
+
+function renderEpisodes(episodes: EpisodeRow[], macLabel: MacLabel | undefined, nowSec: number, lastCell?: (e: EpisodeRow) => string): string {
   const rows = episodes
     .map(
       (e) => `<tr>
 <td>${formatWhen(e, nowSec)}</td>
 <td>${escapeHtml(e.explained ? "Mac was offline" : signalLabel(e.signal))}<br><span class="muted">${escapeHtml(e.detail ?? "")}</span></td>
-<td>${escapeHtml(e.subject)}</td>${showMac ? `\n<td>${escapeHtml(e.mac_name)}</td>` : ""}
+<td>${escapeHtml(e.subject)}</td>${macLabel ? `\n<td>${escapeHtml(macLabel(e))}</td>` : ""}
 <td><span class="tag">${e.delivery === "dashboard" ? "Dashboard only" : "Emailed"}</span></td>${lastCell ? `\n<td>${lastCell(e)}</td>` : ""}
 </tr>`
     )
     .join("");
-  return `<table><tr><th>When</th><th>What</th><th>App / check</th>${showMac ? "<th>Mac</th>" : ""}<th>Delivery</th>${lastCell ? "<th>Conversation</th>" : ""}</tr>${rows}</table>`;
+  return `<table><tr><th>When</th><th>What</th><th>App / check</th>${macLabel ? "<th>Mac</th>" : ""}<th>Delivery</th>${lastCell ? "<th>Conversation</th>" : ""}</tr>${rows}</table>`;
 }
 
-function renderFalseAlarms(episodes: EpisodeRow[], showMac: boolean, nowSec: number): string {
+function renderFalseAlarms(episodes: EpisodeRow[], macLabel: MacLabel | undefined, nowSec: number): string {
   if (episodes.length === 0) return "";
   const groups = new Map<string, EpisodeRow[]>();
   for (const e of episodes) {
@@ -197,7 +228,7 @@ function renderFalseAlarms(episodes: EpisodeRow[], showMac: boolean, nowSec: num
   const sections = [...groups]
     .map(
       ([reason, rows]) =>
-        `<details><summary>${escapeHtml(reason)} <span class="tag">${rows.length}</span></summary>${renderEpisodes(rows, showMac, nowSec)}</details>`
+        `<details><summary>${escapeHtml(reason)} <span class="tag">${rows.length}</span></summary>${renderEpisodes(rows, macLabel, nowSec)}</details>`
     )
     .join("");
   return `<h2>Known false alarms (${episodes.length})</h2>
@@ -205,71 +236,215 @@ function renderFalseAlarms(episodes: EpisodeRow[], showMac: boolean, nowSec: num
 ${sections}`;
 }
 
-async function renderDashboard(env: Env, email: string, nowSec: number): Promise<Response> {
+const DEPARTURE_PATH = "/dashboard/departure";
+const ACCOUNT_DEPARTURE_PATH = "/dashboard/account-departure";
+const SAME_ORIGIN_FORMS = { "Referrer-Policy": "same-origin" };
+
+function departurePresentation(endsAt: number | null, nowSec: number, label: string) {
+  if (endsAt === null) return { status: "Departure requested. Waiting to email Partners.", canCancel: true };
+  const time = `<time datetime="${new Date(endsAt * 1000).toISOString()}">${escapeHtml(departureEndTime(endsAt))}</time>`;
+  return { status: `${label} ends ${time}`, canCancel: endsAt > nowSec };
+}
+
+function departureForm(
+  accountId: number, action: "confirm" | "start" | "cancel", { macId, departureId }: { macId?: string; departureId?: string } = {}
+): string {
+  const isMac = macId !== undefined;
+  const path = isMac ? DEPARTURE_PATH : ACCOUNT_DEPARTURE_PATH;
+  const label = { confirm: isMac ? "Remove Mac" : "Delete Account", start: "Start Departure", cancel: "Cancel Departure" }[action];
+  return `<form${isMac ? ' class="inline"' : ""} method="post" action="${accountPath(accountId, path)}">
+${isMac ? `<input type="hidden" name="macId" value="${escapeHtml(macId)}">` : ""}
+${departureId ? `<input type="hidden" name="departureId" value="${escapeHtml(departureId)}">` : ""}
+<button type="submit" name="action" value="${action}">${label}</button></form>`;
+}
+
+async function handleAccountDeparture(request: Request, env: Env, viewer: DashboardViewer, deps: AuthDeps): Promise<Response> {
+  const { accountId } = viewer;
+  const dashboardPath = accountPath(accountId, "/dashboard");
+  const back = `<p><a href="${dashboardPath}">Back to the Dashboard</a></p>`;
+  const origin = request.headers.get("Origin");
+  if (!viewer.isMonitoredUser || (origin !== null && origin !== new URL(request.url).origin)) {
+    return htmlPage("Account Departure", `<h1>Only the Monitored User can manage an Account Departure</h1>${back}`, 403);
+  }
+  const form = await request.formData();
+  const action = form.get("action");
+  if (action === "confirm") {
+    if (await activeAccountDeparture(env.DB, accountId)) return redirect(dashboardPath);
+    return htmlPage("Delete Account", `<h1>Delete your Account?</h1>
+<p>This starts a 7-day Departure and emails your Partners. Your Macs keep reporting and Alerts continue. You can cancel from the Dashboard before the 7 days end.</p>
+<p>After the Departure, Nightloch will email your Partners a final notice and permanently delete your Account and its data. Your Macs will stop being able to report.</p>
+${departureForm(accountId, "start")}${back}`, 200, SAME_ORIGIN_FORMS);
+  }
+  if (action !== "start" && action !== "cancel") {
+    return htmlPage("Account Departure", `<h1>Invalid Departure request</h1>${back}`, 400);
+  }
+  if (action === "start") {
+    const id = await startAccountDeparture(env.DB, accountId, deps.nowSec);
+    if (id) await deliverAccountDepartureNotices(env, deps.mailSenderFor, deps.nowSec, id);
+  } else {
+    const id = form.get("departureId");
+    if (typeof id === "string" && await cancelAccountDeparture(env.DB, accountId, id, deps.nowSec)) {
+      await deliverAccountDepartureNotices(env, deps.mailSenderFor, deps.nowSec, id);
+    }
+  }
+  return redirect(dashboardPath);
+}
+
+async function renderAccountDeparture(db: D1Database, viewer: DashboardViewer, nowSec: number): Promise<string> {
+  const { accountId, isMonitoredUser } = viewer;
+  const departure = await activeAccountDeparture(db, accountId);
+  if (!departure) return isMonitoredUser ? departureForm(accountId, "confirm") : "";
+  const { status, canCancel } = departurePresentation(departure.endsAt, nowSec, "Account Departure");
+  return `<section class="note" aria-labelledby="account-departure-heading">
+<h2 id="account-departure-heading">Account Departure</h2>
+<p>${status}${canCancel ? "" : ". Waiting to send the final notice."}</p>
+${isMonitoredUser && canCancel ? departureForm(accountId, "cancel", { departureId: departure.id }) : ""}
+</section>`;
+}
+
+async function handleMacDeparture(request: Request, env: Env, viewer: DashboardViewer, deps: AuthDeps): Promise<Response> {
+  const { accountId } = viewer;
+  const dashboardPath = accountPath(accountId, "/dashboard");
+  const back = `<p><a href="${dashboardPath}">Back to the Dashboard</a></p>`;
+  if (!viewer.isMonitoredUser) {
+    return htmlPage("Mac Departure", `<h1>Only the Monitored User can manage a Mac Departure</h1>${back}`, 403);
+  }
+
+  const form = await request.formData();
+  const action = form.get("action");
+  const macId = form.get("macId");
+  if (typeof macId !== "string" || (action !== "confirm" && action !== "start" && action !== "cancel")) {
+    return htmlPage("Mac Departure", `<h1>Invalid Departure request</h1>${back}`, 400);
+  }
+  if (action === "cancel") {
+    const id = form.get("departureId");
+    if (typeof id === "string" && await cancelMacDeparture(env.DB, accountId, macId, id, deps.nowSec)) {
+      await deliverMacDepartureNotices(env.DB, deps.mailSenderFor, deps.nowSec, id);
+    }
+    return redirect(dashboardPath);
+  }
+  const mac = (await macSupportDetails(env.DB, accountId)).find((candidate) => candidate.mac_id === macId);
+  if (!mac) return htmlPage("Mac Departure", `<h1>Mac unavailable</h1>${back}`, 404);
+  if (mac.departure) return redirect(dashboardPath);
+
+  if (action === "confirm") {
+    return htmlPage("Remove Mac", `<h1>Remove ${escapeHtml(mac.mac_label)}?</h1>
+<p>This starts a 7-day Departure and emails your Partners. The Mac keeps reporting and Alerts continue during the Departure. You can cancel from the Dashboard before the 7 days end.</p>
+${departureForm(accountId, "start", { macId })}${back}`);
+  }
+
+  const id = await startMacDeparture(env.DB, accountId, macId, mac.mac_label, deps.nowSec);
+  if (id) await deliverMacDepartureNotices(env.DB, deps.mailSenderFor, deps.nowSec, id);
+  return redirect(dashboardPath);
+}
+
+function renderMacs(viewer: DashboardViewer, macs: MacSupportDetails[], nowSec: number, code?: string): string {
+  const { accountId } = viewer;
+  const byAddedDate = [...macs].sort((left, right) =>
+    (left.added_at ?? 0) - (right.added_at ?? 0) || left.mac_id.localeCompare(right.mac_id)
+  );
+  const rows = byAddedDate.map((mac) => {
+    const date = mac.added_at ?? mac.first_reported_at;
+    const added = date === null
+      ? `<span class="muted">Unknown</span>`
+      : `${mac.added_at === null ? "Recorded by " : ""}<time datetime="${new Date(date * 1000).toISOString()}">${formatEastern(date, { ...DAY, year: "numeric" })}</time>`;
+    const { departure } = mac;
+    const presentation = departure ? departurePresentation(departure.endsAt, nowSec, "Departure") : null;
+    const status = presentation ? `<br>${presentation.status}` : "";
+    let action = "";
+    if (viewer.isMonitoredUser) {
+      if (departure === null) action = departureForm(accountId, "confirm", { macId: mac.mac_id });
+      else if (presentation?.canCancel) action = departureForm(accountId, "cancel", { macId: mac.mac_id, departureId: departure.id });
+    }
+    return `<tr><td>${escapeHtml(mac.mac_label)}${status}</td><td>${added}</td><td>${escapeHtml(mac.agent_version ?? "Unknown")}</td>${viewer.isMonitoredUser ? `<td>${action}</td>` : ""}</tr>`;
+  }).join("");
+  const form = viewer.isMonitoredUser
+    ? `<form method="post" action="${accountPath(accountId, "/dashboard/enrollment-code")}"><button type="submit">Generate Enrollment Code</button></form>`
+    : "";
+  return `<section aria-labelledby="macs-heading">
+<h2 id="macs-heading">Macs</h2>
+<table><tr><th>Mac</th><th>Added</th><th>Nightloch version</th>${viewer.isMonitoredUser ? "<th>Actions</th>" : ""}</tr>${rows || `<tr><td colspan="${viewer.isMonitoredUser ? 4 : 3}" class="muted">No Macs yet.</td></tr>`}</table>
+${code ? `<p>Enter this Enrollment Code in the installer on your Mac. The code works once and expires in 24 hours.</p><pre>${escapeHtml(code)}</pre>` : ""}
+${form}
+</section>`;
+}
+
+function renderCoverage(coverage: Coverage): string {
+  const hours = (minutes: number) => `${(minutes / 60).toFixed(1)}h`;
+  const { awake_m, sleep_m, offline_m, gap_m } = coverage;
+  return `Awake about ${hours(awake_m)}<br>Asleep or off ${hours(sleep_m)}<br>${offline_m > 0 ? `Offline ${hours(offline_m)}<br>` : ""}<span class="${gap_m > 0 ? "bad" : "ok"}">Unexplained ${hours(gap_m)}</span>`;
+}
+
+async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number, enrollmentCode?: string): Promise<Response> {
+  const { accountId } = viewer;
+  const supportMacs = await macSupportDetails(env.DB, accountId);
+  const macLabels = new Map(supportMacs.filter((mac) => mac.last_heartbeat_at !== null)
+    .map((mac) => [mac.mac_id, mac.mac_label]));
   const { results: macs } = await env.DB.prepare(
     `${LATEST_HEARTBEATS_CTE}
-     SELECT h.mac_name, h.received_at, h.monitors_json
-     FROM latest
-     JOIN heartbeats h ON h.mac_name = latest.mac_name AND h.received_at = latest.received_at
-     GROUP BY h.mac_name
-     ORDER BY h.mac_name`
-  ).all<MacRow>();
+     SELECT mac_id, mac_name, received_at, monitors_json
+     FROM latest WHERE account_id = ? ORDER BY mac_name, mac_id`
+  ).bind(accountId).all<MacRow>();
 
   const { results: gaps } = await env.DB.prepare(
-    "SELECT mac_name, gap_started_at, alert_sent_at FROM gap_state WHERE alert_sent_at IS NOT NULL"
-  ).all<{ mac_name: string; gap_started_at: number | null; alert_sent_at: number }>();
+    `SELECT mac_id, mac_name, gap_started_at, alert_sent_at FROM mac_gap_state
+     WHERE account_id = ? AND alert_sent_at IS NOT NULL AND departure_ended_at IS NULL`
+  ).bind(accountId).all<Pick<MacRow, "mac_id" | "mac_name"> & { gap_started_at: number | null; alert_sent_at: number }>();
 
   const { results: uninstalls } = await env.DB.prepare(
-    "SELECT mac_name, uninstalled_at FROM uninstall_state"
-  ).all<{ mac_name: string; uninstalled_at: number }>();
+    "SELECT mac_name, uninstalled_at FROM mac_uninstall_state WHERE account_id = ?"
+  ).bind(accountId).all<{ mac_name: string; uninstalled_at: number }>();
 
   // Checks the server last recorded as failing, per Mac.
   const { results: failingChecks } = await env.DB.prepare(
-    "SELECT mac_name, monitor_key FROM monitor_states WHERE is_healthy = 0"
-  ).all<{ mac_name: string; monitor_key: string }>();
-  const lostFor = (macName: string) =>
-    new Set(failingChecks.filter((r) => r.mac_name === macName).map((r) => r.monitor_key));
+    "SELECT mac_id, monitor_key FROM mac_monitor_states WHERE account_id = ? AND is_healthy = 0"
+  ).bind(accountId).all<{ mac_id: string; monitor_key: string }>();
+  const lostFor = (macId: string) =>
+    new Set(failingChecks.filter((r) => r.mac_id === macId).map((r) => r.monitor_key));
 
   const { results: sleeps } = await env.DB.prepare(
-    "SELECT mac_name, kind, received_at FROM power_notices WHERE kind != 'wake'"
-  ).all<{ mac_name: string; kind: string; received_at: number }>();
+    "SELECT mac_id, kind, received_at FROM mac_power_notices WHERE account_id = ? AND kind != 'wake'"
+  ).bind(accountId).all<{ mac_id: string; kind: string; received_at: number }>();
 
   // The order decides what the limit drops: false alarms first, Tor and outages last.
   const { results: episodes } = await env.DB.prepare(
-    `SELECT id, mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery, false_alarm, explained, talked_at, talked_by
+    `SELECT id, mac_id, mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery, false_alarm, explained, talked_at, talked_by
      FROM episodes
-     WHERE started_at >= ? OR ended_at IS NULL OR ended_at >= ?
+     WHERE account_id = ? AND (started_at >= ? OR ended_at IS NULL OR ended_at >= ?)
      ORDER BY false_alarm IS NOT NULL,
               NOT ${NEEDS_CONVERSATION_SQL},
               started_at DESC
      LIMIT ${EPISODE_LIMIT}`
   )
-    .bind(nowSec - EPISODE_WINDOW_DAYS * 86_400, nowSec - EPISODE_WINDOW_DAYS * 86_400, ...CONVERSATION_SIGNALS)
+    .bind(accountId, nowSec - EPISODE_WINDOW_DAYS * 86_400, nowSec - EPISODE_WINDOW_DAYS * 86_400, ...CONVERSATION_SIGNALS)
     .all<EpisodeRow>();
 
-  const coverage = await coverageBetween(env.DB, nowSec - COVERAGE_WINDOW_DAYS * 86_400, nowSec);
+  const coverage = await coverageBetween(env.DB, accountId, nowSec - COVERAGE_WINDOW_DAYS * 86_400, nowSec);
+  const registeredMacIds = new Set(supportMacs.map((mac) => mac.mac_id));
+  const pastCoverage = coverage.filter((row) => !registeredMacIds.has(row.mac_id));
 
   const open = episodes.filter((e) => e.false_alarm === null);
   const serious = open.filter(needsConversation);
   const conversation = serious.filter((e) => e.talked_at === null);
   const talked = serious.filter((e) => e.talked_at !== null);
-  const viewerIsPartner = (await partnerName(env, email)) !== null;
-  const lastCell = (e: EpisodeRow) => talkedCell(e, viewerIsPartner, nowSec);
+  const lastCell = (e: EpisodeRow) => talkedCell(e, viewer, nowSec);
   const other = open.filter((e) => !needsConversation(e));
   const falseAlarms = episodes.filter((e) => e.false_alarm !== null);
-  const showMac = new Set([...macs, ...episodes].map((r) => r.mac_name)).size > 1;
+  const showMac = new Set([...macs, ...episodes].map((r) => r.mac_id)).size > 1;
+  const macLabel: MacLabel = ({ mac_id, mac_name }) => macLabels.get(mac_id) ?? mac_name;
+  const episodeMacLabel = showMac ? macLabel : undefined;
 
   const problems = [
     ...uninstalls.map((u) => `Nightloch was uninstalled from ${u.mac_name} on ${formatEasternDateTime(u.uninstalled_at)}`),
-    ...gaps.map((g) => `No Heartbeats from ${g.mac_name} since ${formatEasternDateTime(g.gap_started_at ?? g.alert_sent_at)}`),
+    ...gaps.map((g) => `No Heartbeats from ${macLabel(g)} since ${formatEasternDateTime(g.gap_started_at ?? g.alert_sent_at)}`),
     ...macs.flatMap((m) => {
       const monitors = parseMonitors(m.monitors_json);
-      const lost = lostFor(m.mac_name);
+      const lost = lostFor(m.mac_id);
       return CHECKS.flatMap((key) =>
         monitors[key] === false
-          ? [`${MONITOR_LABELS[key]} is failing on ${m.mac_name}`]
+          ? [`${MONITOR_LABELS[key]} is failing on ${macLabel(m)}`]
           : isLost(monitors, key, lost)
-            ? [`${MONITOR_LABELS[key]} can no longer be checked on ${m.mac_name}`]
+            ? [`${MONITOR_LABELS[key]} can no longer be checked on ${macLabel(m)}`]
             : []
       );
     }),
@@ -284,40 +459,46 @@ async function renderDashboard(env: Env, email: string, nowSec: number): Promise
     problems.length > 0
       ? `<strong class="bad">Needs attention now</strong><ul>${problems.map((p) => `<li>${escapeHtml(p)}</li>`).join("")}</ul>${pastNote}`
       : macs.length === 0
-        ? "<strong>No Heartbeats yet.</strong>"
+        ? pastCoverage.length > 0 ? "<strong>No Macs are currently reporting.</strong>" : "<strong>No Heartbeats yet.</strong>"
         : `<strong class="ok">No problems detected right now.</strong>${pastNote}`;
 
-  const macRows = macs
+  const currentRows = macs
     .map((m) => {
-      const sleep = sleeps.find((s) => s.mac_name === m.mac_name && s.received_at >= m.received_at);
+      const sleep = sleeps.find((s) => s.mac_id === m.mac_id && s.received_at >= m.received_at);
       const ageMin = Math.floor((nowSec - m.received_at) / 60);
       const state = sleep
         ? `${sleep.kind === "shutdown" ? "Shut down" : "Asleep"} since ${formatEasternDateTime(sleep.received_at)}`
         : `${ageMin} min ago`;
-      const c = coverage.find((row) => row.mac_name === m.mac_name);
-      const hours = (minutes: number) => `${(minutes / 60).toFixed(1)}h`;
-      const time = c
-        ? `Awake about ${hours(c.awake_m)}<br>Asleep or off ${hours(c.sleep_m)}<br>${c.offline_m > 0 ? `Offline ${hours(c.offline_m)}<br>` : ""}<span class="${c.gap_m > 0 ? "bad" : "ok"}">Unexplained ${hours(c.gap_m)}</span>`
-        : "";
-      return `<tr><td>${escapeHtml(m.mac_name)}</td><td>${escapeHtml(formatEasternDateTime(m.received_at))}<br><span class="muted">${escapeHtml(state)}</span></td><td>${time}</td><td>${renderChecks(parseMonitors(m.monitors_json), lostFor(m.mac_name))}</td></tr>`;
-    })
-    .join("");
+      const c = coverage.find((row) => row.mac_id === m.mac_id);
+      const time = c ? renderCoverage(c) : "";
+      return `<tr><td>${escapeHtml(macLabel(m))}</td><td>${escapeHtml(formatEasternDateTime(m.received_at))}<br><span class="muted">${escapeHtml(state)}</span></td><td>${time}</td><td>${renderChecks(parseMonitors(m.monitors_json), lostFor(m.mac_id))}</td></tr>`;
+    });
+  const pastRows = pastCoverage.map((row) =>
+    `<tr><td>${escapeHtml(row.mac_name)}<br><span class="muted">Departed</span></td><td>—</td><td>${renderCoverage(row)}</td><td>—</td></tr>`
+  );
+  const macRows = [...currentRows, ...pastRows].join("");
 
   return htmlPage(
     "Dashboard",
     `<h1>Nightloch</h1>
-<form method="post" action="/logout" class="muted">Signed in as ${escapeHtml(email)} · <a href="/dashboard/emails">Emails sent</a> · <button type="submit">Sign out</button></form>
+<p>Monitored User: ${escapeHtml(viewer.monitoredUserEmail || "Address unavailable")}</p>
+<form method="post" action="${accountPath(accountId, "/logout")}" class="muted">Signed in as ${escapeHtml(viewer.email)} · <a href="${accountPath(accountId, "/dashboard/emails")}">Emails sent</a> · <a href="${SIGN_IN_FORM_PATH}">Request another sign-in link</a> · <button type="submit">Sign out</button></form>
 <div class="note">${headline}</div>
+${renderUpdateNotices(supportMacs, await latestReleaseVersion(env.DB))}
 <h2>Needs a conversation (last ${EPISODE_WINDOW_DAYS} days)</h2>
-${conversation.length > 0 ? renderEpisodes(conversation, showMac, nowSec, lastCell) : `<p class="muted">${talked.length > 0 ? "Nothing waiting." : "Nothing recorded."}</p>`}
-${talked.length > 0 ? `<details><summary>Talked about <span class="tag">${talked.length}</span></summary>${renderEpisodes(talked, showMac, nowSec, lastCell)}</details>` : ""}
-${other.length > 0 ? `<h2>Other detections</h2>\n${renderEpisodes(other, showMac, nowSec)}` : ""}
+${conversation.length > 0 ? renderEpisodes(conversation, episodeMacLabel, nowSec, lastCell) : `<p class="muted">${talked.length > 0 ? "Nothing waiting." : "Nothing recorded."}</p>`}
+${talked.length > 0 ? `<details><summary>Talked about <span class="tag">${talked.length}</span></summary>${renderEpisodes(talked, episodeMacLabel, nowSec, lastCell)}</details>` : ""}
+${other.length > 0 ? `<h2>Other detections</h2>\n${renderEpisodes(other, episodeMacLabel, nowSec)}` : ""}
 <h2>Coverage</h2>
 <table><tr><th>Mac</th><th>Last Heartbeat</th><th>Last ${COVERAGE_WINDOW_DAYS} days</th><th>Checks</th></tr>${macRows || `<tr><td colspan="4" class="muted">No Heartbeats yet.</td></tr>`}</table>
-${await renderPartners(env, email, nowSec)}
-${renderFalseAlarms(falseAlarms, showMac, nowSec)}
+${renderMacs(viewer, supportMacs, nowSec, enrollmentCode)}
+${await renderPartners(env, viewer, nowSec)}
+${await renderAccountDeparture(env.DB, viewer, nowSec)}
+${renderFalseAlarms(falseAlarms, episodeMacLabel, nowSec)}
 ${deliveryNote(env)}
-<p class="muted">Times are Eastern. Episodes based on sightings close after ${EPISODE_CLOSE_MINUTES} minutes without a new sighting.${episodes.length === EPISODE_LIMIT ? ` Only ${EPISODE_LIMIT} entries are shown; older false alarms are left out first.` : ""}</p>`
+<p class="muted">Times are Eastern. Episodes based on sightings close after ${EPISODE_CLOSE_MINUTES} minutes without a new sighting.${episodes.length === EPISODE_LIMIT ? ` Only ${EPISODE_LIMIT} entries are shown; older false alarms are left out first.` : ""}</p>`,
+    200,
+    SAME_ORIGIN_FORMS
   );
 }
 
@@ -340,37 +521,68 @@ async function routeDashboardRequest(request: Request, env: Env, deps: AuthDeps)
   const url = new URL(request.url);
   const { method } = request;
 
-  switch (url.pathname) {
+  const scoped = /^\/accounts\/([1-9]\d*)(\/dashboard(?:\/[^/]+)?|\/logout)$/.exec(url.pathname);
+  const accountId = scoped ? Number(scoped[1]) : FIRST_ACCOUNT_ID;
+  if (scoped && (accountId === FIRST_ACCOUNT_ID || !Number.isSafeInteger(accountId))) return null;
+  const path = scoped ? scoped[2] : url.pathname;
+
+  switch (path) {
     case "/":
       return method === "GET" ? redirect("/dashboard") : null;
     case "/login":
       if (method === "GET") {
-        // Someone already signed in has nothing to do here.
-        const email = await currentSessionEmail(request, env, deps.nowSec);
-        return email ? redirect("/dashboard") : loginForm();
+        if (url.searchParams.get("new") === "1") return loginForm();
+        const viewer = await currentViewer(request, env, FIRST_ACCOUNT_ID, deps.nowSec);
+        return viewer ? redirect("/dashboard") : loginForm();
       }
       if (method === "POST") return handleLoginRequest(request, env, deps);
       return null;
     case "/auth":
-      if (method === "GET") return authLanding(url.searchParams.get("token") ?? "");
-      if (method === "POST") return handleAuth(request, env, deps);
+    case OPERATOR_AUTH_PATH:
+      if (method === "GET") return authLanding(url.searchParams.get("token") ?? "", path === OPERATOR_AUTH_PATH);
+      if (method === "POST") return handleAuth(request, env, deps, path === OPERATOR_AUTH_PATH);
       return null;
+    case OPERATOR_LOGIN_PATH:
+      if (method === "GET") return loginForm("", true);
+      if (method === "POST") return handleLoginRequest(request, env, deps, true);
+      return null;
+    case "/operator/logout":
+      return method === "POST" ? handleLogout(request, env, null) : null;
+    case ACCESS_REQUESTS_PATH:
+      return method === "GET" || method === "POST" ? handleOperatorAccessRequests(request, env, deps) : null;
+    case OPERATOR_MACS_PATH:
+      return method === "GET" ? renderOperatorMacs(request, env, deps.nowSec) : null;
     case "/logout":
-      return method === "POST" ? handleLogout(request, env) : null;
-    case "/dashboard": {
-      if (method !== "GET") return null;
-      const email = await currentSessionEmail(request, env, deps.nowSec);
-      return email ? renderDashboard(env, email, deps.nowSec) : redirect("/login");
-    }
+      return method === "POST" ? handleLogout(request, env, accountId) : null;
+    case "/dashboard":
+    case "/dashboard/emails":
     case "/dashboard/talked":
-      return method === "POST" ? markTalked(request, env, deps.nowSec) : null;
-    case "/dashboard/emails": {
-      if (method !== "GET") return null;
-      const email = await currentSessionEmail(request, env, deps.nowSec);
-      return email ? renderEmailHistory(env.DB, formatEasternDateTime) : redirect("/login");
+    case DEPARTURE_PATH:
+    case ACCOUNT_DEPARTURE_PATH:
+    case "/dashboard/enrollment-code":
+    case "/dashboard/invite": {
+      const read = path === "/dashboard" || path === "/dashboard/emails";
+      if (method !== (read ? "GET" : "POST")) return null;
+      const viewer = await currentViewer(request, env, accountId, deps.nowSec);
+      if (!viewer) return redirect(signInPath(accountId));
+      if (path === "/dashboard") return renderDashboard(env, viewer, deps.nowSec);
+      if (path === "/dashboard/emails") return renderEmailHistory(env.DB, accountId, formatEasternDateTime);
+      if (path === "/dashboard/talked") return markTalked(request, env, viewer, deps.nowSec);
+      if (path === DEPARTURE_PATH) return handleMacDeparture(request, env, viewer, deps);
+      if (path === ACCOUNT_DEPARTURE_PATH) return handleAccountDeparture(request, env, viewer, deps);
+      if (path === "/dashboard/enrollment-code") {
+        const back = `<a href="${accountPath(accountId, "/dashboard")}">Back to the dashboard</a>.`;
+        if (!viewer.isMonitoredUser) {
+          return htmlPage("Enrollment Code unavailable", `<h1>Only the Monitored User can add a Mac</h1><p>${back}</p>`, 403);
+        }
+        const code = await createEnrollmentCode(env.DB, accountId, deps.nowSec);
+        if (!code) {
+          return htmlPage("Enrollment Code unavailable", `<h1>An active Partner is required</h1><p>Nightloch must be able to tell a Partner when a Mac is added. ${back}</p>`, 400);
+        }
+        return renderDashboard(env, viewer, deps.nowSec, code);
+      }
+      return handleInvite(request, env, viewer, deps);
     }
-    case "/dashboard/invite":
-      return method === "POST" ? handleInvite(request, env, deps) : null;
     case "/invite":
       if (method === "GET") return invitationLanding(url.searchParams.get("token") ?? "");
       if (method === "POST") return handleAcceptInvitation(request, env, deps);

@@ -9,6 +9,7 @@ import { signPayload } from "../src/hmac";
 import { escapeHtml } from "../src/html";
 import { BLIND_SPOTS, Clock, EmailMessage, Env, MailSender } from "../src/types";
 import { createWorker } from "../src/worker";
+import { meterD1 } from "./meter-d1";
 
 const DASHBOARD_ONLY = "capture_hidden_window,protected_video";
 const T0 = Math.floor(new Date(detectionCaptureHidden.timestamp).getTime() / 1000);
@@ -90,7 +91,7 @@ describe("Partner dashboard and dashboard-only delivery", () => {
 
   beforeEach(async () => {
     await env.DB.exec(
-      "DELETE FROM partners; DELETE FROM heartbeats; DELETE FROM episodes; DELETE FROM config_baseline; DELETE FROM monitor_states;"
+      "DELETE FROM partners; DELETE FROM heartbeats; DELETE FROM episodes; DELETE FROM account_config_baseline; DELETE FROM mac_monitor_states;"
     );
     await env.DB
       .prepare("INSERT INTO partners (name, email, is_primary, active) VALUES (?, ?, 1, 1)")
@@ -295,7 +296,7 @@ describe("Heartbeat Gaps on dashboard-only delivery", () => {
 
   beforeEach(async () => {
     await env.DB.exec(
-      "DELETE FROM partners; DELETE FROM heartbeats; DELETE FROM episodes; DELETE FROM config_baseline; DELETE FROM monitor_states; DELETE FROM gap_state; DELETE FROM power_notices;"
+      "DELETE FROM partners; DELETE FROM heartbeats; DELETE FROM episodes; DELETE FROM account_config_baseline; DELETE FROM mac_monitor_states; DELETE FROM mac_gap_state; DELETE FROM mac_power_notices;"
     );
     await env.DB.prepare("INSERT INTO partners (name, email, is_primary, active) VALUES ('P', 'partner@example.com', 1, 1)").run();
   });
@@ -382,7 +383,7 @@ describe("Heartbeat Gaps on dashboard-only delivery", () => {
     it("still records a gap, counted from the wake, if no Heartbeat follows", async () => {
       const { clock, worker, tick } = await sleepThenWake(slept);
       await tick(600);
-      const open = () => env.DB.prepare("SELECT gap_started_at FROM gap_state").all();
+      const open = () => env.DB.prepare("SELECT gap_started_at FROM mac_gap_state").all();
       expect((await open()).results).toEqual([]);
       await tick(60);
       expect((await open()).results).toEqual([{ gap_started_at: tWake }]);
@@ -400,7 +401,7 @@ describe("Nightloch's own health checks on dashboard-only delivery", () => {
 
   beforeEach(async () => {
     await env.DB.exec(
-      "DELETE FROM partners; DELETE FROM heartbeats; DELETE FROM episodes; DELETE FROM config_baseline; DELETE FROM monitor_states; DELETE FROM gap_state; DELETE FROM power_notices;"
+      "DELETE FROM partners; DELETE FROM heartbeats; DELETE FROM episodes; DELETE FROM account_config_baseline; DELETE FROM mac_monitor_states; DELETE FROM mac_gap_state; DELETE FROM mac_power_notices;"
     );
     await env.DB
       .prepare("INSERT INTO partners (name, email, is_primary, active) VALUES (?, ?, 1, 1)")
@@ -529,7 +530,7 @@ describe("Dashboard priorities and Coverage", () => {
 
   beforeEach(async () => {
     await env.DB.exec(
-      "DELETE FROM partners; DELETE FROM heartbeats; DELETE FROM episodes; DELETE FROM config_baseline; DELETE FROM monitor_states; DELETE FROM gap_state; DELETE FROM power_notices; DELETE FROM coverage_rollups; DELETE FROM uninstall_state; DELETE FROM report_state;"
+      "DELETE FROM partners; DELETE FROM heartbeats; DELETE FROM episodes; DELETE FROM account_config_baseline; DELETE FROM mac_monitor_states; DELETE FROM mac_gap_state; DELETE FROM mac_power_notices; DELETE FROM mac_coverage_rollups; DELETE FROM mac_uninstall_state; DELETE FROM account_report_state;"
     );
     await env.DB.prepare("INSERT INTO partners (name, email, is_primary, active) VALUES ('P', 'partner@example.com', 1, 1)").run();
   });
@@ -560,7 +561,7 @@ describe("Dashboard priorities and Coverage", () => {
   };
   const coverage = () =>
     env.DB
-      .prepare("SELECT SUM(explained_sleep_minutes) AS sleep, SUM(unexplained_gap_minutes) AS gap FROM coverage_rollups")
+      .prepare("SELECT SUM(explained_sleep_minutes) AS sleep, SUM(unexplained_gap_minutes) AS gap FROM mac_coverage_rollups")
       .first<{ sleep: number; gap: number }>();
 
   it("keeps an old Tor episode on top of hundreds of newer false alarms", async () => {
@@ -850,34 +851,9 @@ describe("D1 rows read by the cron", () => {
     await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
   });
 
-  /** Counts rows read. `first()` hides them, so it goes through `all()`. */
-  function countingDb(): { db: D1Database; rows: () => number } {
-    let rows = 0;
-    const wrap = (stmt: D1PreparedStatement): D1PreparedStatement =>
-      ({
-        bind: (...values: unknown[]) => wrap(stmt.bind(...values)),
-        run: async () => {
-          const result = await stmt.run();
-          rows += result.meta.rows_read;
-          return result;
-        },
-        all: async () => {
-          const result = await stmt.all();
-          rows += result.meta.rows_read;
-          return result;
-        },
-        first: async () => {
-          const result = await stmt.all();
-          rows += result.meta.rows_read;
-          return result.results[0] ?? null;
-        },
-      }) as unknown as D1PreparedStatement;
-    return { db: { prepare: (sql: string) => wrap(env.DB.prepare(sql)) } as unknown as D1Database, rows: () => rows };
-  }
-
   it("stays far below the free tier's 5 million a day with 14 days of Heartbeats", async () => {
     await env.DB.exec(
-      "DELETE FROM partners; DELETE FROM heartbeats; DELETE FROM episodes; DELETE FROM config_baseline; DELETE FROM monitor_states; DELETE FROM gap_state; DELETE FROM power_notices; DELETE FROM coverage_rollups; DELETE FROM tor_relay_state;"
+      "DELETE FROM partners; DELETE FROM heartbeats; DELETE FROM episodes; DELETE FROM account_config_baseline; DELETE FROM mac_monitor_states; DELETE FROM mac_gap_state; DELETE FROM mac_power_notices; DELETE FROM mac_coverage_rollups; DELETE FROM tor_relay_state;"
     );
     const now = Math.floor(Date.parse("2026-12-16T15:30:00Z") / 1000);
     await env.DB
@@ -900,9 +876,9 @@ describe("D1 rows read by the cron", () => {
     const clock = new FakeClock(now);
     const worker = createWorker({ clock, mailSender: new FakeMailSender(), onionooFetcher: async () => JSON.stringify({ relays: [] }) });
     const tick = async () => {
-      const counter = countingDb();
+      const counter = meterD1(env.DB);
       await worker.scheduled({} as ScheduledController, makeWorkerEnv({ DB: counter.db }));
-      return counter.rows();
+      return counter.rows;
     };
     await tick();
     const minute = await tick();

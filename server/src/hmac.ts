@@ -5,7 +5,8 @@ const encoder = new TextEncoder();
 export async function signPayload(
   secret: string,
   timestampSec: number,
-  rawBody: string
+  rawBody: string,
+  macId: string | null = null
 ): Promise<string> {
   const key = await crypto.subtle.importKey(
     "raw",
@@ -14,7 +15,8 @@ export async function signPayload(
     false,
     ["sign"]
   );
-  const message = encoder.encode(`${timestampSec}.${rawBody}`);
+  const prefix = macId === null ? `${timestampSec}.` : `mac:${macId}.${timestampSec}.`;
+  const message = encoder.encode(prefix + rawBody);
   const sigBuf = await crypto.subtle.sign("HMAC", key, message);
   return Array.from(new Uint8Array(sigBuf))
     .map((b) => b.toString(16).padStart(2, "0"))
@@ -38,7 +40,8 @@ export async function verifySignedRequest(
   request: Request,
   rawBody: string,
   secret: string,
-  nowSec: number
+  nowSec: number,
+  macId: string | null
 ): Promise<{ ok: true; timestampSec: number } | { ok: false; reason: string }> {
   const tsHeader = request.headers.get("X-Nightloch-Timestamp");
   const sigHeader = request.headers.get("X-Nightloch-Signature");
@@ -56,7 +59,7 @@ export async function verifySignedRequest(
     return { ok: false, reason: "Stale or future timestamp" };
   }
 
-  const expected = await signPayload(secret, timestampSec, rawBody);
+  const expected = await signPayload(secret, timestampSec, rawBody, macId);
   if (!timingSafeEqualHex(sigHeader, expected)) {
     return { ok: false, reason: "Invalid signature" };
   }

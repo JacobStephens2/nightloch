@@ -1,6 +1,7 @@
 export interface Env {
   DB: D1Database;
-  HMAC_SECRET: string;
+  /** Signing key for Account #1's existing Mac. */
+  HMAC_SECRET?: string;
   RESEND_API_KEY: string;
   /** Only seeds Account #1's Monitored User address; the Account is the source after that. */
   MONITORED_USER_EMAIL?: string;
@@ -36,6 +37,8 @@ export interface ActiveDetectionSummary {
 
 export interface HeartbeatPayload {
   kind: "heartbeat";
+  /** Older agents send Heartbeats without a version. */
+  agentVersion?: string;
   macName: string;
   serial: string;
   uptimeSeconds: number;
@@ -108,7 +111,7 @@ export interface EmailMessage {
 }
 
 export interface MailSender {
-  send(message: EmailMessage): Promise<void>;
+  send(message: EmailMessage, idempotencyKey?: string): Promise<void>;
 }
 
 export interface Clock {

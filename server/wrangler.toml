@@ -14,7 +14,7 @@ database_id = "be12ee78-802f-4ffd-886e-eb53c60b7623"
 migrations_dir = "migrations"
 
 [triggers]
-crons = ["* * * * *"]
+crons = ["* * * * *", "0 * * * *"]
 
 [vars]
 FROM_EMAIL = "alerts@nightloch.com"
