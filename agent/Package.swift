@@ -32,6 +32,8 @@ let package = Package(
             dependencies: ["NightlochCore"],
             linkerSettings: [
                 .linkedFramework("CoreGraphics"),
+                .linkedFramework("CoreAudio"),
+                .linkedFramework("ScreenCaptureKit"),
             ]
         ),
         .testTarget(

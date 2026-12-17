@@ -56,11 +56,15 @@ public struct ProcessSnapshot: Sendable, Equatable, Codable {
     public let pid: Int32
     public let name: String
     public let executablePath: String?
+    /// A Chrome-engine helper's `--utility-sub-type` value, read only for browser
+    /// helpers. The rest of the command line is never kept.
+    public let utilitySubType: String?
 
-    public init(pid: Int32, name: String, executablePath: String? = nil) {
+    public init(pid: Int32, name: String, executablePath: String? = nil, utilitySubType: String? = nil) {
         self.pid = pid
         self.name = name
         self.executablePath = executablePath
+        self.utilitySubType = utilitySubType
     }
 }
 
@@ -103,33 +107,38 @@ public struct PowerEvent: Sendable, Equatable, Codable {
     }
 }
 
-/// Ephemeral in-memory frame sample (explicitly NOT Codable so pixels can never leave the Mac).
-public struct FrameSample: Sendable, Equatable {
+/// How much of one sampled window was near-black. The pixels it came from never leave
+/// the user agent: only this fraction is sent to nightlochd.
+public struct WindowDarkness: Sendable, Equatable, Codable {
     public let pid: Int32
     public let ownerName: String
-    public let width: Int
-    public let height: Int
-    public let lumaBytes: [UInt8]
+    public let darkFraction: Double
 
-    public init(pid: Int32, ownerName: String, width: Int, height: Int, lumaBytes: [UInt8]) {
+    public init(pid: Int32, ownerName: String, darkFraction: Double) {
         self.pid = pid
         self.ownerName = ownerName
-        self.width = width
-        self.height = height
-        self.lumaBytes = lumaBytes
+        self.darkFraction = darkFraction
     }
 }
 
-public struct AudioStateSnapshot: Sendable, Equatable {
+/// One process macOS lists as an audio client. Browsers play sound from a helper
+/// process (Safari's "Safari Graphics and Media", Chrome's helpers), so
+/// `responsiblePID` names the app that owns the helper, when macOS reports one.
+public struct AudioStateSnapshot: Sendable, Equatable, Codable {
     public let pid: Int32
     public let ownerName: String
     public let isPlayingAudio: Bool
+    public let responsiblePID: Int32?
 
-    public init(pid: Int32, ownerName: String, isPlayingAudio: Bool) {
+    public init(pid: Int32, ownerName: String, isPlayingAudio: Bool, responsiblePID: Int32? = nil) {
         self.pid = pid
         self.ownerName = ownerName
         self.isPlayingAudio = isPlayingAudio
+        self.responsiblePID = responsiblePID
     }
+
+    /// The app this sound belongs to: the responsible app if known, else the process itself.
+    public var appPID: Int32 { responsiblePID ?? pid }
 }
 
 /// One address and port a Tor relay listens on.
@@ -184,6 +193,9 @@ public struct SystemSnapshot: Sendable, Equatable {
     public let monitors: MonitorSnapshot
     /// Whether the Mac has any network connection, not whether the server is reachable.
     public let networkConnected: Bool
+    /// Darkness of the windows the user agent sampled: only those of apps playing sound.
+    public let windowDarkness: [WindowDarkness]
+    public let audioStates: [AudioStateSnapshot]
 
     public init(
         timestamp: Date,
@@ -194,8 +206,12 @@ public struct SystemSnapshot: Sendable, Equatable {
         connections: [SocketConnectionSnapshot] = [],
         processes: [ProcessSnapshot] = [],
         monitors: MonitorSnapshot,
-        networkConnected: Bool = true
+        networkConnected: Bool = true,
+        windowDarkness: [WindowDarkness] = [],
+        audioStates: [AudioStateSnapshot] = []
     ) {
+        self.windowDarkness = windowDarkness
+        self.audioStates = audioStates
         self.timestamp = timestamp
         self.macName = macName
         self.hardwareSerial = hardwareSerial

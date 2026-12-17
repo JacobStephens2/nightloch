@@ -21,6 +21,25 @@ public struct BlackRegionConfig: Sendable, Equatable {
     }
 }
 
+/// Which windows the user agent samples for protected video: ordinary on-screen
+/// windows of apps playing sound. Everything else is never captured.
+public enum ProtectedVideoSampling {
+    /// Windows narrower or shorter than this (in points) aren't sampled: badges and
+    /// mini players can't hold a film worth reporting. Tune with the other thresholds.
+    public static let minimumSide = 200
+
+    public static func windowsToSample(windows: [WindowSnapshot], audioStates: [AudioStateSnapshot]) -> [WindowSnapshot] {
+        let playing = Set(audioStates.filter(\.isPlayingAudio).map(\.appPID))
+        return windows.filter { window in
+            window.isOnScreen
+                && window.layer == 0
+                && (window.width ?? 0) >= minimumSide
+                && (window.height ?? 0) >= minimumSide
+                && playing.contains(window.ownerPID)
+        }
+    }
+}
+
 public final class BlackRegionDetector: @unchecked Sendable {
     public let config: BlackRegionConfig
     private var darkSinceBySubject: [String: Date] = [:]
@@ -29,8 +48,11 @@ public final class BlackRegionDetector: @unchecked Sendable {
         self.config = config
     }
 
+    /// An app counts when one of its sampled windows stays near-black while the app
+    /// plays sound. Sound counts for the app responsible for the playing process, so a
+    /// browser's helper counts for the browser.
     public func evaluate(
-        frames: [FrameSample],
+        darkness: [WindowDarkness],
         audioStates: [AudioStateSnapshot],
         now: Date,
         macName: String
@@ -42,25 +64,26 @@ public final class BlackRegionDetector: @unchecked Sendable {
             if !trimmed.isEmpty {
                 audioByOwner[trimmed] = (audioByOwner[trimmed] ?? false) || audio.isPlayingAudio
             }
-            audioByPID[audio.pid] = (audioByPID[audio.pid] ?? false) || audio.isPlayingAudio
+            audioByPID[audio.appPID] = (audioByPID[audio.appPID] ?? false) || audio.isPlayingAudio
         }
 
-        var seenSubjects = Set<String>()
+        // One verdict per app: any dark window with the app's sound playing counts,
+        // whatever its other windows show.
+        var qualifiesBySubject: [String: Bool] = [:]
+        for window in darkness {
+            let trimmed = window.ownerName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let subject = trimmed.isEmpty ? "PID \(window.pid)" : trimmed
+            let isPlayingAudio = audioByPID[window.pid] ?? audioByOwner[subject] ?? false
+            let qualifies = isPlayingAudio && window.darkFraction >= config.minDarkFraction
+            qualifiesBySubject[subject] = (qualifiesBySubject[subject] ?? false) || qualifies
+        }
+
         var detections: [DetectionPayload] = []
-
-        for frame in frames {
-            let trimmed = frame.ownerName.trimmingCharacters(in: .whitespacesAndNewlines)
-            let subject = trimmed.isEmpty ? "PID \(frame.pid)" : trimmed
-            seenSubjects.insert(subject)
-
-            let isPlayingAudio = audioByPID[frame.pid] ?? audioByOwner[subject] ?? false
-            let darkFraction = Self.computeDarkFraction(lumaBytes: frame.lumaBytes, threshold: config.lumaThreshold)
-
-            guard isPlayingAudio, darkFraction >= config.minDarkFraction else {
+        for (subject, qualifies) in qualifiesBySubject {
+            guard qualifies else {
                 darkSinceBySubject.removeValue(forKey: subject)
                 continue
             }
-
             if let started = darkSinceBySubject[subject] {
                 if now.timeIntervalSince(started) >= config.minPersistenceSeconds {
                     detections.append(
@@ -78,8 +101,8 @@ public final class BlackRegionDetector: @unchecked Sendable {
             }
         }
 
-        // Clear subjects no longer present in current frames
-        for existing in Array(darkSinceBySubject.keys) where !seenSubjects.contains(existing) {
+        // Clear subjects no longer present in current samples
+        for existing in Array(darkSinceBySubject.keys) where qualifiesBySubject[existing] == nil {
             darkSinceBySubject.removeValue(forKey: existing)
         }
 

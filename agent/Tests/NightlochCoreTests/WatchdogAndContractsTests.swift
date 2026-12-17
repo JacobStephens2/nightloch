@@ -97,10 +97,19 @@ final class WatchdogAndContractsTests: XCTestCase {
 
         let pvStart = try isoDate("2026-12-10T23:19:50Z")
         let pvFire = try isoDate("2026-12-10T23:20:00Z")
-        let frame = FrameSample(pid: 500, ownerName: "Safari", width: 10, height: 10, lumaBytes: [UInt8](repeating: 0, count: 100))
-        let audio = [AudioStateSnapshot(pid: 500, ownerName: "Safari", isPlayingAudio: true)]
-        _ = try engine.evaluateProtectedVideo(frames: [frame], audioStates: audio, now: pvStart, macName: "MacBook-Pro")
-        let pvReqs = try engine.evaluateProtectedVideo(frames: [frame], audioStates: audio, now: pvFire, macName: "MacBook-Pro")
+        func protectedVideoPoll(at time: Date) -> [DetectionPayload] {
+            engine.evaluatePoll(snapshot: SystemSnapshot(
+                timestamp: time,
+                macName: "MacBook-Pro",
+                hardwareSerial: "C02NIGHTLOCH1",
+                uptimeSeconds: 1000,
+                monitors: MonitorSnapshot(everAccountableRunning: true, sipEnabled: true, userAgentReachable: true, nightlochScreenRecordingGranted: true),
+                windowDarkness: [WindowDarkness(pid: 500, ownerName: "Safari", darkFraction: 1.0)],
+                audioStates: [AudioStateSnapshot(pid: 500, ownerName: "Safari", isPlayingAudio: true)]
+            )).filter { $0.signal == .protectedVideo }
+        }
+        _ = protectedVideoPoll(at: pvStart)
+        let pvReqs = try protectedVideoPoll(at: pvFire).map { try engine.buildDetection($0, sentAt: pvFire) }
         XCTAssertEqual(pvReqs.count, 1)
         XCTAssertEqual(String(data: pvReqs[0].body, encoding: .utf8), try loadContractString("detection-protected-video.json"))
     }
