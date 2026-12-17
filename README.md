@@ -24,7 +24,7 @@ The design reasons are in [`docs/adr/`](docs/adr/), and the terms are defined in
 
 ## Installing
 
-Download the signed installer from the [latest Release](https://github.com/JacobStephens2/nightloch/releases/latest). It asks for an Enrollment Code from your Nightloch Dashboard, then walks you through allowing Screen Recording and Full Disk Access. Installing a newer Release over it keeps the Mac's enrollment and permissions. There are no automatic updates ([ADR 0007](docs/adr/0007-signed-installer-from-github-releases-no-auto-update.md)): the Dashboard says when one is available.
+Download the signed installer from the [latest Release](https://github.com/JacobStephens2/nightloch/releases/latest). It asks for an Enrollment Code from your Nightloch Dashboard on a first install or if Nightloch refuses this Mac's existing signing key. It then walks you through allowing Screen Recording and Full Disk Access. Reinstalling keeps the Mac's permissions and reuses a signing key Nightloch still accepts. There are no automatic updates ([ADR 0007](docs/adr/0007-signed-installer-from-github-releases-no-auto-update.md)): the Dashboard says when one is available.
 
 To build from source instead: `sudo ./scripts/install.sh`.
 

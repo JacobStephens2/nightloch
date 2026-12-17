@@ -39,24 +39,34 @@ tell_user() {
 }
 
 enroll() {
-  local message="Enter the Enrollment Code from your Nightloch Dashboard (${SERVER_URL}). Each code works once." code error attempt
+  local secret_file="$1" server_origin="$2" note="$3" code result attempt
+  local message="${note}Enter the Enrollment Code from your Nightloch Dashboard (${server_origin}). Each code works once."
   for ((attempt = 1; attempt <= ATTEMPTS; attempt++)); do
     code="$(ask_code "$message")" || { echo "Setup was cancelled before this Mac was enrolled." >&2; return 1; }
-    if error="$(printf '%s\n' "$code" | prepare_credentials "$SECRET_FILE" "$SERVER_URL" 2>&1 >/dev/null)"; then
+    if [[ -z "$code" ]]; then
+      message="An Enrollment Code is required. Get one from your Nightloch Dashboard and try again."
+      echo "$message" >&2
+    elif result="$(enroll_mac "$secret_file" "$server_origin" "$code" 2>&1)"; then
+      echo "$result"
       return 0
+    else
+      echo "$result" >&2
+      message="${result##*$'\n'} Get a new Enrollment Code from your Dashboard and try again."
     fi
-    echo "$error" >&2
-    message="${error##*$'\n'} Get a new Enrollment Code from your Dashboard and try again."
   done
   return 1
 }
 
-# The same test prepare_credentials uses for "already enrolled".
-if [[ -f "$SECRET_FILE" ]] && grep -q '[^[:space:]]' "$SECRET_FILE"; then
-  prepare_credentials "$SECRET_FILE" "$SERVER_URL" </dev/null || exit 1
-else
-  enroll || exit 1
+if ! setup_output="$(prepare_credentials "$SECRET_FILE" "$SERVER_URL" enroll 2>&1)"; then
+  echo "$setup_output" >&2
+  if [[ -n "$setup_output" ]]; then
+    as_user osascript -e 'on run argv' \
+      -e 'display dialog (item 1 of argv) with title "Nightloch" buttons {"OK"} default button "OK" with icon caution' \
+      -e 'end run' "${setup_output##*$'\n'}" >/dev/null || true
+  fi
+  exit 1
 fi
+echo "$setup_output"
 
 install_services "$BIN_DIR" "$SECRET_FILE" "$SERVER_URL" "$(watchdog_url_in_place)" "$console_user" || exit 1
 
