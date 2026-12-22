@@ -1,11 +1,11 @@
 # Nightloch
 
-Accountability for someone who wants to stop looking at pornography and has chosen to add friction and accountability on their own Mac, while keeping admin rights on it. It makes evasion of the screen and network monitors visible to accountability partners rather than trying to prevent it.
+Accountability for someone who wants to stop looking at pornography and has chosen to add friction and accountability on their own Mac and Android phone, while keeping full control of them. It makes evasion of the screen and network monitors visible to accountability partners rather than trying to prevent it.
 
 ## People
 
 **Monitored User**:
-The person being held accountable, by their own choice, who uses the Mac and keeps admin rights on it.
+The person being held accountable, by their own choice, who uses the **Devices** and keeps full control of them.
 _Avoid_: user (ambiguous), client, subject
 
 **Partner**:
@@ -13,11 +13,11 @@ A person who receives Alerts and Reports about the Monitored User and checks in 
 _Avoid_: ally, accountability partner (fine in prose, but the term is Partner), admin
 
 **Operator**:
-The person who runs the hosted Nightloch service and approves who gets an **Account**. Apart from their own **Account**, they see only support details (each Mac's last Heartbeat and Nightloch version), never anyone's Episodes or Email History. See ADR 0006.
+The person who runs the hosted Nightloch service and approves who gets an **Account**. Apart from their own **Account**, they see only support details (each **Device**'s last Heartbeat and Nightloch version), never anyone's Episodes or Email History. See ADR 0006.
 _Avoid_: admin, owner, maintainer
 
 **Account**:
-One **Monitored User**'s space on the hosted service: their Macs, **Partners**, Episodes, Reports and Email History. Each belongs to the Monitored User, and none can see another.
+One **Monitored User**'s space on the hosted service: their **Devices**, **Partners**, Episodes, Reports and Email History. Each belongs to the Monitored User, and none can see another.
 _Avoid_: tenant, workspace, organization
 
 **Enrollment Code**:
@@ -43,7 +43,7 @@ An Android phone enrolled in an **Account**. Say Phone or Mac when only one is m
 _Avoid_: mobile, handset
 
 **App Change**:
-One app being installed on or uninstalled from a **Phone**. Partners see every one by name; updating an app already there isn't one.
+One app being installed on or uninstalled from a **Phone**. Partners see every one by name. Archiving counts as uninstalling and restoring as installing, but updating an app isn't an App Change.
 _Avoid_: app event, package change
 
 **Watched App**:
@@ -61,15 +61,15 @@ _Avoid_: unscreenshottable window, capture-blocked window, DRM content (too narr
 ## What Partners receive
 
 **Heartbeat**:
-A regular check-in from the Mac to the server. It says the tool is alive and gives the state of the Monitors.
+A regular check-in from a **Device** to the server. It says the tool is alive and gives the state of the Monitors.
 _Avoid_: ping, keepalive
 
 **Heartbeat Gap**:
-A stretch of time with no Heartbeat while the Mac was awake, with no sleep or shutdown to explain it. It is treated as an Alert in its own right.
+A stretch of time with no Heartbeat from a **Device** that should have been sending them, with no sleep or shutdown to explain it. It is treated as an Alert in its own right.
 _Avoid_: outage, offline
 
 **Offline Gap**:
-A Heartbeat Gap the Mac explained after reconnecting: it had no network connection, and Nightloch ran throughout. It is still an Episode, but not one that needs a conversation. See ADR 0001.
+A Heartbeat Gap the **Device** explained after reconnecting: it had no network connection, and Nightloch ran throughout. It is still an Episode, but not one that needs a conversation. See ADR 0001.
 _Avoid_: false alarm (the silence was real), outage
 
 **Alert**:
@@ -117,9 +117,9 @@ A message someone sends from the public site at nightloch.com asking to use Nigh
 _Avoid_: signup, registration
 
 **Coverage**:
-How much of a period the Mac was awake and sending Heartbeats, explained as asleep or shut down, explained as offline, or silent without explanation.
+How much of a period a **Device** was awake and sending Heartbeats, explained as asleep or shut down, explained as offline, or silent without explanation.
 _Avoid_: uptime
 
 **Release**:
-A numbered, signed Nightloch installer published for anyone to download and compare with the source. A Mac running an older one shows Update available on the Dashboard; installing is always done by the **Monitored User**. See ADR 0007.
+A numbered, signed Nightloch installer published for anyone to download and compare with the source. A **Device** running an older one shows Update available on the Dashboard; installing is always done by the **Monitored User**. See ADR 0007.
 _Avoid_: build, update (as a noun), version (fine in prose)

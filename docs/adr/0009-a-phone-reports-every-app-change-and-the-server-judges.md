@@ -2,7 +2,7 @@
 
 An Android phone can get a new browser in seconds, before any other Monitor reacts to it. We decided to add a **Phone** as a second kind of **Device**. It reports every **App Change**, Partners see each one by name on the Dashboard, and installing a **Watched App** sends an Alert. ADR 0001 applies unchanged: Nightloch reports the install and never blocks it.
 
-Nothing here is built yet. How often a Phone checks in, what its silence means, and how the app is distributed are still open.
+Nothing here is built yet. ADR 0010 covers how a Phone reports its own removal, and ADR 0011 how the app is distributed.
 
 - **No App Change can be hidden from Partners.** The list also shows health, banking and dating apps, so setup says so plainly before the Monitored User agrees to it.
 - **The Phone sends facts and the server judges them.** The Phone reports an app's name, package, install source and whether it opens web links. The server decides whether it's a Watched App. Android has no browser category to rely on, so the rule will need correcting, and this way it can be corrected without updating the Phone. The list is part of the server settings, so changing it emails Partners.

@@ -38,3 +38,7 @@ The daemon crashed on SIGTERM instead of sending its shutdown notice, so turning
 - **Offline time after a startup counts**, even though the daemon is new, because the Mac starting up is why it's new.
 
 Losing power or a system crash leaves no shutdown record, so it stays an unexplained gap. If Nightloch is stopped and never started again, the Dashboard shows the Mac as "Shut down" for as long as that lasts. It can't tell that from a Mac that is really off.
+
+## Amendment, 2026-12-22: device admin on a Phone
+
+Nightloch on a Phone will be a device admin app, so that Partners are emailed when someone starts to remove it. As a side effect Android won't uninstall it until device admin is turned off, which the Monitored User can do at any time. ADR 0010 explains why that exception is worth it.
