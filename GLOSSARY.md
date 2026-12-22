@@ -21,11 +21,11 @@ One **Monitored User**'s space on the hosted service: their Macs, **Partners**, 
 _Avoid_: tenant, workspace, organization
 
 **Enrollment Code**:
-A one-time code shown on the Monitored User's Dashboard that ties a newly installed Mac to their **Account**. Partners are told when a Mac is added. See ADR 0008.
+A one-time code shown on the Monitored User's Dashboard that ties a newly installed **Device** to their **Account**. Partners are told when a Device is added. See ADR 0008.
 _Avoid_: license key, activation code, pairing code
 
 **Departure**:
-The 7-day wait between the Monitored User asking to delete their **Account** or remove a Mac and it taking effect. Partners are told at the start, the Mac keeps reporting, and the Monitored User can cancel. See ADR 0008.
+The 7-day wait between the Monitored User asking to delete their **Account** or remove a **Device** and it taking effect. Partners are told at the start, the Device keeps reporting, and the Monitored User can cancel. See ADR 0008.
 _Avoid_: cancellation, unsubscribe, deletion (fine in prose)
 
 **Invitation**:
@@ -33,6 +33,22 @@ An emailed link the Monitored User sends from the Dashboard to make someone a Pa
 _Avoid_: request, signup
 
 ## What is watched
+
+**Device**:
+A Mac or a **Phone** that is enrolled in an **Account** and reports to it.
+_Avoid_: machine, computer, endpoint
+
+**Phone**:
+An Android phone enrolled in an **Account**. Say Phone or Mac when only one is meant, and **Device** when both are.
+_Avoid_: mobile, handset
+
+**App Change**:
+One app being installed on or uninstalled from a **Phone**. Partners see every one by name; updating an app already there isn't one.
+_Avoid_: app event, package change
+
+**Watched App**:
+An app whose install on a **Phone** sends Partners an **Alert**: any browser, or a named Tor app. The list is a server setting, so Partners are told when it changes.
+_Avoid_: blocked app (nothing is blocked), flagged app, blacklist
 
 **Monitor**:
 Any software that makes the Monitored User's activity visible to Partners, including EverAccountable, TechLockdown, Covenant Eyes, and this tool.
@@ -77,7 +93,7 @@ A web page where Partners and the Monitored User sign in with an emailed link to
 _Avoid_: portal, admin panel
 
 **Episode**:
-One stretch of the same detection (signal and app) on one Mac, from its first sighting until 30 minutes pass without another.
+One stretch of the same detection (signal and app) on one **Device**, from its first sighting until 30 minutes pass without another. Each install of a **Watched App** is its own Episode, over when the app is removed or after 30 minutes, whichever comes first.
 _Avoid_: incident, event
 
 **Dashboard-Only Delivery**:
