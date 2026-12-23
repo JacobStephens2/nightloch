@@ -1,4 +1,5 @@
 import { pruneAccessRequests } from "./accessRequests";
+import { pruneAppChanges, recordAppChange } from "./appChanges";
 import { checkConfigChanges } from "./config";
 import { pruneAuth } from "./auth";
 import { ACCESS_REQUEST_EMAIL_HISTORY_SCOPE, pruneEmailHistory, RecordingMailSender } from "./emailHistory";
@@ -167,12 +168,20 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         return jsonResponse({ error: auth.reason }, 401);
       }
 
-      let payload: CheckIn;
+      let body: unknown;
       try {
-        payload = JSON.parse(rawBody) as CheckIn;
+        body = JSON.parse(rawBody);
       } catch {
         return jsonResponse({ error: "Invalid JSON" }, 400);
       }
+      if (url.pathname === "/v1/app-change") {
+        if (auth.kind !== "phone") return jsonResponse({ error: "Only Phones can send App Changes" }, 403);
+        return await recordAppChange(env.DB, auth.mac_id, auth.account_id, body, nowSec, auth.signedAtSec)
+          ? jsonResponse({ ok: true })
+          : jsonResponse({ error: "Invalid App Change payload" }, 400);
+      }
+
+      const payload = body as CheckIn;
       if (typeof payload?.macName !== "string" || !payload.macName) {
         return jsonResponse({ error: `Missing ${DEVICE_KIND_LABEL[auth.kind]} name` }, 400);
       }
@@ -485,6 +494,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       // 5. Hourly: roll up Heartbeats and prune. Every minute would read too many D1 rows.
       if (hourly) {
         await rollupAndPrune(env.DB, nowSec);
+        await pruneAppChanges(env.DB, nowSec);
         await pruneAuth(env.DB, nowSec);
         await pruneEmailHistory(env.DB, nowSec);
         await pruneAccessRequests(env.DB, nowSec);
