@@ -6,7 +6,7 @@ import { handleOperatorAccessRequests } from "./accessRequests";
 import { Delivery, dashboardOnlySignals, PHONE_ONLY_DELIVERY, SIGNAL_LABELS } from "./delivery";
 import { activeAccountDeparture, cancelAccountDeparture, cancelMacDeparture, deliverAccountDepartureNotices, deliverMacDepartureNotices, departureEndTime, startAccountDeparture, startMacDeparture } from "./departures";
 import { renderEmailHistory } from "./emailHistory";
-import { createEnrollmentCode } from "./enrollment";
+import { accountEnrollmentWatchedApps, createEnrollmentCode } from "./enrollment";
 import { endsOnRecovery, MONITOR_LABELS } from "./episodes";
 import { LATEST_HEARTBEATS_CTE, MacVersionChange, macVersionChanges } from "./heartbeats";
 import { escapeHtml, htmlPage, redirect } from "./html";
@@ -446,7 +446,10 @@ ${departureForm(accountId, "start", { mac })}${back}`);
   return redirect(dashboardPath);
 }
 
-function renderDevices(viewer: DashboardViewer, macs: DeviceSupportDetails[], nowSec: number, code?: string): string {
+function renderDevices(
+  viewer: DashboardViewer, macs: DeviceSupportDetails[], enrollmentApps: ReadonlyMap<string, string[]>,
+  nowSec: number, code?: string,
+): string {
   const { accountId } = viewer;
   const byAddedDate = [...macs].sort((left, right) =>
     (left.added_at ?? 0) - (right.added_at ?? 0) || left.mac_id.localeCompare(right.mac_id)
@@ -459,12 +462,16 @@ function renderDevices(viewer: DashboardViewer, macs: DeviceSupportDetails[], no
     const { departure } = mac;
     const presentation = departure ? departurePresentation(departure.endsAt, nowSec, "Departure") : null;
     const status = presentation ? `<br>${presentation.status}` : "";
+    const apps = enrollmentApps.get(mac.mac_id);
+    const watched = apps?.length
+      ? `<br><span class="muted">Watched Apps at enrollment</span><ul class="enrollment-apps">${apps.map((name) => `<li><bdi>${escapeHtml(name)}</bdi></li>`).join("")}</ul>`
+      : "";
     let action = "";
     if (viewer.isMonitoredUser) {
       if (departure === null) action = departureForm(accountId, "confirm", { mac });
       else if (presentation?.canCancel) action = departureForm(accountId, "cancel", { mac, departureId: departure.id });
     }
-    return `<tr><td>${escapeHtml(mac.mac_label)}${status}</td><td>${DEVICE_KIND_LABEL[mac.kind]}</td><td>${added}</td><td>${escapeHtml(mac.agent_version ?? "Unknown")}</td>${viewer.isMonitoredUser ? `<td>${action}</td>` : ""}</tr>`;
+    return `<tr><td>${escapeHtml(mac.mac_label)}${status}${watched}</td><td>${DEVICE_KIND_LABEL[mac.kind]}</td><td>${added}</td><td>${escapeHtml(mac.agent_version ?? "Unknown")}</td>${viewer.isMonitoredUser ? `<td>${action}</td>` : ""}</tr>`;
   }).join("");
   const form = viewer.isMonitoredUser
     ? `<form method="post" action="${accountPath(accountId, "/dashboard/enrollment-code")}"><button type="submit">Generate Enrollment Code</button></form>`
@@ -622,7 +629,7 @@ ${await renderAppChanges(env.DB, accountId, nowSec, registeredDevices)}
 ${other.length > 0 ? `<h2>Other detections</h2>\n${renderEpisodes(other, episodeMacLabel, nowSec)}` : ""}
 <h2>Coverage</h2>
 <table class="device-table"><tr><th>Device</th><th>Kind</th><th>Last Heartbeat</th><th>Last ${COVERAGE_WINDOW_DAYS} days</th><th>Checks</th></tr>${macRows || `<tr><td colspan="5" class="muted">No Heartbeats yet.</td></tr>`}</table>
-${renderDevices(viewer, registeredDevices, nowSec, enrollmentCode)}
+${renderDevices(viewer, registeredDevices, await accountEnrollmentWatchedApps(env.DB, accountId), nowSec, enrollmentCode)}
 ${renderVersionChanges(await macVersionChanges(env.DB, accountId), macLabels)}
 ${await renderPartners(env, viewer, nowSec)}
 ${await renderAccountDeparture(env.DB, viewer, nowSec)}

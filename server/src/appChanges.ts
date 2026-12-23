@@ -1,13 +1,12 @@
+import { APP_DISPLAY_NAME_LIMIT, appText, asObject, readAppFacts } from "./appFacts";
 import { MailSenderForAccount } from "./email";
 import { parseIsoInstant } from "./time";
 import { Env, HMAC_MAX_SKEW_SECONDS } from "./types";
-import { deliverWatchedAppAlerts, prepareWatchedAppInstall, reconcileWatchedAppRemoval, watchedAppPackages } from "./watchedApps";
+import { deliverWatchedAppAlerts, isWatchedApp, prepareWatchedAppInstall, reconcileWatchedAppRemoval, watchedAppPackages } from "./watchedApps";
 
 export const APP_CHANGE_RETENTION_DAYS = 365;
 const APP_CHANGE_LATE_MS = 60_000;
 const CHANGE_ID = /^[a-zA-Z0-9_-]{1,128}$/;
-const PACKAGE_NAME = /^[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*$/;
-const UNSAFE_TEXT = /[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu;
 
 interface AppChange {
   phone_id: string;
@@ -25,19 +24,6 @@ function appChangeCutoffMs(nowSec: number): number {
   return (nowSec - APP_CHANGE_RETENTION_DAYS * 86_400) * 1000;
 }
 
-function asObject(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : undefined;
-}
-
-function appText(value: string | null | undefined, limit: number): string | null {
-  const text = value?.replace(UNSAFE_TEXT, "").trim();
-  if (!text) return null;
-  const characters = Array.from(text);
-  return characters.length <= limit ? text : characters.slice(0, limit - 1).join("") + "…";
-}
-
 export async function recordAppChange(
   env: Env, phoneId: string, accountId: number, payload: unknown, nowSec: number, signedAtSec: number,
   mailSenderFor: MailSenderForAccount
@@ -45,16 +31,11 @@ export async function recordAppChange(
   const message = asObject(payload);
   if (message?.kind !== "app-change") return false;
   const { changeId, action, seenAt, timeExact } = message;
-  const app = asObject(message.app);
+  const app = readAppFacts(message.app);
   if (!app || typeof changeId !== "string" || !CHANGE_ID.test(changeId)
     || (action !== "install" && action !== "remove") || typeof timeExact !== "boolean") return false;
 
   const { packageName, displayName, opensWebLinks, installSource, signingCertificateFingerprint } = app;
-  if (typeof packageName !== "string" || packageName.length > 255 || !PACKAGE_NAME.test(packageName)
-    || (displayName != null && typeof displayName !== "string")
-    || (opensWebLinks != null && typeof opensWebLinks !== "boolean")
-    || (installSource != null && typeof installSource !== "string")
-    || (signingCertificateFingerprint != null && typeof signingCertificateFingerprint !== "string")) return false;
   // Live reports include every fact, with null for an unavailable fact. A
   // change discovered later can omit everything except the package name.
   if (timeExact && [displayName, opensWebLinks, installSource, signingCertificateFingerprint].includes(undefined)) {
@@ -79,11 +60,11 @@ export async function recordAppChange(
      FROM macs WHERE id = ? AND account_id = ? AND kind = 'phone'
      ON CONFLICT (phone_id, change_id) DO NOTHING`
   ).bind(
-    changeId, action, packageName, appText(displayName, 128), opensWebLinks == null ? null : Number(opensWebLinks),
+    changeId, action, packageName, appText(displayName, APP_DISPLAY_NAME_LIMIT), opensWebLinks == null ? null : Number(opensWebLinks),
     appText(installSource, 255), appText(signingCertificateFingerprint, 255), seenMs, submillisecondNs,
     Number(timeExact), Number(reportedLate), phoneId, accountId,
   );
-  const watchedInstall = action === "install" && (opensWebLinks || watchedAppPackages(env).includes(packageName));
+  const watchedInstall = action === "install" && isWatchedApp(app, watchedAppPackages(env));
   const [, opened] = await db.batch<{ id: number }>([
     insert,
     ...(watchedInstall ? [prepareWatchedAppInstall(db, phoneId, changeId, nowSec)] : []),
