@@ -11,8 +11,10 @@ android {
         applicationId 'com.nightloch.android'
         minSdk 30
         targetSdk 36
-        versionCode 1
+        // scripts/release-android.sh reads this. The code follows it, because Android refuses an
+        // update with a lower one: 1.2.3 is 1002003.
         versionName '0.1.0'
+        versionCode versionName.tokenize('.').inject(0) { code, part -> code * 1000 + part.toInteger() }
         testInstrumentationRunner 'com.nightloch.android.ExistingBrowsersTest'
     }
 
