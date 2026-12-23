@@ -196,16 +196,10 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           return jsonResponse({ error: "Invalid heartbeat payload" }, 400);
         }
 
-        if (mac.kind === "phone" && payload.deviceAdminEnabled !== undefined) {
-          const observedAt = deviceAdminObservedAt(payload.timestamp);
-          if (typeof payload.deviceAdminEnabled !== "boolean" || observedAt === null) {
-            return jsonResponse({ error: "Invalid device admin state" }, 400);
-          }
-          if (payload.deviceAdminEnabled) {
-            await recordDeviceAdminEnabled(env.DB, mac, observedAt);
-          } else {
-            await recordDeviceAdminDisabled(env.DB, mac, observedAt, nowSec, "heartbeat", mailSender);
-          }
+        const reportsDeviceAdmin = mac.kind === "phone" && payload.deviceAdminEnabled !== undefined;
+        const observedAt = reportsDeviceAdmin ? deviceAdminObservedAt(payload.timestamp) : null;
+        if (reportsDeviceAdmin && (typeof payload.deviceAdminEnabled !== "boolean" || observedAt === null)) {
+          return jsonResponse({ error: "Invalid device admin state" }, 400);
         }
 
         const openGap = env.DB.prepare(
@@ -216,7 +210,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           ? null
           : await unconfirmedSilence(env.DB, mac, nowSec);
 
-        const writes = prepareHeartbeat(env.DB, mac, payload, receivedAtMs);
+        const writes = prepareHeartbeat(env.DB, mac, payload, receivedAtMs, payload.deviceAdminEnabled ? observedAt : null);
         if (mac.kind === "phone" && !existingGap?.alert_sent_at) {
           // A Phone can resume between cron runs. Check the previous receipt and
           // write the new Heartbeat in one batch, so neither cron nor another
@@ -235,6 +229,14 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         await env.DB.prepare("DELETE FROM mac_power_notices WHERE mac_id = ?")
           .bind(mac.mac_id)
           .run();
+
+        if (observedAt !== null) {
+          if (payload.deviceAdminEnabled) {
+            await recordDeviceAdminEnabled(env.DB, mac, observedAt, nowSec, mailSender);
+          } else {
+            await recordDeviceAdminDisabled(env.DB, mac, observedAt, nowSec, "heartbeat", mailSender);
+          }
+        }
 
         if (existingGap?.alert_sent_at) {
           const gapStart = existingGap.gap_started_at ?? existingGap.alert_sent_at;
