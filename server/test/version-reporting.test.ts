@@ -397,3 +397,48 @@ it.each([
   expect(labels).toHaveLength(2);
   expect(new Set(labels).size).toBe(2);
 });
+
+async function enrollPhone() {
+  const cookie = await signIn(env.MONITORED_USER_EMAIL);
+  const codePage = await request("/dashboard/enrollment-code", {}, cookie);
+  const code = (await codePage.text()).match(/<pre>([a-f0-9]{64})<\/pre>/)![1];
+  const enrolled = await worker.fetch(new Request(ORIGIN + "/v1/enroll", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ code, kind: "phone", macName: "Pocket" }),
+  }), testEnv);
+  expect(enrolled.status).toBe(201);
+  const { macId, signingKey } = await enrolled.json<{ macId: string; signingKey: string }>();
+  return { cookie, macId, signingKey };
+}
+
+it("keeps the Mac Release update notice scoped to Macs", async () => {
+  const { cookie, macId, signingKey } = await enrollPhone();
+  const body = JSON.stringify({
+    kind: "heartbeat", macName: "Pocket", agentVersion: "1.0.0", uptimeSeconds: 60,
+    timestamp: new Date(now * 1000).toISOString(), monitors: {}, relayListVersion: null, activeDetections: [],
+  });
+  const checkIn = await worker.fetch(new Request(ORIGIN + "/v1/heartbeat", {
+    method: "POST", body, headers: {
+      "X-Nightloch-Mac-Id": macId, "X-Nightloch-Timestamp": String(now),
+      "X-Nightloch-Signature": await signPayload(signingKey, now, body, macId),
+    },
+  }), testEnv);
+  expect(checkIn.status).toBe(200);
+  await heartbeat("legacy", "Alex Mac", "1.9.0");
+  await worker.scheduled({ cron: "0 * * * *" } as ScheduledController, testEnv);
+  const page = await request("/dashboard", undefined, cookie).then((res) => res.text());
+  expect(page).toContain("Alex Mac: Update available (Nightloch 1.10.0)");
+  expect(page.includes("Pocket: Update available")).toBe(false);
+});
+
+it("uses the Phone vocabulary for a recorded Offline Gap", async () => {
+  const { cookie, macId } = await enrollPhone();
+  const sql = "INSERT INTO episodes (mac_id, account_id, mac_name, signal, subject, detail, "
+    + "started_at, last_seen_at, ended_at, delivery, explained) "
+    + "VALUES (?, 1, 'Pocket', 'heartbeat_gap', 'No Heartbeats', "
+    + "'The Phone was offline and Nightloch kept running', ?, ?, ?, 'dashboard', 1)";
+  await env.DB.prepare(sql).bind(macId, now - 2400, now, now).run();
+  const page = await request("/dashboard", undefined, cookie).then((res) => res.text());
+  expect(page).toContain("The Phone was offline and Nightloch kept running");
+  expect(page.includes("Mac was offline")).toBe(false);
+});

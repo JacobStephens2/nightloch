@@ -2,7 +2,7 @@ import { accountPath } from "./accounts";
 import { DASHBOARD_URL, Delivery } from "./delivery";
 import { AccountMailSender, MailSenderForAccount } from "./email";
 import { Interval } from "./intervals";
-import { DEVICE_KIND_LABEL, DeviceKind, Mac, macSupportDetails } from "./macs";
+import { DEVICE_KIND_LABEL, Device, DeviceKind, deviceSupportDetails } from "./macs";
 import { BLIND_SPOTS } from "./types";
 
 export type CoverageBucket =
@@ -14,7 +14,7 @@ export type CoverageBucket =
 /** Rounds to minutes once per hour, so many short intervals don't add up to too much. */
 export function prepareCoverage(
   db: D1Database,
-  mac: Mac,
+  mac: Device,
   intervals: Interval[],
   bucket: CoverageBucket,
   // Fixed predicate from the Gap recorder. It reuses ?1 (the Mac id) and is never caller input.
@@ -266,10 +266,10 @@ async function sendWeeklyReport(
 
   const coverageRows = await coverageBetween(db, accountId, weekStartSec, weekEndSec);
 
-  const macs = await macSupportDetails(db, accountId);
+  const macs = await deviceSupportDetails(db, accountId);
   const registered = new Map(macs.map((mac) => [mac.mac_id, mac]));
   const coverageKinds = new Map(coverageRows.map((row) => [row.mac_id, row.device_kind]));
-  const label = ({ mac_id, mac_name }: Pick<Mac, "mac_id" | "mac_name">) => {
+  const label = ({ mac_id, mac_name }: Pick<Device, "mac_id" | "mac_name">) => {
     const mac = registered.get(mac_id);
     const name = mac?.mac_label ?? mac_name;
     const kind = mac?.kind ?? coverageKinds.get(mac_id);
@@ -279,7 +279,7 @@ async function sendWeeklyReport(
   const { results: monitors } = await db
     .prepare("SELECT mac_id, mac_name, monitor_key, is_healthy FROM mac_monitor_states WHERE account_id = ? ORDER BY mac_name, monitor_key")
     .bind(accountId)
-    .all<Pick<Mac, "mac_id" | "mac_name"> & { monitor_key: string; is_healthy: number }>();
+    .all<Pick<Device, "mac_id" | "mac_name"> & { monitor_key: string; is_healthy: number }>();
 
   const episodeLines =
     emailedEpisodes.length === 0

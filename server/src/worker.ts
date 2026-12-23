@@ -17,9 +17,9 @@ import {
   recordSighting,
 } from "./episodes";
 import { deliverClosedGapAlert, deliverHeartbeatGapAlerts, explainGap, heartbeatGapThreshold, prepareGapRecord, prepareOpenHeartbeatGaps, recordClosedGap, recordGap, sendGapAlert, storeOfflinePeriods } from "./gaps";
-import { recordHeartbeat } from "./heartbeats";
+import { prepareHeartbeat } from "./heartbeats";
 import { Interval } from "./intervals";
-import { authenticateMac, DEVICE_KIND_LABEL, Mac } from "./macs";
+import { authenticateDevice, DEVICE_KIND_LABEL, Device } from "./macs";
 import { defaultOnionooFetcher, getRelayStateForAgent, refreshTorRelays } from "./onionoo";
 import { refreshLatestRelease, RELEASE_REFRESH_CRON } from "./releases";
 import { prepareCoverage, REPORT_HISTORY_DAYS, rollupAndPrune, sendWeeklyReports } from "./report";
@@ -46,6 +46,7 @@ export interface WorkerOverrides {
 }
 
 type CheckIn = HeartbeatPayload | DetectionPayload | NoticePayload | OfflinePayload | WakePayload | UninstallingPayload;
+type OpenGap = { alert_sent_at: number | null; gap_started_at: number | null };
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -67,7 +68,7 @@ function formatGapDuration(seconds: number): string {
 /** The Mac's latest power state since its last Heartbeat. The next Heartbeat clears it. */
 function preparePowerNotice(
   db: D1Database,
-  mac: Mac,
+  mac: Device,
   kind: NoticePayload["noticeType"] | "wake",
   nowSec: number
 ): D1PreparedStatement {
@@ -93,7 +94,7 @@ async function uninstalledSince(db: D1Database, macId: string, sinceSec: number)
  * The wake report settles it. If a Heartbeat comes first, nothing ever confirmed the notice.
  * Returns when the silence began, or null if there's nothing to record.
  */
-async function unconfirmedSilence(db: D1Database, mac: Mac, nowSec: number): Promise<number | null> {
+async function unconfirmedSilence(db: D1Database, mac: Device, nowSec: number): Promise<number | null> {
   const notice = await db
     .prepare("SELECT kind FROM mac_power_notices WHERE mac_id = ? AND kind != 'wake'")
     .bind(mac.mac_id)
@@ -158,7 +159,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       }
       const receivedAtMs = getClock().now().getTime();
       const nowSec = Math.floor(receivedAtMs / 1000);
-      const auth = await authenticateMac(request, rawBody, env, nowSec);
+      const auth = await authenticateDevice(request, rawBody, env, nowSec);
       if (checkingKey && (auth.ok || "keyRefused" in auth)) {
         return jsonResponse({ accepted: auth.ok }, auth.ok ? 200 : 401);
       }
@@ -175,7 +176,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       if (typeof payload?.macName !== "string" || !payload.macName) {
         return jsonResponse({ error: `Missing ${DEVICE_KIND_LABEL[auth.kind]} name` }, 400);
       }
-      const mac: Mac = { mac_id: auth.mac_id, account_id: auth.account_id, mac_name: payload.macName, kind: auth.kind };
+      const mac: Device = { mac_id: auth.mac_id, account_id: auth.account_id, mac_name: payload.macName, kind: auth.kind };
       const mailSender = getMailSender(env, mac.account_id);
 
       if (url.pathname === "/v1/heartbeat") {
@@ -183,16 +184,26 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           return jsonResponse({ error: "Invalid heartbeat payload" }, 400);
         }
 
-        const existingGap = await env.DB.prepare(
+        const openGap = env.DB.prepare(
           "SELECT alert_sent_at, gap_started_at FROM mac_gap_state WHERE mac_id = ? AND departure_ended_at IS NULL"
-        )
-          .bind(mac.mac_id)
-          .first<{ alert_sent_at: number | null; gap_started_at: number | null }>();
+        ).bind(mac.mac_id);
+        let existingGap = await openGap.first<OpenGap>();
         const unconfirmedSince = existingGap?.alert_sent_at
           ? null
           : await unconfirmedSilence(env.DB, mac, nowSec);
 
-        await recordHeartbeat(env.DB, mac, payload, receivedAtMs);
+        const writes = prepareHeartbeat(env.DB, mac, payload, receivedAtMs);
+        if (mac.kind === "phone" && !existingGap?.alert_sent_at) {
+          // A Phone can resume between cron runs. Check the previous receipt and
+          // write the new Heartbeat in one batch, so neither cron nor another
+          // Heartbeat can hide the silence or open a second Gap for it.
+          const [, { results }] = await env.DB.batch<OpenGap>([
+            prepareOpenHeartbeatGaps(env, nowSec, mac.mac_id), openGap, ...writes,
+          ]);
+          existingGap = results[0] ?? null;
+        } else {
+          await env.DB.batch(writes);
+        }
 
         await env.DB.prepare("DELETE FROM mac_uninstall_state WHERE mac_id = ?")
           .bind(mac.mac_id)
@@ -222,9 +233,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
               `Heartbeats resumed on ${payload.macName} after ${formatGapDuration(durationSec)}.${reason}`
             );
           }
-        }
-
-        if (unconfirmedSince !== null) {
+        } else if (unconfirmedSince !== null) {
           const detail = `The ${DEVICE_KIND_LABEL[mac.kind]} said it was going to sleep or shutting down, but its power log never confirmed it`;
           await recordGap(env, mac, [unconfirmedSince, nowSec], detail);
           await sendGapAlert(

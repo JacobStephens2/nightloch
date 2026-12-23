@@ -10,7 +10,7 @@ import { endsOnRecovery, MONITOR_LABELS } from "./episodes";
 import { LATEST_HEARTBEATS_CTE, MacVersionChange, macVersionChanges } from "./heartbeats";
 import { escapeHtml, htmlPage, redirect } from "./html";
 import { handleAcceptInvitation, handleInvite, invitationLanding, renderPartners } from "./invitations";
-import { DEVICE_KIND_LABEL, DeviceKind, MacSupportDetails, macSupportDetails } from "./macs";
+import { DEVICE_KIND_LABEL, DeviceKind, DeviceSupportDetails, deviceSupportDetails } from "./macs";
 import { latestReleaseVersion } from "./releases";
 import { Coverage, coverageBetween, formatDurationMinutes } from "./report";
 import { formatEastern } from "./time";
@@ -80,9 +80,9 @@ function formatSightingStatus(e: EpisodeRow, nowSec: number): string {
   return `Last seen ${lastSeen} · ${status} ${formatTime(deadline)}`;
 }
 
-async function renderOperatorMacs(request: Request, env: Env, nowSec: number): Promise<Response> {
+async function renderOperatorDeviceSupport(request: Request, env: Env, nowSec: number): Promise<Response> {
   if (!(await isOperator(request, env, nowSec))) return redirect(OPERATOR_LOGIN_PATH);
-  const macs = await macSupportDetails(env.DB, "all");
+  const macs = await deviceSupportDetails(env.DB, "all");
   const rows = macs.map((mac) => {
     const lastHeartbeat = mac.last_heartbeat_at === null
       ? "Last Heartbeat unavailable"
@@ -92,14 +92,14 @@ async function renderOperatorMacs(request: Request, env: Env, nowSec: number): P
   return htmlPage("Device support", `<h1>Device support</h1>
 <p><a href="${ACCESS_REQUESTS_PATH}">Access Requests</a></p>
 <form action="/operator/logout" method="post"><button type="submit">Sign out</button></form>
-<table class="device-table"><tr><th>Account</th><th>Device</th><th>Kind</th><th>Last Heartbeat</th><th>Nightloch version</th></tr>
+<table class="device-table device-support"><tr><th>Account</th><th>Device</th><th>Kind</th><th>Last Heartbeat</th><th>Nightloch version</th></tr>
 ${rows || '<tr><td colspan="5" class="muted">No registered Devices.</td></tr>'}</table>`);
 }
 
-function renderUpdateNotices(macs: MacSupportDetails[], latest: string | null): string {
+function renderMacUpdateNotices(macs: DeviceSupportDetails[], latest: string | null): string {
   if (!latest) return "";
   return macs
-    .filter((mac) => mac.agent_version !== null && lt(mac.agent_version, latest))
+    .filter((mac) => mac.kind === "mac" && mac.agent_version !== null && lt(mac.agent_version, latest))
     .map((mac) => `<p class="note">${escapeHtml(mac.mac_label)}: Update available (Nightloch ${escapeHtml(latest)}).</p>`)
     .join("\n");
 }
@@ -225,7 +225,7 @@ function renderEpisodes(episodes: EpisodeRow[], macLabel: MacLabel | undefined, 
     .map(
       (e) => `<tr>
 <td>${formatWhen(e, nowSec)}</td>
-<td>${escapeHtml(e.explained ? "Mac was offline" : signalLabel(e.signal))}<br><span class="muted">${escapeHtml(e.detail ?? "")}</span></td>
+<td>${escapeHtml(e.explained ? "Offline Gap" : signalLabel(e.signal))}<br><span class="muted">${escapeHtml(e.detail ?? "")}</span></td>
 <td>${escapeHtml(e.subject)}</td>${macLabel ? `\n<td>${escapeHtml(macLabel(e))}</td>` : ""}
 <td><span class="tag">${e.delivery === "dashboard" ? "Dashboard only" : "Emailed"}</span></td>${lastCell ? `\n<td>${lastCell(e)}</td>` : ""}
 </tr>`
@@ -264,7 +264,7 @@ function departurePresentation(endsAt: number | null, nowSec: number, label: str
 
 function departureForm(
   accountId: number, action: "confirm" | "start" | "cancel",
-  { mac, departureId }: { mac?: Pick<MacSupportDetails, "mac_id" | "kind">; departureId?: string } = {}
+  { mac, departureId }: { mac?: Pick<DeviceSupportDetails, "mac_id" | "kind">; departureId?: string } = {}
 ): string {
   const path = mac ? DEPARTURE_PATH : ACCOUNT_DEPARTURE_PATH;
   const label = { confirm: mac ? `Remove ${DEVICE_KIND_LABEL[mac.kind]}` : "Delete Account", start: "Start Departure", cancel: "Cancel Departure" }[action];
@@ -287,8 +287,8 @@ async function handleAccountDeparture(request: Request, env: Env, viewer: Dashbo
   if (action === "confirm") {
     if (await activeAccountDeparture(env.DB, accountId)) return redirect(dashboardPath);
     return htmlPage("Delete Account", `<h1>Delete your Account?</h1>
-<p>This starts a 7-day Departure and emails your Partners. Your Macs keep reporting and Alerts continue. You can cancel from the Dashboard before the 7 days end.</p>
-<p>After the Departure, Nightloch will email your Partners a final notice and permanently delete your Account and its data. Your Macs will stop being able to report.</p>
+<p>This starts a 7-day Departure and emails your Partners. Your Devices keep reporting and Alerts continue. You can cancel from the Dashboard before the 7 days end.</p>
+<p>After the Departure, Nightloch will email your Partners a final notice and permanently delete your Account and its data. Your Devices will stop being able to report.</p>
 ${departureForm(accountId, "start")}${back}`, 200, SAME_ORIGIN_FORMS);
   }
   if (action !== "start" && action !== "cancel") {
@@ -318,7 +318,7 @@ ${isMonitoredUser && canCancel ? departureForm(accountId, "cancel", { departureI
 </section>`;
 }
 
-async function handleMacDeparture(request: Request, env: Env, viewer: DashboardViewer, deps: AuthDeps): Promise<Response> {
+async function handleDeviceDeparture(request: Request, env: Env, viewer: DashboardViewer, deps: AuthDeps): Promise<Response> {
   const { accountId } = viewer;
   const dashboardPath = accountPath(accountId, "/dashboard");
   const back = `<p><a href="${dashboardPath}">Back to the Dashboard</a></p>`;
@@ -339,7 +339,7 @@ async function handleMacDeparture(request: Request, env: Env, viewer: DashboardV
     }
     return redirect(dashboardPath);
   }
-  const mac = (await macSupportDetails(env.DB, accountId)).find((candidate) => candidate.mac_id === macId);
+  const mac = (await deviceSupportDetails(env.DB, accountId)).find((candidate) => candidate.mac_id === macId);
   if (!mac) return htmlPage("Device Departure", `<h1>Device unavailable</h1>${back}`, 404);
   if (mac.departure) return redirect(dashboardPath);
 
@@ -355,7 +355,7 @@ ${departureForm(accountId, "start", { mac })}${back}`);
   return redirect(dashboardPath);
 }
 
-function renderMacs(viewer: DashboardViewer, macs: MacSupportDetails[], nowSec: number, code?: string): string {
+function renderDevices(viewer: DashboardViewer, macs: DeviceSupportDetails[], nowSec: number, code?: string): string {
   const { accountId } = viewer;
   const byAddedDate = [...macs].sort((left, right) =>
     (left.added_at ?? 0) - (right.added_at ?? 0) || left.mac_id.localeCompare(right.mac_id)
@@ -394,8 +394,8 @@ function renderCoverage(coverage: Coverage): string {
 
 async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number, enrollmentCode?: string): Promise<Response> {
   const { accountId } = viewer;
-  const supportMacs = await macSupportDetails(env.DB, accountId);
-  const macLabels = new Map(supportMacs.filter((mac) => mac.last_heartbeat_at !== null)
+  const registeredDevices = await deviceSupportDetails(env.DB, accountId);
+  const macLabels = new Map(registeredDevices.filter((mac) => mac.last_heartbeat_at !== null)
     .map((mac) => [mac.mac_id, mac.mac_label]));
   const { results: macs } = await env.DB.prepare(
     `${LATEST_HEARTBEATS_CTE}
@@ -437,8 +437,8 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
     .all<EpisodeRow>();
 
   const coverage = await coverageBetween(env.DB, accountId, nowSec - COVERAGE_WINDOW_DAYS * 86_400, nowSec);
-  const registeredMacIds = new Set(supportMacs.map((mac) => mac.mac_id));
-  const pastCoverage = coverage.filter((row) => !registeredMacIds.has(row.mac_id));
+  const registeredDeviceIds = new Set(registeredDevices.map((mac) => mac.mac_id));
+  const pastCoverage = coverage.filter((row) => !registeredDeviceIds.has(row.mac_id));
 
   const open = episodes.filter((e) => e.false_alarm === null);
   const serious = open.filter(needsConversation);
@@ -502,14 +502,14 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
 <p>Monitored User: ${escapeHtml(viewer.monitoredUserEmail || "Address unavailable")}</p>
 <form method="post" action="${accountPath(accountId, "/logout")}" class="muted">Signed in as ${escapeHtml(viewer.email)} · <a href="${accountPath(accountId, "/dashboard/emails")}">Emails sent</a> · <a href="${SIGN_IN_FORM_PATH}">Request another sign-in link</a> · <button type="submit">Sign out</button></form>
 <div class="note">${headline}</div>
-${renderUpdateNotices(supportMacs, await latestReleaseVersion(env.DB))}
+${renderMacUpdateNotices(registeredDevices, await latestReleaseVersion(env.DB))}
 <h2>Needs a conversation (last ${EPISODE_WINDOW_DAYS} days)</h2>
 ${conversation.length > 0 ? renderEpisodes(conversation, episodeMacLabel, nowSec, lastCell) : `<p class="muted">${talked.length > 0 ? "Nothing waiting." : "Nothing recorded."}</p>`}
 ${talked.length > 0 ? `<details><summary>Talked about <span class="tag">${talked.length}</span></summary>${renderEpisodes(talked, episodeMacLabel, nowSec, lastCell)}</details>` : ""}
 ${other.length > 0 ? `<h2>Other detections</h2>\n${renderEpisodes(other, episodeMacLabel, nowSec)}` : ""}
 <h2>Coverage</h2>
 <table class="device-table"><tr><th>Device</th><th>Kind</th><th>Last Heartbeat</th><th>Last ${COVERAGE_WINDOW_DAYS} days</th><th>Checks</th></tr>${macRows || `<tr><td colspan="5" class="muted">No Heartbeats yet.</td></tr>`}</table>
-${renderMacs(viewer, supportMacs, nowSec, enrollmentCode)}
+${renderDevices(viewer, registeredDevices, nowSec, enrollmentCode)}
 ${renderVersionChanges(await macVersionChanges(env.DB, accountId), macLabels)}
 ${await renderPartners(env, viewer, nowSec)}
 ${await renderAccountDeparture(env.DB, viewer, nowSec)}
@@ -570,7 +570,7 @@ async function routeDashboardRequest(request: Request, env: Env, deps: AuthDeps)
     case ACCESS_REQUESTS_PATH:
       return method === "GET" || method === "POST" ? handleOperatorAccessRequests(request, env, deps) : null;
     case OPERATOR_MACS_PATH:
-      return method === "GET" ? renderOperatorMacs(request, env, deps.nowSec) : null;
+      return method === "GET" ? renderOperatorDeviceSupport(request, env, deps.nowSec) : null;
     case "/logout":
       return method === "POST" ? handleLogout(request, env, accountId) : null;
     case "/dashboard":
@@ -587,7 +587,7 @@ async function routeDashboardRequest(request: Request, env: Env, deps: AuthDeps)
       if (path === "/dashboard") return renderDashboard(env, viewer, deps.nowSec);
       if (path === "/dashboard/emails") return renderEmailHistory(env.DB, accountId, formatEasternDateTime);
       if (path === "/dashboard/talked") return markTalked(request, env, viewer, deps.nowSec);
-      if (path === DEPARTURE_PATH) return handleMacDeparture(request, env, viewer, deps);
+      if (path === DEPARTURE_PATH) return handleDeviceDeparture(request, env, viewer, deps);
       if (path === ACCOUNT_DEPARTURE_PATH) return handleAccountDeparture(request, env, viewer, deps);
       if (path === "/dashboard/enrollment-code") {
         const back = `<a href="${accountPath(accountId, "/dashboard")}">Back to the dashboard</a>.`;

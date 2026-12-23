@@ -1,5 +1,5 @@
 import { valid } from "semver";
-import { Mac } from "./macs";
+import { Device } from "./macs";
 import { HeartbeatPayload } from "./types";
 
 /**
@@ -31,10 +31,10 @@ export async function macVersionChanges(db: D1Database, accountId: number): Prom
 }
 
 /** Keep the first and latest Heartbeat facts after raw history ages out. */
-export async function recordHeartbeat(db: D1Database, mac: Mac, payload: HeartbeatPayload, receivedAtMs: number): Promise<void> {
+export function prepareHeartbeat(db: D1Database, mac: Device, payload: HeartbeatPayload, receivedAtMs: number): D1PreparedStatement[] {
   const nowSec = Math.floor(receivedAtMs / 1000);
   const version = typeof payload.agentVersion === "string" && valid(payload.agentVersion) ? payload.agentVersion : null;
-  await db.batch([
+  return [
     db.prepare(
       `INSERT INTO heartbeats
        (mac_id, account_id, mac_name, serial, uptime_seconds, received_at, received_at_ms, monitors_json, relay_list_version, active_detections_json, agent_version, device_kind)
@@ -67,5 +67,5 @@ export async function recordHeartbeat(db: D1Database, mac: Mac, payload: Heartbe
          agent_version = CASE WHEN incoming.is_latest THEN ?3 ELSE agent_version END
        FROM incoming WHERE macs.id = incoming.id`
     ).bind(nowSec, mac.mac_name, version, mac.mac_id, receivedAtMs),
-  ]);
+  ];
 }

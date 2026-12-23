@@ -537,3 +537,88 @@ it("tells a Partner who joins while another invitation acceptance notice is in f
     message.subject === "Nightloch: First Pending is now a Partner" && message.to.includes(joiningSecond)
   )).toBe(true);
 });
+
+async function enrollPhone(s: ReturnType<typeof setup>) {
+  const owner = await s.signIn(MONITORED);
+  const response = await s.enroll(
+    await s.generateCode(owner), phoneEnrollment.macName, phoneEnrollment.kind
+  );
+  expect(response.status).toBe(201);
+  const { macId, signingKey } = await response.json<{ macId: string; signingKey: string }>();
+  const beat = () => s.checkIn(macId, signingKey, phoneHeartbeat);
+  return { owner, macId, signingKey, beat };
+}
+
+it("records 31 minutes of Phone silence when the Heartbeat arrives before the minute job", async () => {
+  const s = setup();
+  const { owner, beat } = await enrollPhone(s);
+  expect((await beat()).status).toBe(200);
+  s.advance(30 * 60);
+  await s.scheduled();
+  expect(await (await s.dashboard(owner)).text()).not.toContain("No Heartbeats from Pocket");
+  s.advance(60);
+  expect((await beat()).status).toBe(200);
+  await s.scheduled();
+  expect(await (await s.dashboard(owner)).text()).toContain(">No Heartbeats</td>");
+});
+
+it("does not offer the Mac Release to a Phone", async () => {
+  const s = setup();
+  const { owner, beat } = await enrollPhone(s);
+  expect((await beat()).status).toBe(200);
+  const mac = await (await s.enroll(await s.generateCode(owner))).json<{ macId: string; signingKey: string }>();
+  expect((await s.checkIn(mac.macId, mac.signingKey, { ...heartbeat, macName: MAC_NAME, agentVersion: "1.0.0" })).status).toBe(200);
+  const refresh = createWorker({ releaseFetcher: async () => Response.json({ tag_name: "v9.0.0" }) });
+  await refresh.scheduled({ cron: "0 * * * *" } as ScheduledController, env);
+  const page = await (await s.dashboard(owner)).text();
+  expect(page).toContain("Workshop Mac: Update available");
+  expect(page).not.toContain("Pocket: Update available");
+});
+
+it("describes Account Departure correctly for an Account with only a Phone", async () => {
+  const s = setup();
+  const { owner } = await enrollPhone(s);
+  const response = await s.post(`${DASHBOARD}/account-departure`, { action: "confirm" }, owner);
+  expect(response.status).toBe(200);
+  const page = await response.text();
+  expect(page).toMatch(/Your (?:Devices|Phones?) (?:keeps?|will keep) reporting/);
+  expect(page).not.toContain("Your Macs");
+});
+
+it("calls an explained Phone gap a Phone gap on the Dashboard", async () => {
+  const s = setup();
+  const { owner, beat, macId, signingKey } = await enrollPhone(s);
+  expect((await beat()).status).toBe(200);
+  s.advance(31 * 60);
+  await s.scheduled();
+
+  const reconnectAt = NOW + 32 * 60 * 1000;
+  s.advance(60);
+  const epoch = Math.floor(reconnectAt / 1000);
+  const body = JSON.stringify({
+    kind: "offline",
+    macName: phoneHeartbeat.macName,
+    agentStartedAt: new Date(NOW - 60 * 1000).toISOString(),
+    timestamp: new Date(reconnectAt).toISOString(),
+    periods: [{ startedAt: new Date(NOW).toISOString(), endedAt: new Date(reconnectAt).toISOString() }],
+  });
+  const worker = createWorker({
+    clock: { now: () => new Date(reconnectAt) },
+    mailSender: { async send() {} },
+  });
+  const response = await worker.fetch(new Request(ORIGIN + "/v1/offline", {
+    method: "POST",
+    headers: {
+      "X-Nightloch-Mac-Id": macId,
+      "X-Nightloch-Timestamp": String(epoch),
+      "X-Nightloch-Signature": await signPayload(signingKey, epoch, body, macId),
+    },
+    body,
+  }), env);
+  expect(response.status).toBe(200);
+  expect((await beat()).status).toBe(200);
+
+  const page = await (await s.dashboard(owner)).text();
+  expect(page).toContain("The Phone was offline and Nightloch kept running");
+  expect(page).not.toContain("Mac was offline");
+});

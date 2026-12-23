@@ -7,14 +7,14 @@ const MAC_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
 export const DEVICE_KIND_LABEL = { mac: "Mac", phone: "Phone" } as const;
 export type DeviceKind = keyof typeof DEVICE_KIND_LABEL;
 
-export interface Mac {
+export interface Device {
   mac_id: string;
   account_id: number;
   mac_name: string;
   kind: DeviceKind;
 }
 
-export interface MacSupportDetails {
+export interface DeviceSupportDetails {
   mac_id: string;
   account_id: number;
   kind: DeviceKind;
@@ -26,12 +26,12 @@ export interface MacSupportDetails {
   departure: { id: string; endsAt: number | null } | null;
 }
 
-interface MacSupportRow extends Omit<MacSupportDetails, "departure"> {
+interface DeviceSupportRow extends Omit<DeviceSupportDetails, "departure"> {
   departure_id: string | null;
   departure_ends_at: number | null;
 }
 
-export async function macSupportDetails(db: D1Database, scope: number | "all"): Promise<MacSupportDetails[]> {
+export async function deviceSupportDetails(db: D1Database, scope: number | "all"): Promise<DeviceSupportDetails[]> {
   const where = scope === "all" ? "" : "WHERE account_id = ?";
   const fallbackName = scope === "all" ? "id"
     : "name, CASE WHEN id = 'legacy' THEN 'Existing Mac' WHEN kind = 'phone' THEN 'Unnamed Phone' ELSE 'Unnamed Mac' END";
@@ -52,14 +52,14 @@ export async function macSupportDetails(db: D1Database, scope: number | "all"): 
      FROM support LEFT JOIN mac_departures d ON d.mac_id = support.mac_id AND d.outcome IS NULL
      ORDER BY support.account_id, mac_name, support.mac_id`
   );
-  const { results } = await (scope === "all" ? query : query.bind(scope)).all<MacSupportRow>();
+  const { results } = await (scope === "all" ? query : query.bind(scope)).all<DeviceSupportRow>();
   return results.map(({ departure_id, departure_ends_at, ...mac }) => ({
     ...mac,
     departure: departure_id === null ? null : { id: departure_id, endsAt: departure_ends_at },
   }));
 }
 
-export async function authenticateMac(request: Request, rawBody: string, env: Env, nowSec: number) {
+export async function authenticateDevice(request: Request, rawBody: string, env: Env, nowSec: number) {
   const claimedId = request.headers.get("X-Nightloch-Mac-Id");
   const macId = claimedId ?? LEGACY_MAC_ID;
   if (!MAC_ID_PATTERN.test(macId)) return { ok: false as const, reason: "Invalid Mac ID" };

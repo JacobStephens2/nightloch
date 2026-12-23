@@ -2,7 +2,7 @@ import { deliveryFor } from "./delivery";
 import { AccountMailSender, EMAIL_DELIVERY_LEASE_SECONDS, MailSenderForAccount, partnerAudienceColumns, sendAlertEmail } from "./email";
 import { LATEST_HEARTBEATS_CTE } from "./heartbeats";
 import { clip, Interval, subtract, totalSeconds } from "./intervals";
-import { DEVICE_KIND_LABEL, DeviceKind, Mac } from "./macs";
+import { DEVICE_KIND_LABEL, Device, DeviceKind } from "./macs";
 import { prepareCoverage } from "./report";
 import { Env, HEARTBEAT_GAP_THRESHOLD_SECONDS, OfflinePayload, PHONE_HEARTBEAT_GAP_THRESHOLD_SECONDS, PowerEvent } from "./types";
 
@@ -66,7 +66,7 @@ async function offlineIntervals(
 /** Sleep alone explains a gap first. Offline time is used only when sleep isn't enough. */
 export async function explainGap(
   db: D1Database,
-  mac: Mac,
+  mac: Device,
   gap: Interval,
   powerEvents: PowerEvent[]
 ): Promise<GapExplanation> {
@@ -115,7 +115,7 @@ function openGapPredicate(guard: OpenGapGuard | undefined): string {
  */
 export function prepareGapRecord(
   env: Env,
-  mac: Mac,
+  mac: Device,
   gap: Interval,
   unexplainedDetail: string,
   explanation: GapExplanation = { kind: "unexplained" },
@@ -155,7 +155,7 @@ export function prepareGapRecord(
  */
 export async function recordClosedGap(
   env: Env,
-  mac: Mac,
+  mac: Device,
   gap: Interval,
   detail: string,
   explanation: GapExplanation | undefined,
@@ -172,13 +172,13 @@ export async function recordClosedGap(
 }
 
 export async function recordGap(
-  env: Env, mac: Mac, gap: Interval, detail: string, explanation?: GapExplanation
+  env: Env, mac: Device, gap: Interval, detail: string, explanation?: GapExplanation
 ): Promise<void> {
   await env.DB.batch(prepareGapRecord(env, mac, gap, detail, explanation));
 }
 
 /** Stores the Mac's offline periods. Returns false if the report is malformed. */
-export async function storeOfflinePeriods(db: D1Database, mac: Mac, payload: OfflinePayload, nowSec: number): Promise<boolean> {
+export async function storeOfflinePeriods(db: D1Database, mac: Device, payload: OfflinePayload, nowSec: number): Promise<boolean> {
   const seconds = (raw: unknown) => Math.floor(Date.parse(String(raw)) / 1000);
   const agentStartedAt = seconds(payload.agentStartedAt);
   if (!Array.isArray(payload.periods) || !Number.isFinite(agentStartedAt)) {
@@ -199,9 +199,10 @@ export async function storeOfflinePeriods(db: D1Database, mac: Mac, payload: Off
 }
 
 /** Open gaps on the Dashboard and queue any email Alerts. */
-export function prepareOpenHeartbeatGaps(env: Env, nowSec: number): D1PreparedStatement {
+export function prepareOpenHeartbeatGaps(env: Env, nowSec: number, macId?: string): D1PreparedStatement {
   const { DB: db } = env;
   const emailGaps = deliveryFor(env, "heartbeat_gap") === "email";
+  const scope = macId === undefined ? "" : "AND latest.mac_id = ?";
   return db.prepare(
     `${LATEST_HEARTBEATS_CTE}
      INSERT INTO mac_gap_state (mac_id, account_id, mac_name, alert_sent_at, gap_started_at, email_retry_at, device_kind)
@@ -212,6 +213,7 @@ export function prepareOpenHeartbeatGaps(env: Env, nowSec: number): D1PreparedSt
        AND notice.received_at >= latest.received_at
      WHERE (notice.kind IS NULL OR notice.kind = 'wake')
        AND COALESCE(notice.received_at, latest.received_at) < CASE latest.kind WHEN 'phone' THEN ? ELSE ? END
+       ${scope}
        AND NOT EXISTS (
          SELECT 1 FROM mac_uninstall_state uninstalled
          WHERE uninstalled.mac_id = latest.mac_id
@@ -221,7 +223,11 @@ export function prepareOpenHeartbeatGaps(env: Env, nowSec: number): D1PreparedSt
        mac_name = excluded.mac_name, alert_sent_at = excluded.alert_sent_at, gap_started_at = excluded.gap_started_at,
        email_retry_at = excluded.email_retry_at, device_kind = excluded.device_kind
      WHERE mac_gap_state.alert_sent_at IS NULL AND mac_gap_state.departure_ended_at IS NULL`
-  ).bind(nowSec, emailGaps ? nowSec : null, nowSec - heartbeatGapThreshold("phone"), nowSec - heartbeatGapThreshold("mac"));
+  ).bind(
+    nowSec, emailGaps ? nowSec : null,
+    nowSec - heartbeatGapThreshold("phone"), nowSec - heartbeatGapThreshold("mac"),
+    ...(macId === undefined ? [] : [macId])
+  );
 }
 
 export async function deliverHeartbeatGapAlerts(
