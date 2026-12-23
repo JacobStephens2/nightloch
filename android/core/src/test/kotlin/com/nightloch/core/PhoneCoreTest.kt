@@ -65,7 +65,7 @@ class PhoneCoreTest {
     fun deviceAdminDisableReportsAtOnceAndTheNextHeartbeatSaysOff() {
         val probe = FakePhoneProbe()
         val core = PhoneCore(probe)
-        val reports = DeviceAdminReports(probe, File(storage.root, "device-admin"))
+        val reports = DeviceAdminQueue(probe, File(storage.root, "device-admin"))
         assertNotNull(core.heartbeatIfDue(phone))
 
         probe.deviceAdminEnabled = false
@@ -96,7 +96,7 @@ class PhoneCoreTest {
     fun deviceAdminDisableSurvivesAProcessRestartAndUsesAFreshSignatureOnReconnect() {
         val probe = FakePhoneProbe()
         val file = File(storage.root, "device-admin")
-        val offline = DeviceAdminReports(probe, file)
+        val offline = DeviceAdminQueue(probe, file)
         probe.deviceAdminEnabled = false
         offline.recordDisabled()
         val attempt = runCatching {
@@ -105,7 +105,7 @@ class PhoneCoreTest {
         assertEquals("Worker unreachable", attempt.exceptionOrNull()?.message)
 
         probe.observedAt = probe.observedAt.plusSeconds(600)
-        val reconnected = DeviceAdminReports(probe, file)
+        val reconnected = DeviceAdminQueue(probe, file)
         val submitted = mutableListOf<WireRequest>()
         assertFalse(reconnected.sendPending(phone) {
             submitted += it
@@ -118,7 +118,42 @@ class PhoneCoreTest {
             assertEquals(retry, it)
             true
         })
-        assertTrue(DeviceAdminReports(probe, file).sendPending(phone) { error("Report already accepted") })
+        assertTrue(DeviceAdminQueue(probe, file).sendPending(phone) { error("Report already accepted") })
+    }
+
+    @Test
+    fun deviceAdminReactivationSeparatesTwoOfflineDisableNotices() {
+        val probe = FakePhoneProbe()
+        val file = File(storage.root, "device-admin")
+        val offline = DeviceAdminQueue(probe, file)
+
+        probe.deviceAdminEnabled = false
+        offline.recordDisabled()
+        probe.observedAt = Instant.parse("2026-12-15T15:00:02Z")
+        probe.deviceAdminEnabled = true
+        offline.recordEnabled()
+        probe.observedAt = Instant.parse("2026-12-15T15:00:04Z")
+        probe.deviceAdminEnabled = false
+        offline.recordDisabled()
+
+        probe.observedAt = Instant.parse("2026-12-15T15:10:00Z")
+        val submitted = mutableListOf<WireRequest>()
+        assertTrue(DeviceAdminQueue(probe, file).sendPending(phone) {
+            submitted += it
+            true
+        })
+
+        assertEquals(3, submitted.size)
+        val (firstNotice, recoveryHeartbeat, secondNotice) = submitted
+        assertEquals(
+            listOf("/v1/device-admin-disabled", "/v1/heartbeat", "/v1/device-admin-disabled"),
+            submitted.map { it.path },
+        )
+        assertEquals(contract("device-admin-disabled"), JsonParser.parseString(firstNotice.body))
+        val recovery = contract("heartbeat-phone").apply { addProperty("timestamp", "2026-12-15T15:00:02Z") }
+        assertEquals(recovery, JsonParser.parseString(recoveryHeartbeat.body))
+        val disabledAgain = contract("device-admin-disabled").apply { addProperty("timestamp", "2026-12-15T15:00:04Z") }
+        assertEquals(disabledAgain, JsonParser.parseString(secondNotice.body))
     }
 
     @Test

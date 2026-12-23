@@ -5,6 +5,8 @@ import com.google.gson.JsonNull
 import com.google.gson.JsonObject
 import java.time.Instant
 
+internal const val HEARTBEAT_PATH = "/v1/heartbeat"
+
 interface PhoneProbe {
     fun existingApps(): List<ExistingApp>
     fun appFacts(packageName: String): AppFacts?
@@ -81,33 +83,34 @@ class PhoneCore(private val probe: PhoneProbe) {
         heartbeatDueAt = now + HEARTBEAT_INTERVAL_MILLIS
 
         val snapshot = probe.heartbeatSnapshot()
-        val body = JsonObject().apply {
-            addProperty("kind", "heartbeat")
-            addProperty("macName", phone.phoneName)
-            addProperty("agentVersion", snapshot.agentVersion)
-            addProperty("timestamp", snapshot.observedAt.toString())
-            addProperty("uptimeSeconds", snapshot.uptimeSeconds)
-            snapshot.deviceAdminEnabled?.let { addProperty("deviceAdminEnabled", it) }
-            add("monitors", JsonObject().apply {
-                snapshot.everAccountableInstalled?.let { add("everAccountableInstalled", it.toJson()) }
-                snapshot.everAccountableAccessibilityEnabled?.let { add("everAccountableAccessibilityEnabled", it.toJson()) }
-                addProperty("nightlochBatteryExempt", snapshot.nightlochBatteryExempt)
-                snapshot.separateSpacePresent?.let { addProperty("separateSpacePresent", it) }
-            })
-            add("relayListVersion", JsonNull.INSTANCE)
-            add("activeDetections", JsonArray())
-        }
+        val body = snapshot.toHeartbeatBody().apply { addProperty("macName", phone.phoneName) }
         return WireRequest.signed(
-            "/v1/heartbeat", body.toString(), snapshot.observedAt.epochSecond, phone.signingKey, phone.phoneId,
+            HEARTBEAT_PATH, body.toString(), snapshot.observedAt.epochSecond, phone.signingKey, phone.phoneId,
         )
-    }
-
-    private fun MonitorReading.toJson() = JsonObject().apply {
-        addProperty("healthy", healthy)
-        addProperty("changedAt", changedAt.toString())
     }
 
     private companion object {
         const val HEARTBEAT_INTERVAL_MILLIS = 5 * 60 * 1_000L
     }
+}
+
+internal fun PhoneSnapshot.toHeartbeatBody() = JsonObject().apply {
+    addProperty("kind", "heartbeat")
+    addProperty("agentVersion", agentVersion)
+    addProperty("timestamp", observedAt.toString())
+    addProperty("uptimeSeconds", uptimeSeconds)
+    deviceAdminEnabled?.let { addProperty("deviceAdminEnabled", it) }
+    add("monitors", JsonObject().apply {
+        everAccountableInstalled?.let { add("everAccountableInstalled", it.toJson()) }
+        everAccountableAccessibilityEnabled?.let { add("everAccountableAccessibilityEnabled", it.toJson()) }
+        addProperty("nightlochBatteryExempt", nightlochBatteryExempt)
+        separateSpacePresent?.let { addProperty("separateSpacePresent", it) }
+    })
+    add("relayListVersion", JsonNull.INSTANCE)
+    add("activeDetections", JsonArray())
+}
+
+private fun MonitorReading.toJson() = JsonObject().apply {
+    addProperty("healthy", healthy)
+    addProperty("changedAt", changedAt.toString())
 }

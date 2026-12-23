@@ -56,6 +56,8 @@ internal class HeartbeatService : Service() {
     private fun checkIn(phone: PhoneEnrollment) {
         // The foreground service needs CPU between check-ins even when the display sleeps.
         wakeLock.acquire(WAKE_LOCK_TIMEOUT_MILLIS)
+        // A check-in also recovers notices whose job could not be scheduled.
+        app.deviceAdminReporter.deliver()
         executor.execute {
             val accepted = runCatching { core.heartbeatIfDue(phone)?.let(app.worker::submitReport) }.getOrDefault(false)
             mainExecutor.execute finishCheckIn@{
