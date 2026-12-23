@@ -31,7 +31,13 @@ export async function macVersionChanges(db: D1Database, accountId: number): Prom
 }
 
 /** Keep the first and latest Heartbeat facts after raw history ages out. */
-export function prepareHeartbeat(db: D1Database, mac: Device, payload: HeartbeatPayload, receivedAtMs: number): D1PreparedStatement[] {
+export function prepareHeartbeat(
+  db: D1Database,
+  mac: Device,
+  payload: HeartbeatPayload,
+  receivedAtMs: number,
+  signedAtSec: number
+): D1PreparedStatement[] {
   const nowSec = Math.floor(receivedAtMs / 1000);
   const version = typeof payload.agentVersion === "string" && valid(payload.agentVersion) ? payload.agentVersion : null;
   const observedMs = typeof payload.timestamp === "string" ? Date.parse(payload.timestamp) : NaN;
@@ -68,9 +74,10 @@ export function prepareHeartbeat(db: D1Database, mac: Device, payload: Heartbeat
          first_reported_at = CASE WHEN added_at IS NULL THEN MIN(COALESCE(first_reported_at, ?1), ?1) ELSE first_reported_at END,
          last_heartbeat_at = CASE WHEN incoming.is_latest THEN ?1 ELSE last_heartbeat_at END,
          last_heartbeat_at_ms = CASE WHEN incoming.is_latest THEN ?5 ELSE last_heartbeat_at_ms END,
+         last_phone_heartbeat_sent_at = CASE WHEN incoming.is_latest THEN ?6 ELSE last_phone_heartbeat_sent_at END,
          last_heartbeat_mac_name = CASE WHEN incoming.is_latest THEN ?2 ELSE last_heartbeat_mac_name END,
          agent_version = CASE WHEN incoming.is_latest THEN ?3 ELSE agent_version END
        FROM incoming WHERE macs.id = incoming.id`
-    ).bind(nowSec, mac.mac_name, version, mac.mac_id, receivedAtMs),
+    ).bind(nowSec, mac.mac_name, version, mac.mac_id, receivedAtMs, mac.kind === "phone" ? signedAtSec : null),
   ];
 }

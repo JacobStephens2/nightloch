@@ -18,15 +18,15 @@ import {
   recordLateSighting,
   recordSighting,
 } from "./episodes";
-import { deliverClosedGapAlert, deliverHeartbeatGapAlerts, explainGap, heartbeatGapThreshold, prepareGapRecord, prepareOpenHeartbeatGaps, recordClosedGap, recordGap, sendGapAlert, storeOfflinePeriods } from "./gaps";
+import { deliverClosedGapAlert, deliverHeartbeatGapAlerts, explainGap, explainPhoneGap, heartbeatGapThreshold, prepareGapRecord, prepareOpenHeartbeatGaps, recordClosedGap, recordGap, sendGapAlert, storeOfflinePeriods } from "./gaps";
 import { prepareHeartbeat } from "./heartbeats";
 import { Interval } from "./intervals";
 import { authenticateDevice, DEVICE_KIND_LABEL, Device } from "./macs";
 import { defaultOnionooFetcher, getRelayStateForAgent, refreshTorRelays } from "./onionoo";
+import { parsePhoneGapHistory } from "./phoneGaps";
 import { deliverPhoneMonitorAlerts, recordPhoneMonitorReadings } from "./phoneMonitors";
 import { refreshLatestRelease, RELEASE_REFRESH_CRON } from "./releases";
-import { deliverWatchedAppAlerts } from "./watchedApps";
-import { prepareCoverage, REPORT_HISTORY_DAYS, rollupAndPrune, sendWeeklyReports } from "./report";
+import { REPORT_HISTORY_DAYS, rollupAndPrune, sendWeeklyReports } from "./report";
 import {
   Clock,
   DEVICE_ADMIN_DISABLED,
@@ -44,6 +44,7 @@ import {
   WATCHED_APP_INSTALL,
   WakePayload,
 } from "./types";
+import { deliverWatchedAppAlerts } from "./watchedApps";
 
 export interface WorkerOverrides {
   clock?: Clock;
@@ -54,7 +55,12 @@ export interface WorkerOverrides {
 
 type CheckIn = HeartbeatPayload | DetectionPayload | NoticePayload | OfflinePayload | WakePayload | UninstallingPayload | DeviceAdminDisabledPayload;
 const SERVER_ONLY_PHONE_SIGNALS: readonly string[] = [DEVICE_ADMIN_DISABLED, WATCHED_APP_INSTALL];
-type OpenGap = { alert_sent_at: number | null; gap_started_at: number | null };
+type OpenGap = {
+  alert_sent_at: number | null;
+  gap_started_at: number | null;
+  last_heartbeat_at: number | null;
+  last_phone_heartbeat_sent_at: number | null;
+};
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -215,16 +221,23 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         if (reportsDeviceAdmin && (typeof payload.deviceAdminEnabled !== "boolean" || observedAt === null)) {
           return jsonResponse({ error: "Invalid device admin state" }, 400);
         }
+        const reportedGapHistory = mac.kind === "phone" ? payload.gapHistory : undefined;
+        const gapHistory = reportedGapHistory === undefined ? null : parsePhoneGapHistory(reportedGapHistory);
+        if (reportedGapHistory !== undefined && !gapHistory) {
+          return jsonResponse({ error: "Invalid Phone gap history" }, 400);
+        }
 
         const openGap = env.DB.prepare(
-          "SELECT alert_sent_at, gap_started_at FROM mac_gap_state WHERE mac_id = ? AND departure_ended_at IS NULL"
+          `SELECT g.alert_sent_at, g.gap_started_at, m.last_heartbeat_at, m.last_phone_heartbeat_sent_at
+           FROM mac_gap_state g JOIN macs m ON m.id = g.mac_id
+           WHERE g.mac_id = ? AND g.departure_ended_at IS NULL`
         ).bind(mac.mac_id);
         let existingGap = await openGap.first<OpenGap>();
         const unconfirmedSince = existingGap?.alert_sent_at
           ? null
           : await unconfirmedSilence(env.DB, mac, nowSec);
 
-        const writes = prepareHeartbeat(env.DB, mac, payload, receivedAtMs);
+        const writes = prepareHeartbeat(env.DB, mac, payload, receivedAtMs, auth.signedAtSec);
         if (mac.kind === "phone" && !existingGap?.alert_sent_at) {
           // A Phone can resume between cron runs. Check the previous receipt and
           // write the new Heartbeat in one batch, so neither cron nor another
@@ -260,17 +273,25 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         if (existingGap?.alert_sent_at) {
           const gapStart = existingGap.gap_started_at ?? existingGap.alert_sent_at;
           const durationSec = Math.max(0, nowSec - gapStart);
-          const explanation = await explainGap(env.DB, mac, [gapStart, nowSec], []);
+          const gap: Interval = [gapStart, nowSec];
+          // Old Heartbeats and first device-admin notices have no Phone time to pair with the gap start.
+          const previousSignedAt = existingGap.last_heartbeat_at === gapStart
+            ? existingGap.last_phone_heartbeat_sent_at
+            : null;
+          // A resuming Phone's history takes precedence over older standalone offline reports.
+          const explanation = gapHistory
+            ? explainPhoneGap(gap, gapHistory, previousSignedAt ?? auth.signedAtSec - durationSec, auth.signedAtSec)
+            : await explainGap(env.DB, mac, gap, []);
           const recorded = await recordClosedGap(
             env,
             mac,
-            [gapStart, nowSec],
+            gap,
             mac.kind === "phone" ? "Heartbeats stopped" : "Heartbeats stopped without a sleep notice",
             explanation,
             "alerted"
           );
-          if (recorded === "closed") {
-            const reason = explanation.kind === "offline" ? ` ${explanation.detail}.` : "";
+          if (recorded === "closed" && explanation.kind !== "sleep") {
+            const reason = explanation.detail ? ` ${explanation.detail}.` : "";
             await sendGapAlert(
               env,
               mailSender,
@@ -366,6 +387,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       }
 
       if (url.pathname === "/v1/notice") {
+        if (mac.kind !== "mac") return jsonResponse({ error: "Only Macs can send power notices" }, 403);
         if (payload.kind !== "notice" || !payload.noticeType) {
           return jsonResponse({ error: "Invalid notice payload" }, 400);
         }
@@ -384,6 +406,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       }
 
       if (url.pathname === "/v1/wake") {
+        if (mac.kind !== "mac") return jsonResponse({ error: "Only Macs can send wake reports" }, 403);
         if (payload.kind !== "wake" || !Array.isArray(payload.powerEvents)) {
           return jsonResponse({ error: "Invalid wake payload" }, 400);
         }
@@ -411,11 +434,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           const gap: Interval = [gapStart, nowSec];
           const explanation = await explainGap(env.DB, mac, gap, payload.powerEvents);
           covered = explanation.kind !== "unexplained";
-          if (explanation.kind === "sleep") {
-            settled.push(...prepareCoverage(env.DB, mac, [gap], "explained_sleep_minutes"));
-          } else {
-            settled.push(...prepareGapRecord(env, mac, gap, `Not covered by the ${DEVICE_KIND_LABEL[mac.kind]}'s power log`, explanation));
-          }
+          settled.push(...prepareGapRecord(env, mac, gap, `Not covered by the ${DEVICE_KIND_LABEL[mac.kind]}'s power log`, explanation));
         }
 
         const [notice] = await env.DB.batch(settled);

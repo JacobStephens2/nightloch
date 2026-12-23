@@ -64,11 +64,27 @@ export interface HeartbeatPayload {
   serial?: string;
   /** Sent by Phones. Omission gives no new information about device admin. */
   deviceAdminEnabled?: boolean;
+  /** Sent by a Phone on its first Heartbeat after silence, using the request timestamp's clock. */
+  gapHistory?: PhoneGapHistory;
   uptimeSeconds: number;
   timestamp: string;
   monitors: HeartbeatMonitors;
   relayListVersion: string | null;
   activeDetections: ActiveDetectionSummary[];
+}
+
+interface PhonePeriod {
+  /** ISO instants. The period includes its start and excludes its end. */
+  startedAt: string;
+  endedAt: string;
+}
+
+export interface PhoneGapHistory {
+  poweredOff: PhonePeriod[];
+  offline: PhonePeriod[];
+  /** Continuous stretches when Nightloch ran. A restart begins a new stretch. */
+  running: PhonePeriod[];
+  stops: { timestamp: string; reason: "user" | "android" }[];
 }
 
 export interface DetectionPayload {
