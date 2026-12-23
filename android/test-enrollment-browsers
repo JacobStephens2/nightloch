@@ -14,18 +14,28 @@ previous_browser=''
 role_changed=false
 
 cleanup() {
-    set +e
+    local status=$? cleanup_failed=0
     if $role_changed; then
         if [[ -n "$previous_browser" ]]; then
-            "$adb" shell cmd role add-role-holder --user 0 "$role" "$previous_browser" >/dev/null
+            "$adb" shell cmd role add-role-holder --user 0 "$role" "$previous_browser" >/dev/null || cleanup_failed=1
         else
-            "$adb" shell cmd role clear-role-holders --user 0 "$role" >/dev/null
+            "$adb" shell cmd role clear-role-holders --user 0 "$role" >/dev/null || cleanup_failed=1
+        fi
+        if ((cleanup_failed)); then
+            echo 'Could not restore the emulator browser role.' >&2
         fi
     fi
     for package in "${packages[@]}"; do
-        "$adb" uninstall "$package" >/dev/null
+        if ! "$adb" uninstall "$package"; then
+            echo "Could not remove $package from the emulator." >&2
+            cleanup_failed=1
+        fi
     done
-    rm -rf "$fixture_dir"
+    rm -rf "$fixture_dir" || cleanup_failed=1
+    if ((status == 0 && cleanup_failed)); then
+        status=1
+    fi
+    exit "$status"
 }
 trap cleanup EXIT
 
