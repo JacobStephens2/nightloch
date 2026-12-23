@@ -41,8 +41,10 @@ import {
   OfflinePayload,
   OnionooFetcher,
   UninstallingPayload,
+  WATCHED_APP_INSTALL,
   WakePayload,
 } from "./types";
+import { deliverWatchedAppAlerts } from "./watchedApps";
 
 export interface WorkerOverrides {
   clock?: Clock;
@@ -52,6 +54,7 @@ export interface WorkerOverrides {
 }
 
 type CheckIn = HeartbeatPayload | DetectionPayload | NoticePayload | OfflinePayload | WakePayload | UninstallingPayload | DeviceAdminDisabledPayload;
+const SERVER_ONLY_PHONE_SIGNALS: readonly string[] = [DEVICE_ADMIN_DISABLED, WATCHED_APP_INSTALL];
 type OpenGap = {
   alert_sent_at: number | null;
   gap_started_at: number | null;
@@ -186,7 +189,8 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       }
       if (url.pathname === "/v1/app-change") {
         if (auth.kind !== "phone") return jsonResponse({ error: "Only Phones can send App Changes" }, 403);
-        return await recordAppChange(env.DB, auth.mac_id, auth.account_id, body, nowSec, auth.signedAtSec)
+        return await recordAppChange(env, auth.mac_id, auth.account_id, body, nowSec, auth.signedAtSec,
+          (accountId) => getMailSender(env, accountId))
           ? jsonResponse({ ok: true })
           : jsonResponse({ error: "Invalid App Change payload" }, 400);
       }
@@ -325,8 +329,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         }
 
         for (const det of payload.activeDetections ?? []) {
-          // This Episode is reserved for the authenticated Phone state above.
-          if ((det.signal as string) === DEVICE_ADMIN_DISABLED) continue;
+          if (SERVER_ONLY_PHONE_SIGNALS.includes(det.signal)) continue;
           const delivery = deliveryFor(env, det.signal);
           const { opened } = await recordSighting(
             env.DB,
@@ -359,7 +362,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       }
 
       if (url.pathname === "/v1/detection") {
-        if (payload.kind !== "detection" || !payload.signal || !payload.subject || (payload.signal as string) === DEVICE_ADMIN_DISABLED) {
+        if (payload.kind !== "detection" || !payload.signal || !payload.subject || SERVER_ONLY_PHONE_SIGNALS.includes(payload.signal)) {
           return jsonResponse({ error: "Invalid detection payload" }, 400);
         }
 
@@ -504,14 +507,14 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         console.error("could not check configuration changes", err);
       }
 
-      // 2. Close episodes silent for > 30 minutes
+      // 2. Close stale sightings and Watched App Episodes past their deadline.
       await closeStaleEpisodes(env.DB, nowSec);
 
-      // 3. Check Heartbeat Gaps, and check for due Departures in the same D1 call.
+      // 3. Check Heartbeat Gaps and look for due Departures and Alerts in the same D1 call.
       const hourly = nowDate.getUTCMinutes() === 0;
       const [, { results: [departureWork] }] = await env.DB.batch<{
         completion_due: number; notice_due: number; gap_alert_due: number; closed_gap_alert_due: number; account_notice_due: number;
-        device_admin_alert_due: number;
+        device_admin_alert_due: number; app_alert_due: number;
       }>([
         prepareOpenHeartbeatGaps(env, nowSec),
         env.DB.prepare(`SELECT
@@ -520,7 +523,8 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           EXISTS (SELECT 1 FROM account_departures WHERE ${ACCOUNT_DEPARTURE_NOTICE_DUE}) AS account_notice_due,
           EXISTS (SELECT 1 FROM mac_gap_state WHERE departure_ended_at IS NOT NULL AND email_retry_at <= ?1) AS gap_alert_due,
           EXISTS (SELECT 1 FROM episodes WHERE gap_alert_retry_at <= ?1) AS closed_gap_alert_due,
-          EXISTS (SELECT 1 FROM episodes WHERE device_admin_alert_retry_at <= ?1) AS device_admin_alert_due`
+          EXISTS (SELECT 1 FROM episodes WHERE device_admin_alert_retry_at <= ?1) AS device_admin_alert_due,
+          EXISTS (SELECT 1 FROM episodes WHERE app_alert_retry_at <= ?1) AS app_alert_due`
         ).bind(nowSec),
         ...(hourly ? [env.DB.prepare("DELETE FROM mac_gap_state WHERE departure_ended_at < ? AND email_retry_at IS NULL")
           .bind(nowSec - REPORT_HISTORY_DAYS * 86_400)] : []),
@@ -545,6 +549,13 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           await deliverPendingDeviceAdminAlert(env.DB, mailSenderFor, nowSec);
         } catch (err) {
           console.error("could not process device admin Alert", err);
+        }
+      }
+      if (departureWork.app_alert_due) {
+        try {
+          await deliverWatchedAppAlerts(env.DB, mailSenderFor, nowSec);
+        } catch (err) {
+          console.error("could not process Watched App install Alert", err);
         }
       }
 

@@ -1,5 +1,5 @@
 import { Interval } from "./intervals";
-import { parseIsoInstantMs } from "./time";
+import { parseIsoInstant } from "./time";
 import { PhoneGapHistory } from "./types";
 
 export interface PhoneGapEvidence {
@@ -13,9 +13,9 @@ function periods(values: PhoneGapHistory["running"]): Interval[] | null {
   if (!Array.isArray(values)) return null;
   const intervals: Interval[] = [];
   for (const value of values) {
-    const start = parseIsoInstantMs(value?.startedAt);
-    const end = parseIsoInstantMs(value?.endedAt);
-    if (start === null || end === null || end <= start) return null;
+    const start = parseIsoInstant(value?.startedAt)?.epochMs;
+    const end = parseIsoInstant(value?.endedAt)?.epochMs;
+    if (start === undefined || end === undefined || end <= start) return null;
     intervals.push([start / 1000, end / 1000]);
   }
   return intervals;
@@ -29,8 +29,8 @@ export function parsePhoneGapHistory(history: PhoneGapHistory): PhoneGapEvidence
   if (!poweredOff || !offline || !running) return null;
   const stops: PhoneGapEvidence["stops"] = [];
   for (const stop of history.stops) {
-    const at = parseIsoInstantMs(stop?.timestamp);
-    if (at === null || (stop.reason !== "user" && stop.reason !== "android")) return null;
+    const at = parseIsoInstant(stop?.timestamp)?.epochMs;
+    if (at === undefined || (stop.reason !== "user" && stop.reason !== "android")) return null;
     // Heartbeat Gap bounds are stored in whole seconds.
     stops.push({ at: Math.floor(at / 1000), reason: stop.reason });
   }

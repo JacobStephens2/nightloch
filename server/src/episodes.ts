@@ -158,10 +158,12 @@ export async function closeStaleEpisodes(db: D1Database, nowSec: number): Promis
   const result = await db
     .prepare(
       `UPDATE episodes
-       SET ended_at = last_seen_at
-       WHERE ended_at IS NULL AND last_seen_at < ? AND signal NOT IN (${RECOVERY_SIGNALS.map(() => "?").join(", ")})`
+       SET ended_at = COALESCE(app_install_deadline, last_seen_at)
+       WHERE ended_at IS NULL
+         AND (app_install_deadline <= ? OR (app_install_deadline IS NULL AND last_seen_at < ?))
+         AND signal NOT IN (${RECOVERY_SIGNALS.map(() => "?").join(", ")})`
     )
-    .bind(cutoff, ...RECOVERY_SIGNALS)
+    .bind(nowSec, cutoff, ...RECOVERY_SIGNALS)
     .run();
   return result.meta.changes ?? 0;
 }

@@ -1,4 +1,4 @@
-import { DEVICE_ADMIN_DISABLED, Env, EpisodeSignal } from "./types";
+import { DEVICE_ADMIN_DISABLED, Env, EpisodeSignal, WATCHED_APP_INSTALL } from "./types";
 
 export type Delivery = "email" | "dashboard";
 
@@ -27,6 +27,7 @@ export const SIGNAL_LABELS: Record<EpisodeSignal, string> = {
   phone_monitor_down: "EverAccountable stopped",
   separate_space: "Separate space",
   [DEVICE_ADMIN_DISABLED]: "Device admin turned off",
+  [WATCHED_APP_INSTALL]: "Watched App installed",
 };
 
 /**
@@ -39,7 +40,7 @@ export function dashboardOnlySignals(env: Env): string[] {
   return (env.DASHBOARD_ONLY_SIGNALS ?? "")
     .split(",")
     .map((s) => s.trim())
-    .filter((s) => s.length > 0 && s !== DEVICE_ADMIN_DISABLED && !PHONE_ONLY_DELIVERY.has(s))
+    .filter((s) => s.length > 0 && s !== DEVICE_ADMIN_DISABLED && s !== WATCHED_APP_INSTALL && !PHONE_ONLY_DELIVERY.has(s))
     .sort();
 }
 

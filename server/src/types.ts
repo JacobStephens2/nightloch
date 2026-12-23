@@ -10,6 +10,8 @@ export interface Env {
   FROM_EMAIL?: string;
   /** Comma-separated signals recorded for the dashboard but not emailed. */
   DASHBOARD_ONLY_SIGNALS?: string;
+  /** Comma-separated packages whose installs always send a Watched App Alert. */
+  WATCHED_APP_PACKAGES?: string;
 }
 
 export type SignalType =
@@ -21,8 +23,9 @@ export type SignalType =
 
 /** What an Episode can record: agent detections, plus gaps and failed checks the server notices. */
 export const DEVICE_ADMIN_DISABLED = "device_admin_disabled";
-export type EpisodeSignal = SignalType | "heartbeat_gap" | "nightloch_health" | "monitor_down" |
-  "phone_monitor_down" | "separate_space" | typeof DEVICE_ADMIN_DISABLED;
+export const WATCHED_APP_INSTALL = "watched_app_install";
+export type EpisodeSignal = SignalType | "heartbeat_gap" | "nightloch_health" | "monitor_down"
+  | "phone_monitor_down" | "separate_space" | typeof DEVICE_ADMIN_DISABLED | typeof WATCHED_APP_INSTALL;
 
 export interface MonitorSnapshot {
   everAccountableRunning: boolean;

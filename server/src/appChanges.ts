@@ -1,5 +1,7 @@
-import { parseIsoInstantMs } from "./time";
-import { HMAC_MAX_SKEW_SECONDS } from "./types";
+import { MailSenderForAccount } from "./email";
+import { parseIsoInstant } from "./time";
+import { Env, HMAC_MAX_SKEW_SECONDS } from "./types";
+import { deliverWatchedAppAlerts, prepareWatchedAppInstall, reconcileWatchedAppRemoval, watchedAppPackages } from "./watchedApps";
 
 export const APP_CHANGE_RETENTION_DAYS = 365;
 const APP_CHANGE_LATE_MS = 60_000;
@@ -37,7 +39,8 @@ function appText(value: string | null | undefined, limit: number): string | null
 }
 
 export async function recordAppChange(
-  db: D1Database, phoneId: string, accountId: number, payload: unknown, nowSec: number, signedAtSec: number
+  env: Env, phoneId: string, accountId: number, payload: unknown, nowSec: number, signedAtSec: number,
+  mailSenderFor: MailSenderForAccount
 ): Promise<boolean> {
   const message = asObject(payload);
   if (message?.kind !== "app-change") return false;
@@ -58,24 +61,36 @@ export async function recordAppChange(
     return false;
   }
 
-  const seenMs = parseIsoInstantMs(seenAt);
-  if (seenMs === null || seenMs > (nowSec + HMAC_MAX_SKEW_SECONDS) * 1000) return false;
+  const observed = parseIsoInstant(seenAt);
+  if (!observed) return false;
+  const { epochMs: seenMs, submillisecondNs } = observed;
+  if (seenMs > (nowSec + HMAC_MAX_SKEW_SECONDS) * 1000) return false;
   if (seenMs < appChangeCutoffMs(nowSec)) return true;
   // The observation and request signature use the same Phone clock.
   const reportedLate = signedAtSec * 1000 - seenMs > APP_CHANGE_LATE_MS;
 
   // Check the enrollment again in the write. A Departure can complete after authentication.
-  await db.prepare(
+  const { DB: db } = env;
+  const insert = db.prepare(
     `INSERT INTO app_changes (account_id, phone_id, phone_name, change_id, action, package_name, display_name,
-                              opens_web_links, install_source, signing_certificate_fingerprint, seen_at_ms, time_exact, reported_late)
-     SELECT account_id, id, COALESCE(last_heartbeat_mac_name, name, 'Unnamed Phone'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                              opens_web_links, install_source, signing_certificate_fingerprint, seen_at_ms,
+                              submillisecond_ns, time_exact, reported_late)
+     SELECT account_id, id, COALESCE(last_heartbeat_mac_name, name, 'Unnamed Phone'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
      FROM macs WHERE id = ? AND account_id = ? AND kind = 'phone'
      ON CONFLICT (phone_id, change_id) DO NOTHING`
   ).bind(
     changeId, action, packageName, appText(displayName, 128), opensWebLinks == null ? null : Number(opensWebLinks),
-    appText(installSource, 255), appText(signingCertificateFingerprint, 255), seenMs, Number(timeExact), Number(reportedLate),
-    phoneId, accountId,
-  ).run();
+    appText(installSource, 255), appText(signingCertificateFingerprint, 255), seenMs, submillisecondNs,
+    Number(timeExact), Number(reportedLate), phoneId, accountId,
+  );
+  const watchedInstall = action === "install" && (opensWebLinks || watchedAppPackages(env).includes(packageName));
+  const [, opened] = await db.batch<{ id: number }>([
+    insert,
+    ...(watchedInstall ? [prepareWatchedAppInstall(db, phoneId, changeId, nowSec)] : []),
+    reconcileWatchedAppRemoval(db, phoneId, accountId, changeId, nowSec),
+  ]);
+  const episode = watchedInstall ? opened.results[0] : undefined;
+  if (episode) await deliverWatchedAppAlerts(db, mailSenderFor, nowSec, episode.id);
   return true;
 }
 
