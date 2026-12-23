@@ -9,13 +9,17 @@ import android.os.Looper
 
 internal class NightlochDeviceAdmin : DeviceAdminReceiver() {
     override fun onEnabled(context: Context, intent: Intent) {
-        (context.applicationContext as NightlochApplication).deviceAdminReporter.recordEnabled()
+        val app = context.applicationContext as NightlochApplication
+        app.probe.onDeviceAdminChanged(enabled = true)
+        app.deviceAdminReporter.recordEnabled()
     }
 
     override fun onDisableRequested(context: Context, intent: Intent): CharSequence =
         context.getText(R.string.device_admin_disable_warning)
 
     override fun onDisabled(context: Context, intent: Intent) {
+        val app = context.applicationContext as NightlochApplication
+        app.probe.onDeviceAdminChanged(enabled = false)
         val handler = Handler(Looper.getMainLooper())
         var pending = goAsync()
         val finish = Runnable {
@@ -23,7 +27,7 @@ internal class NightlochDeviceAdmin : DeviceAdminReceiver() {
             pending = null
         }
         handler.postDelayed(finish, DISABLE_NOTICE_WINDOW_MILLIS)
-        (context.applicationContext as NightlochApplication).deviceAdminReporter.recordDisabled {
+        app.deviceAdminReporter.recordDisabled {
             handler.removeCallbacks(finish)
             finish.run()
         }

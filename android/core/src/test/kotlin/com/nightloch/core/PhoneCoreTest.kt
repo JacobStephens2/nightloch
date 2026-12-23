@@ -13,6 +13,9 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
 import java.time.Instant
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit.SECONDS
 
 class PhoneCoreTest {
     @get:Rule
@@ -154,6 +157,59 @@ class PhoneCoreTest {
         assertEquals(recovery, JsonParser.parseString(recoveryHeartbeat.body))
         val disabledAgain = contract("device-admin-disabled").apply { addProperty("timestamp", "2026-12-15T15:00:04Z") }
         assertEquals(disabledAgain, JsonParser.parseString(secondNotice.body))
+    }
+
+    @Test
+    fun disableNoticeIsSentWhenAnEarlierActivationHeartbeatFails() {
+        val probe = FakePhoneProbe()
+        val queue = DeviceAdminQueue(probe, File(storage.root, "device-admin"))
+        queue.recordEnabled()
+        probe.observedAt = probe.observedAt.plusSeconds(2)
+        probe.deviceAdminEnabled = false
+        queue.recordDisabled()
+        val attempted = mutableListOf<String>()
+        queue.sendPending(phone) { request ->
+            attempted += request.path
+            request.path == "/v1/device-admin-disabled"
+        }
+        assertTrue(
+            "Reachable disable route was never attempted. Tried: " + attempted,
+            "/v1/device-admin-disabled" in attempted,
+        )
+    }
+
+    @Test
+    fun immediateDisableDoesNotWaitForAnInFlightHeartbeat() {
+        val probe = FakePhoneProbe()
+        val queue = DeviceAdminQueue(probe, File(storage.root, "device-admin"))
+        queue.recordEnabled()
+        val heartbeatStarted = CountDownLatch(1)
+        val finishHeartbeat = CountDownLatch(1)
+        val retries = Executors.newSingleThreadExecutor()
+        try {
+            val retry = retries.submit<Boolean> {
+                queue.sendPending(phone) {
+                    assertEquals("/v1/heartbeat", it.path)
+                    heartbeatStarted.countDown()
+                    assertTrue(finishHeartbeat.await(5, SECONDS))
+                    true
+                }
+            }
+            assertTrue(heartbeatStarted.await(5, SECONDS))
+            val observedAt = queue.recordDisabled(reserveForImmediateDelivery = true)
+            assertTrue(queue.sendDisabled(observedAt, phone) {
+                assertEquals("/v1/device-admin-disabled", it.path)
+                assertEquals(contract("device-admin-disabled"), JsonParser.parseString(it.body))
+                true
+            })
+            queue.releaseImmediateNotice(observedAt)
+            assertFalse(retry.isDone)
+            finishHeartbeat.countDown()
+            assertTrue(retry.get(5, SECONDS))
+        } finally {
+            finishHeartbeat.countDown()
+            retries.shutdownNow()
+        }
     }
 
     @Test
