@@ -15,8 +15,9 @@ internal class AndroidPhoneProbe(private val context: Context) : PhoneProbe {
     @Suppress("DEPRECATION") // The int flag overload also works on Android 11 and 12.
     override fun existingApps(): List<ExistingApp> {
         val packages = context.packageManager
-        val flags = PackageManager.MATCH_DISABLED_COMPONENTS or PackageManager.MATCH_DEFAULT_ONLY or
-            PackageManager.GET_RESOLVED_FILTER
+        // Include other browsers even when Android has a default handler for web links.
+        val flags = PackageManager.MATCH_ALL or PackageManager.MATCH_DISABLED_COMPONENTS or
+            PackageManager.MATCH_DEFAULT_ONLY or PackageManager.GET_RESOLVED_FILTER
         val browsers = listOf("http", "https").flatMap { scheme ->
             val link = Intent(Intent.ACTION_VIEW, Uri.parse("$scheme://example.invalid/"))
                 .addCategory(Intent.CATEGORY_BROWSABLE)

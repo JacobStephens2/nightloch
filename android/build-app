@@ -2,4 +2,5 @@
 set -eu
 
 export ANDROID_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}"
+unset ANDROID_SDK_ROOT
 exec gradle -p "$(dirname "$0")" "$@"

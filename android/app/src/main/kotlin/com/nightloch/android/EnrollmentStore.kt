@@ -36,7 +36,7 @@ internal class EnrollmentStore(context: Context) {
         cipher.init(Cipher.ENCRYPT_MODE, encryptionKey())
         val data = JSONObject()
             .put("phoneName", enrollment.phoneName)
-            .put("macId", enrollment.macId)
+            .put("macId", enrollment.phoneId)
             .put("signingKey", enrollment.signingKey)
         val encrypted = cipher.doFinal(data.toString().toByteArray(Charsets.UTF_8))
         val envelope = JSONObject()

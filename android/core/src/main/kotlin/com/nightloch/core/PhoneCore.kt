@@ -26,7 +26,7 @@ data class PhoneSnapshot(
     val separateSpacePresent: Boolean? = null,
 )
 
-class PhoneEnrollment(val phoneName: String, val macId: String, val signingKey: String)
+class PhoneEnrollment(val phoneName: String, val phoneId: String, val signingKey: String)
 
 class PhoneCore(private val probe: PhoneProbe) {
     private var heartbeatDueAt = 0L
@@ -75,7 +75,7 @@ class PhoneCore(private val probe: PhoneProbe) {
             add("activeDetections", JsonArray())
         }
         return WireRequest.signed(
-            "/v1/heartbeat", body.toString(), snapshot.observedAt.epochSecond, phone.signingKey, phone.macId,
+            "/v1/heartbeat", body.toString(), snapshot.observedAt.epochSecond, phone.signingKey, phone.phoneId,
         )
     }
 

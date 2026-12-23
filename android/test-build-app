@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+
+launcher="$(dirname "$0")/build-app"
+legacy_sdk=$(mktemp -d)
+trap 'rmdir "$legacy_sdk"' EXIT
+
+# A stale legacy setting must not override the configured SDK or the default.
+ANDROID_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}" ANDROID_SDK_ROOT="$legacy_sdk" \
+    "$launcher" :app:assembleDebug --dry-run
+if [ -d "$HOME/Android/Sdk" ]; then
+    env -u ANDROID_HOME ANDROID_SDK_ROOT="$legacy_sdk" "$launcher" :app:assembleDebug --dry-run
+fi
