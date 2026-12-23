@@ -1,10 +1,10 @@
 import { Delivery } from "./delivery";
 import { Device } from "./macs";
-import { EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, MonitorSnapshot } from "./types";
+import { DEVICE_ADMIN_DISABLED, EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, MonitorSnapshot } from "./types";
 
 /** Episodes written on a check transition stay open until recovery. */
-export const RECOVERY_SIGNALS = ["nightloch_health", "monitor_down", "phone_monitor_down", "separate_space"] as const;
-type RecoverySignal = (typeof RECOVERY_SIGNALS)[number];
+type MonitorSignal = "nightloch_health" | "monitor_down";
+export const RECOVERY_SIGNALS = ["nightloch_health", "monitor_down", DEVICE_ADMIN_DISABLED, "phone_monitor_down", "separate_space"] as const;
 
 export function endsOnRecovery(signal: EpisodeSignal): boolean {
   return RECOVERY_SIGNALS.some((recoverySignal) => recoverySignal === signal);
@@ -136,7 +136,7 @@ export async function recordHealthTransition(
   nowSec: number,
   mac: Device,
   transition: MonitorTransition,
-  signal: RecoverySignal,
+  signal: MonitorSignal,
   delivery: Delivery
 ): Promise<void> {
   if (!transition.isHealthy) {

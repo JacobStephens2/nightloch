@@ -4,6 +4,7 @@
   "agentVersion": "1.0.0",
   "timestamp": "2026-12-15T15:00:00Z",
   "uptimeSeconds": 3600,
+  "deviceAdminEnabled": true,
   "monitors": {
     "everAccountableInstalled": {
       "healthy": true,

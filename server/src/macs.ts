@@ -78,5 +78,5 @@ export async function authenticateDevice(request: Request, rawBody: string, env:
   if (!(await verifySignedRequest(headers, rawBody, key, claimedId))) {
     return { ok: false as const, reason: "Invalid signature", keyRefused: true as const };
   }
-  return { ok: true as const, mac_id: macId, account_id: row.account_id, kind: row.kind };
+  return { ok: true as const, mac_id: macId, account_id: row.account_id, kind: row.kind, signedAtSec: headers.timestampSec };
 }

@@ -1,0 +1,14 @@
+{
+  "kind": "app-change",
+  "changeId": "e865ec69-7ebd-4fb9-9f91-b265837204ce",
+  "action": "remove",
+  "app": {
+    "packageName": "com.example.notes",
+    "displayName": "Paper Notes",
+    "opensWebLinks": false,
+    "installSource": "Google Play",
+    "signingCertificateFingerprint": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  },
+  "seenAt": "2026-12-15T15:10:00Z",
+  "timeExact": true
+}

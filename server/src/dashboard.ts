@@ -1,5 +1,6 @@
 import { gt, lt } from "semver";
 import { accountPath, FIRST_ACCOUNT_ID } from "./accounts";
+import { accountAppChanges } from "./appChanges";
 import { ACCESS_REQUESTS_PATH, authLanding, AuthDeps, currentViewer, DashboardViewer, handleAuth, handleLoginRequest, handleLogout, isOperator, loginForm, OPERATOR_AUTH_PATH, OPERATOR_LOGIN_PATH, OPERATOR_MACS_PATH, SIGN_IN_FORM_PATH, signInPath } from "./auth";
 import { handleOperatorAccessRequests } from "./accessRequests";
 import { Delivery, dashboardOnlySignals, SIGNAL_LABELS } from "./delivery";
@@ -15,7 +16,7 @@ import { PHONE_CHECKS, PHONE_DASHBOARD_ONLY_CHECKS, phoneReading } from "./phone
 import { latestReleaseVersion } from "./releases";
 import { Coverage, coverageBetween, formatDurationMinutes } from "./report";
 import { formatEastern } from "./time";
-import { Env, EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, HeartbeatMonitors, MonitorSnapshot } from "./types";
+import { DEVICE_ADMIN_DISABLED, Env, EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, HeartbeatMonitors, MonitorSnapshot } from "./types";
 
 const EPISODE_WINDOW_DAYS = 14;
 const COVERAGE_WINDOW_DAYS = 7;
@@ -29,6 +30,7 @@ const CONVERSATION_SIGNALS: EpisodeSignal[] = [
   "monitor_down",
   "phone_monitor_down",
   "heartbeat_gap",
+  DEVICE_ADMIN_DISABLED,
 ];
 /** The same rule in SQL. A gap the Mac explained as offline time isn't one. Bind CONVERSATION_SIGNALS. */
 const NEEDS_CONVERSATION_SQL = `(explained = 0 AND signal IN (${CONVERSATION_SIGNALS.map(() => "?").join(", ")}))`;
@@ -66,6 +68,12 @@ const DAY_AND_ZONE: Intl.DateTimeFormatOptions = { ...DAY, timeZoneName: "short"
 
 function formatEasternDateTime(epochSec: number): string {
   return formatEastern(epochSec, { ...DAY_AND_ZONE, ...TIME });
+}
+
+function renderEasternTime(epochMs: number, precision: Intl.DateTimeFormatOptions = {}): string {
+  const date = new Date(epochMs).toISOString();
+  const time = formatEastern(epochMs / 1000, { ...DAY_AND_ZONE, year: "numeric", ...TIME, ...precision });
+  return `<time datetime="${date}">${escapeHtml(time)}</time>`;
 }
 
 function sightingDeadline(e: EpisodeRow): number {
@@ -111,13 +119,39 @@ function renderVersionChanges(changes: MacVersionChange[], macLabels: Map<string
   const items = changes.map(({ mac_id, mac_name, previous_version, new_version, reported_at_ms }) => {
     const label = macLabels.get(mac_id) ?? `${mac_name} (${mac_id}, Departed)`;
     const verb = gt(new_version, previous_version) ? "updated" : "changed";
-    const date = new Date(reported_at_ms).toISOString();
-    const time = formatEastern(reported_at_ms / 1000, { ...DAY_AND_ZONE, year: "numeric", ...TIME });
-    return `<li>${escapeHtml(label)}: Nightloch ${verb} from ${escapeHtml(previous_version)} to ${escapeHtml(new_version)} · <time datetime="${date}">${escapeHtml(time)}</time></li>`;
+    return `<li>${escapeHtml(label)}: Nightloch ${verb} from ${escapeHtml(previous_version)} to ${escapeHtml(new_version)} · ${renderEasternTime(reported_at_ms)}</li>`;
   });
   return `<section aria-labelledby="version-changes-heading">
 <h2 id="version-changes-heading">Nightloch version changes</h2>
 <ul>${items.join("\n")}</ul>
+</section>`;
+}
+
+async function renderAppChanges(
+  db: D1Database, accountId: number, nowSec: number, devices: DeviceSupportDetails[]
+): Promise<string> {
+  const changes = await accountAppChanges(db, accountId, nowSec);
+  if (changes.length === 0) return "";
+
+  const phoneLabels = new Map(devices.filter((device) => device.kind === "phone")
+    .map((device) => [device.mac_id, device.mac_label]));
+  const items = changes.map((change) => {
+    const phone = phoneLabels.get(change.phone_id) ?? `${change.phone_name} (${change.phone_id}, Departed)`;
+    const action = change.action === "install" ? "Installed" : "Removed";
+    const precision: Intl.DateTimeFormatOptions = {};
+    if (change.time_exact && change.seen_at_ms % 60_000 !== 0) precision.second = "2-digit";
+    if (change.time_exact && change.seen_at_ms % 1000 !== 0) precision.fractionalSecondDigits = 3;
+    const when = renderEasternTime(change.seen_at_ms, precision);
+    const timing = change.time_exact ? when : `Found ${when} · Exact time unknown`;
+    const late = change.reported_late ? " · Reported late" : "";
+    const app = change.display_name ?? change.package_name;
+    const packageLabel = change.display_name ? ` · <bdi>${escapeHtml(change.package_name)}</bdi>` : "";
+    return `<li><strong><bdi>${escapeHtml(app)}</bdi></strong> · ${action}${packageLabel}
+      <br><span class="muted">${timing}${late} · Phone: <bdi>${escapeHtml(phone)}</bdi> · Install source: <bdi>${escapeHtml(change.install_source ?? "Unknown")}</bdi></span></li>`;
+  }).join("\n");
+  return `<section aria-labelledby="app-changes-heading">
+<h2 id="app-changes-heading">App Changes</h2>
+<ul class="app-changes">${items}</ul>
 </section>`;
 }
 
@@ -142,11 +176,10 @@ function signalLabel(signal: string): string {
 }
 
 function deliveryNote(env: Env, hasPhone: boolean): string {
-  const dashboardOnly = dashboardOnlySignals(env)
-    .filter((signal) => signal !== "phone_monitor_down" && signal !== "separate_space");
+  const dashboardOnly = dashboardOnlySignals(env);
   if (dashboardOnly.length === 0 && !hasPhone) return "";
   const stillEmailed = (Object.keys(SIGNAL_LABELS) as EpisodeSignal[])
-    .filter((s) => s !== "phone_monitor_down" && s !== "separate_space" && !dashboardOnly.includes(s))
+    .filter((s) => s !== "separate_space" && (hasPhone || s !== "phone_monitor_down") && !dashboardOnly.includes(s))
     .map(signalLabel);
   const emailed = [...stillEmailed, "uninstalls", "config changes"];
   const tuned = dashboardOnly.length > 0
@@ -423,7 +456,9 @@ function renderDevices(viewer: DashboardViewer, macs: DeviceSupportDetails[], no
   return `<section aria-labelledby="macs-heading">
 <h2 id="macs-heading">Devices</h2>
 <table class="device-table"><tr><th>Device</th><th>Kind</th><th>Added</th><th>Nightloch version</th>${viewer.isMonitoredUser ? "<th>Actions</th>" : ""}</tr>${rows || `<tr><td colspan="${viewer.isMonitoredUser ? 5 : 4}" class="muted">No Devices yet.</td></tr>`}</table>
-${code ? `<p>Enter this Enrollment Code during setup on your Mac or Phone. The code works once and expires in 24 hours.</p><pre>${escapeHtml(code)}</pre>` : ""}
+${code ? `<p>Enter this Enrollment Code during setup on your Mac or Phone. The code works once and expires in 24 hours.</p>
+<p>If you enroll a Phone, Partners can see every App Change on the Dashboard. App Changes show app names when available, including health, banking, and dating apps.</p>
+<pre>${escapeHtml(code)}</pre>` : ""}
 ${form}
 </section>`;
 }
@@ -505,6 +540,8 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
   const problems = [
     ...uninstalls.map((u) => `Nightloch was uninstalled from ${u.mac_name} on ${formatEasternDateTime(u.uninstalled_at)}`),
     ...gaps.map((g) => `No Heartbeats from ${macLabel(g)} since ${formatEasternDateTime(g.gap_started_at ?? g.alert_sent_at)}`),
+    ...open.filter((e) => e.signal === DEVICE_ADMIN_DISABLED && e.ended_at === null)
+      .map((e) => `Device admin is off on ${macLabel(e)}`),
     ...macs.flatMap((m) => checksByDevice.get(m.mac_id)!.flatMap(({ label, status, separateSpace }) => {
       if (status === "lost") return [`${separateSpace ? "Separate space" : label} can no longer be checked on ${macLabel(m)}`];
       if (status === "failing") return [`${label}${separateSpace ? "" : " is failing"} on ${macLabel(m)}`];
@@ -551,6 +588,7 @@ ${renderMacUpdateNotices(registeredDevices, await latestReleaseVersion(env.DB))}
 <h2>Needs a conversation (last ${EPISODE_WINDOW_DAYS} days)</h2>
 ${conversation.length > 0 ? renderEpisodes(conversation, episodeMacLabel, nowSec, lastCell) : `<p class="muted">${talked.length > 0 ? "Nothing waiting." : "Nothing recorded."}</p>`}
 ${talked.length > 0 ? `<details><summary>Talked about <span class="tag">${talked.length}</span></summary>${renderEpisodes(talked, episodeMacLabel, nowSec, lastCell)}</details>` : ""}
+${await renderAppChanges(env.DB, accountId, nowSec, registeredDevices)}
 ${other.length > 0 ? `<h2>Other detections</h2>\n${renderEpisodes(other, episodeMacLabel, nowSec)}` : ""}
 <h2>Coverage</h2>
 <table class="device-table"><tr><th>Device</th><th>Kind</th><th>Last Heartbeat</th><th>Last ${COVERAGE_WINDOW_DAYS} days</th><th>Checks</th></tr>${macRows || `<tr><td colspan="5" class="muted">No Heartbeats yet.</td></tr>`}</table>

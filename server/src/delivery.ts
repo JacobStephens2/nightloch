@@ -1,8 +1,13 @@
-import { Env, EpisodeSignal } from "./types";
+import { DEVICE_ADMIN_DISABLED, Env, EpisodeSignal } from "./types";
 
 export type Delivery = "email" | "dashboard";
 
 export const DASHBOARD_URL = "https://app.nightloch.com/dashboard";
+const FIXED_DELIVERY = new Map<string, Delivery>([
+  [DEVICE_ADMIN_DISABLED, "email"],
+  ["phone_monitor_down", "email"],
+  ["separate_space", "dashboard"],
+]);
 
 /** Every signal, with how the dashboard names it. */
 export const SIGNAL_LABELS: Record<EpisodeSignal, string> = {
@@ -16,6 +21,7 @@ export const SIGNAL_LABELS: Record<EpisodeSignal, string> = {
   monitor_down: "EverAccountable or SIP stopped",
   phone_monitor_down: "EverAccountable stopped",
   separate_space: "Separate space",
+  [DEVICE_ADMIN_DISABLED]: "Device admin turned off",
 };
 
 /**
@@ -28,10 +34,10 @@ export function dashboardOnlySignals(env: Env): string[] {
   return (env.DASHBOARD_ONLY_SIGNALS ?? "")
     .split(",")
     .map((s) => s.trim())
-    .filter((s) => s.length > 0)
+    .filter((s) => s.length > 0 && !FIXED_DELIVERY.has(s))
     .sort();
 }
 
 export function deliveryFor(env: Env, signal: EpisodeSignal): Delivery {
-  return dashboardOnlySignals(env).includes(signal) ? "dashboard" : "email";
+  return FIXED_DELIVERY.get(signal) ?? (dashboardOnlySignals(env).includes(signal) ? "dashboard" : "email");
 }
