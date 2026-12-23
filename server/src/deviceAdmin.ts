@@ -2,9 +2,12 @@ import { AccountMailSender, EMAIL_DELIVERY_LEASE_SECONDS, MailSenderForAccount }
 import { Device } from "./macs";
 import { DEVICE_ADMIN_DISABLED } from "./types";
 
-export function deviceAdminObservedAt(timestamp: unknown): number | null {
+export function deviceAdminObservedAt(timestamp: unknown, nowSec: number): number | null {
   const milliseconds = typeof timestamp === "string" ? Date.parse(timestamp) : NaN;
-  return Number.isFinite(milliseconds) ? milliseconds / 1000 : null;
+  // The Phone's holder controls its clock (ADR 0002). A report dated after the server
+  // receives it would open an off period that no later honest recovery can close, and
+  // every following Alert would be swallowed into it, so never date a report in the future.
+  return Number.isFinite(milliseconds) ? Math.min(milliseconds / 1000, nowSec) : null;
 }
 
 const ALERT_COLUMNS = "id, account_id, mac_name, started_at, detail";

@@ -923,3 +923,20 @@ it("keeps one Episode when an on Heartbeat and the later disable share a timesta
 
   expect(s.sent.filter((message) => message.subject === DEVICE_ADMIN_ALERT)).toHaveLength(1);
 });
+
+it("emails again after a future-dated device admin report is followed by a real recovery and disable", async () => {
+  const s = setup();
+  const { beat, macId, signingKey } = await enrollPhone(s);
+  s.sent.length = 0;
+
+  expect((await s.checkIn(macId, signingKey,
+    { ...deviceAdminDisabled, timestamp: "2036-12-15T15:00:00Z" }, "/v1/device-admin-disabled")).status).toBe(200);
+  s.advance(60);
+  expect((await beat(true)).status).toBe(200);
+  s.advance(60);
+  expect((await beat(false)).status).toBe(200);
+
+  const alerts = s.sent.filter((message) => message.subject === DEVICE_ADMIN_ALERT);
+  expect(alerts).toHaveLength(2);
+  expect(alerts[0].text).toContain("at 2026-12-15T15:00:00.000Z.");
+});

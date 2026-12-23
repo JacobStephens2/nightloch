@@ -183,7 +183,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       const mailSender = getMailSender(env, mac.account_id);
 
       if (url.pathname === "/v1/device-admin-disabled") {
-        const observedAt = deviceAdminObservedAt(payload.timestamp);
+        const observedAt = deviceAdminObservedAt(payload.timestamp, nowSec);
         if (mac.kind !== "phone" || payload.kind !== "device-admin-disabled" || observedAt === null) {
           return jsonResponse({ error: "Invalid device admin payload" }, 400);
         }
@@ -197,7 +197,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         }
 
         const reportsDeviceAdmin = mac.kind === "phone" && payload.deviceAdminEnabled !== undefined;
-        const observedAt = reportsDeviceAdmin ? deviceAdminObservedAt(payload.timestamp) : null;
+        const observedAt = reportsDeviceAdmin ? deviceAdminObservedAt(payload.timestamp, nowSec) : null;
         if (reportsDeviceAdmin && (typeof payload.deviceAdminEnabled !== "boolean" || observedAt === null)) {
           return jsonResponse({ error: "Invalid device admin state" }, 400);
         }
