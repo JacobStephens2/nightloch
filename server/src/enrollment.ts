@@ -1,5 +1,6 @@
 import { randomToken, sha256Hex, TOKEN_PATTERN } from "./crypto";
 import { MailSenderForAccount } from "./email";
+import { DEVICE_KIND_LABEL } from "./macs";
 import { Clock, Env } from "./types";
 
 const CODE_TTL_SECONDS = 24 * 60 * 60;
@@ -33,7 +34,7 @@ export async function handleEnrollment(
   request: Request, env: Env, clock: Clock, mailSenderFor: MailSenderForAccount
 ): Promise<Response> {
   const invalid = () => enrollmentResponse({ error: "Enrollment Code unavailable. Check the code and make sure your Account has an active Partner." }, 400);
-  let payload: { code?: unknown; macName?: unknown } | null;
+  let payload: { code?: unknown; macName?: unknown; kind?: unknown } | null;
   try {
     payload = await request.json();
   } catch {
@@ -42,8 +43,13 @@ export async function handleEnrollment(
   const code = typeof payload?.code === "string" ? payload.code.trim() : "";
   const macName = typeof payload?.macName === "string" ? payload.macName.trim() : "";
   if (!TOKEN_PATTERN.test(code)) return invalid();
+  const kind = payload?.kind === undefined ? "mac" : payload.kind;
+  if (kind !== "mac" && kind !== "phone") {
+    return enrollmentResponse({ error: "Choose Mac or Phone for the Device kind." }, 400);
+  }
+  const device = DEVICE_KIND_LABEL[kind];
   if (!macName || macName.length > MAX_MAC_NAME_LENGTH || MAC_NAME_CONTROL.test(macName)) {
-    return enrollmentResponse({ error: `Give the Mac a name (up to ${MAX_MAC_NAME_LENGTH} characters).` }, 400);
+    return enrollmentResponse({ error: `Give the ${device} a name (up to ${MAX_MAC_NAME_LENGTH} characters).` }, 400);
   }
 
   const nowSec = () => Math.floor(clock.now().getTime() / 1000);
@@ -66,8 +72,8 @@ export async function handleEnrollment(
     const signingKey = randomToken();
     for (let round = 0; round < MAX_NOTIFICATION_ROUNDS; round++) {
       const notice = await sender.notifyPartners(
-        "Nightloch: Mac enrollment",
-        `A request was made to add ${macName} to this Nightloch Account. The Mac will appear on the Dashboard once enrollment finishes.`,
+        `Nightloch: ${device} enrollment`,
+        `A request was made to add a ${device} named ${macName} to this Nightloch Account. The ${device} will appear on the Dashboard once enrollment finishes.`,
         { alreadyNotified: notified, idempotencyScope: `enrollment/${codeHash}` }
       );
       if (notice && !notice.cc.length) return invalid();
@@ -78,15 +84,15 @@ export async function handleEnrollment(
       // accepted, tell the new Partner in the next round before creating the Mac.
       const [created] = await db.batch([
         db.prepare(
-          `INSERT INTO macs (id, account_id, signing_key, name, added_at)
-           SELECT ?, account_id, ?, ?, ? FROM enrollment_codes
+          `INSERT INTO macs (id, account_id, signing_key, name, added_at, kind)
+           SELECT ?, account_id, ?, ?, ?, ? FROM enrollment_codes
            WHERE code_hash = ? AND claim_id = ?
              AND EXISTS (SELECT 1 FROM partners WHERE account_id = enrollment_codes.account_id AND active = 1)
              AND NOT EXISTS (
                SELECT 1 FROM partners WHERE account_id = enrollment_codes.account_id AND active = 1
                  AND email NOT IN (SELECT value FROM json_each(?))
              )`
-        ).bind(macId, signingKey, macName, nowSec(), codeHash, macId, JSON.stringify([...notified])),
+        ).bind(macId, signingKey, macName, nowSec(), kind, codeHash, macId, JSON.stringify([...notified])),
         db.prepare(
           "DELETE FROM enrollment_codes WHERE code_hash = ? AND claim_id = ? AND EXISTS (SELECT 1 FROM macs WHERE id = ?)"
         ).bind(codeHash, macId, macId),
@@ -97,8 +103,8 @@ export async function handleEnrollment(
     }
     return enrollmentResponse({ error: "The active Partners changed during enrollment. Please try again." }, 409);
   } catch (err) {
-    console.error("could not enroll a Mac", err);
-    return enrollmentResponse({ error: "The Mac could not be added. Please try again later." }, 503);
+    console.error(`could not enroll a ${device}`, err);
+    return enrollmentResponse({ error: `The ${device} could not be added. Please try again later.` }, 503);
   } finally {
     // Release the claim after a handled failure, so the installer can try again with the same code.
     await db.prepare("UPDATE enrollment_codes SET claim_id = NULL, claimed_at = NULL WHERE code_hash = ? AND claim_id = ?")

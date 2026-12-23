@@ -1,5 +1,5 @@
 import { Delivery } from "./delivery";
-import { Mac } from "./macs";
+import { Device } from "./macs";
 import { EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, MonitorSnapshot } from "./types";
 
 /** Episodes written on a check transition stay open until recovery. */
@@ -39,7 +39,7 @@ const SECONDS_PER_MINUTE = 60;
 export async function recordSighting(
   db: D1Database,
   nowSec: number,
-  mac: Mac,
+  mac: Device,
   signal: string,
   subject: string,
   detail: string | null,
@@ -86,7 +86,7 @@ export async function recordLateSighting(
   db: D1Database,
   nowSec: number,
   seenAt: number,
-  mac: Mac,
+  mac: Device,
   signal: string,
   subject: string,
   detail: string | null,
@@ -134,7 +134,7 @@ export async function recordLateSighting(
 export async function recordHealthTransition(
   db: D1Database,
   nowSec: number,
-  mac: Mac,
+  mac: Device,
   transition: MonitorTransition,
   signal: RecoverySignal,
   delivery: Delivery
@@ -169,8 +169,8 @@ export async function closeStaleEpisodes(db: D1Database, nowSec: number): Promis
 export async function processMonitorTransitions(
   db: D1Database,
   nowSec: number,
-  mac: Mac,
-  monitors: MonitorSnapshot
+  mac: Device,
+  monitors: Partial<MonitorSnapshot>
 ): Promise<MonitorTransition[]> {
   const keys = Object.keys(MONITOR_LABELS) as (keyof MonitorSnapshot)[];
   const transitions: MonitorTransition[] = [];
