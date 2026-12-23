@@ -6,6 +6,7 @@ import { ACCESS_REQUEST_EMAIL_HISTORY_SCOPE, pruneEmailHistory, RecordingMailSen
 import { handleSiteRequest, SITE_HOST, SITE_WWW_HOST } from "./site";
 import { handleDashboardRequest } from "./dashboard";
 import { deliveryFor } from "./delivery";
+import { deliverPendingDeviceAdminAlert, deviceAdminObservedAt, pruneDeviceAdminObservations, recordDeviceAdminDisabled, recordDeviceAdminEnabled } from "./deviceAdmin";
 import { ACCOUNT_DEPARTURE_NOTICE_DUE, completeMacDepartures, deliverAccountDepartureNotices, deliverMacDepartureNotices } from "./departures";
 import { accountMailSender, AccountMailSender, formatDetectionBody, lateNote, ResendMailSender, sendAlertEmail } from "./email";
 import { handleEnrollment, pruneEnrollmentCodes } from "./enrollment";
@@ -27,7 +28,9 @@ import { deliverWatchedAppAlerts } from "./watchedApps";
 import { prepareCoverage, REPORT_HISTORY_DAYS, rollupAndPrune, sendWeeklyReports } from "./report";
 import {
   Clock,
+  DEVICE_ADMIN_DISABLED,
   DetectionPayload,
+  DeviceAdminDisabledPayload,
   Env,
   HeartbeatPayload,
   LATE_DETECTION_MAX_AGE_SECONDS,
@@ -47,7 +50,7 @@ export interface WorkerOverrides {
   releaseFetcher?: typeof fetch;
 }
 
-type CheckIn = HeartbeatPayload | DetectionPayload | NoticePayload | OfflinePayload | WakePayload | UninstallingPayload;
+type CheckIn = HeartbeatPayload | DetectionPayload | NoticePayload | OfflinePayload | WakePayload | UninstallingPayload | DeviceAdminDisabledPayload;
 type OpenGap = { alert_sent_at: number | null; gap_started_at: number | null };
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -190,9 +193,24 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       const mac: Device = { mac_id: auth.mac_id, account_id: auth.account_id, mac_name: payload.macName, kind: auth.kind };
       const mailSender = getMailSender(env, mac.account_id);
 
+      if (url.pathname === "/v1/device-admin-disabled") {
+        const observedAt = deviceAdminObservedAt(payload.timestamp, nowSec);
+        if (mac.kind !== "phone" || payload.kind !== "device-admin-disabled" || observedAt === null) {
+          return jsonResponse({ error: "Invalid device admin payload" }, 400);
+        }
+        await recordDeviceAdminDisabled(env.DB, mac, observedAt, nowSec, "notice", mailSender);
+        return jsonResponse({ ok: true });
+      }
+
       if (url.pathname === "/v1/heartbeat") {
         if (payload.kind !== "heartbeat" || (mac.kind === "mac" && !payload.serial)) {
           return jsonResponse({ error: "Invalid heartbeat payload" }, 400);
+        }
+
+        const reportsDeviceAdmin = mac.kind === "phone" && payload.deviceAdminEnabled !== undefined;
+        const observedAt = reportsDeviceAdmin ? deviceAdminObservedAt(payload.timestamp, nowSec) : null;
+        if (reportsDeviceAdmin && (typeof payload.deviceAdminEnabled !== "boolean" || observedAt === null)) {
+          return jsonResponse({ error: "Invalid device admin state" }, 400);
         }
 
         const openGap = env.DB.prepare(
@@ -222,6 +240,14 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         await env.DB.prepare("DELETE FROM mac_power_notices WHERE mac_id = ?")
           .bind(mac.mac_id)
           .run();
+
+        if (observedAt !== null) {
+          if (payload.deviceAdminEnabled) {
+            await recordDeviceAdminEnabled(env.DB, mac, observedAt, nowSec, mailSender);
+          } else {
+            await recordDeviceAdminDisabled(env.DB, mac, observedAt, nowSec, "disabled", mailSender);
+          }
+        }
 
         if (existingGap?.alert_sent_at) {
           const gapStart = existingGap.gap_started_at ?? existingGap.alert_sent_at;
@@ -276,6 +302,8 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         }
 
         for (const det of payload.activeDetections ?? []) {
+          // This Episode is reserved for the authenticated Phone state above.
+          if ((det.signal as string) === DEVICE_ADMIN_DISABLED) continue;
           const delivery = deliveryFor(env, det.signal);
           const { opened } = await recordSighting(
             env.DB,
@@ -308,7 +336,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       }
 
       if (url.pathname === "/v1/detection") {
-        if (payload.kind !== "detection" || !payload.signal || !payload.subject) {
+        if (payload.kind !== "detection" || !payload.signal || !payload.subject || (payload.signal as string) === DEVICE_ADMIN_DISABLED) {
           return jsonResponse({ error: "Invalid detection payload" }, 400);
         }
 
@@ -463,6 +491,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       const hourly = nowDate.getUTCMinutes() === 0;
       const [, { results: [departureWork] }] = await env.DB.batch<{
         completion_due: number; notice_due: number; gap_alert_due: number; closed_gap_alert_due: number; account_notice_due: number;
+        device_admin_alert_due: number;
       }>([
         prepareOpenHeartbeatGaps(env, nowSec),
         env.DB.prepare(`SELECT
@@ -470,7 +499,8 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           EXISTS (SELECT 1 FROM mac_departures WHERE notice_retry_at <= ?1) AS notice_due,
           EXISTS (SELECT 1 FROM account_departures WHERE ${ACCOUNT_DEPARTURE_NOTICE_DUE}) AS account_notice_due,
           EXISTS (SELECT 1 FROM mac_gap_state WHERE departure_ended_at IS NOT NULL AND email_retry_at <= ?1) AS gap_alert_due,
-          EXISTS (SELECT 1 FROM episodes WHERE gap_alert_retry_at <= ?1) AS closed_gap_alert_due`
+          EXISTS (SELECT 1 FROM episodes WHERE gap_alert_retry_at <= ?1) AS closed_gap_alert_due,
+          EXISTS (SELECT 1 FROM episodes WHERE device_admin_alert_retry_at <= ?1) AS device_admin_alert_due`
         ).bind(nowSec),
         ...(hourly ? [env.DB.prepare("DELETE FROM mac_gap_state WHERE departure_ended_at < ? AND email_retry_at IS NULL")
           .bind(nowSec - REPORT_HISTORY_DAYS * 86_400)] : []),
@@ -490,6 +520,13 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           console.error("could not process closed Heartbeat Gap Alert", err);
         }
       }
+      if (departureWork.device_admin_alert_due) {
+        try {
+          await deliverPendingDeviceAdminAlert(env.DB, mailSenderFor, nowSec);
+        } catch (err) {
+          console.error("could not process device admin Alert", err);
+        }
+      }
 
       // 4. Refresh Tor relay list hourly from Onionoo
       await refreshTorRelays(env.DB, nowSec, getFetcher());
@@ -497,6 +534,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       // 5. Hourly: roll up Heartbeats and prune. Every minute would read too many D1 rows.
       if (hourly) {
         await rollupAndPrune(env.DB, nowSec);
+        await pruneDeviceAdminObservations(env.DB, nowSec - REPORT_HISTORY_DAYS * 86_400);
         await pruneAppChanges(env.DB, nowSec);
         await pruneAuth(env.DB, nowSec);
         await pruneEmailHistory(env.DB, nowSec);

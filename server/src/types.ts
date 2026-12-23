@@ -22,7 +22,9 @@ export type SignalType =
   | "relay_list_stale";
 
 /** What an Episode can record: agent detections, plus gaps and failed checks the server notices. */
-export type EpisodeSignal = SignalType | "heartbeat_gap" | "nightloch_health" | "monitor_down" | "watched_app_install";
+export const DEVICE_ADMIN_DISABLED = "device_admin_disabled";
+export type EpisodeSignal = SignalType | "heartbeat_gap" | "nightloch_health" | "monitor_down"
+  | typeof DEVICE_ADMIN_DISABLED | "watched_app_install";
 
 export interface MonitorSnapshot {
   everAccountableRunning: boolean;
@@ -44,6 +46,8 @@ export interface HeartbeatPayload {
   macName: string;
   /** Required from Macs. Phones use their enrollment ID in storage instead. */
   serial?: string;
+  /** Sent by Phones. Omission gives no new information about device admin. */
+  deviceAdminEnabled?: boolean;
   uptimeSeconds: number;
   timestamp: string;
   monitors: Partial<MonitorSnapshot>;
@@ -95,6 +99,12 @@ export interface UninstallingPayload {
   kind: "uninstalling";
   macName: string;
   serial: string;
+  timestamp: string;
+}
+
+export interface DeviceAdminDisabledPayload {
+  kind: "device-admin-disabled";
+  macName: string;
   timestamp: string;
 }
 

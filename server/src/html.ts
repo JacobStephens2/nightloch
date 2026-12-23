@@ -20,8 +20,9 @@ export function htmlPage(title: string, body: string, status = 200, headers: Rec
   h1 { font-size: 22px; } h2 { font-size: 17px; margin-top: 28px; }
   table { border-collapse: collapse; width: 100%; font-size: 14px; }
   th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e5e5e5; vertical-align: top; }
+  .episode-table { overflow-x: auto; }
   @media (max-width: 600px) {
-    .device-table th, .device-table td { padding-inline: 2px; }
+    .device-table th, .device-table td, .episode-table th, .episode-table td { padding-inline: 2px; }
     .device-table td:first-child, .device-support td:nth-child(2) { overflow-wrap: anywhere; }
   }
   .muted { color: #6e6e73; } .tag { font-size: 12px; padding: 1px 6px; border-radius: 4px; background: #f0f0f2; }

@@ -204,10 +204,15 @@ export function prepareOpenHeartbeatGaps(env: Env, nowSec: number, macId?: strin
   const emailGaps = deliveryFor(env, "heartbeat_gap") === "email";
   const scope = macId === undefined ? "" : "AND latest.mac_id = ?";
   return db.prepare(
-    `${LATEST_HEARTBEATS_CTE}
+    `${LATEST_HEARTBEATS_CTE}, gap_candidates AS (
+       SELECT mac_id, account_id, mac_name, received_at, kind FROM latest
+       UNION ALL
+       SELECT id, account_id, COALESCE(name, 'Unnamed Phone'), first_device_admin_notice_at, kind
+       FROM macs WHERE first_device_admin_notice_at IS NOT NULL AND last_heartbeat_at IS NULL
+     )
      INSERT INTO mac_gap_state (mac_id, account_id, mac_name, alert_sent_at, gap_started_at, email_retry_at, device_kind)
      SELECT latest.mac_id, latest.account_id, latest.mac_name, ?, COALESCE(notice.received_at, latest.received_at), ?, latest.kind
-     FROM latest
+     FROM gap_candidates latest
      LEFT JOIN mac_power_notices notice
        ON notice.mac_id = latest.mac_id
        AND notice.received_at >= latest.received_at
