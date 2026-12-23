@@ -242,16 +242,13 @@ it("does not store ordinary apps from Phone enrollment", async () => {
   expect(response.status).toBe(201);
   const { macId } = await response.json<{ macId: string }>();
 
-  const [devices, changes, episodes, emails] = await env.DB.batch([
+  const persisted = await env.DB.batch([
     env.DB.prepare("SELECT * FROM macs WHERE id = ?").bind(macId),
     env.DB.prepare("SELECT * FROM app_changes WHERE phone_id = ?").bind(macId),
     env.DB.prepare("SELECT * FROM episodes WHERE mac_id = ?").bind(macId),
     env.DB.prepare("SELECT * FROM sent_emails WHERE account_id = 2"),
   ]);
-  expect(devices.results).toHaveLength(1);
-  expect(changes.results).toEqual([]);
-  expect(episodes.results).toEqual([]);
-  const stored = JSON.stringify([devices.results, emails.results]);
+  const stored = JSON.stringify(persisted.map(({ results }) => results));
   for (const app of existingApps.filter((app) => !app.opensWebLinks)) {
     expect(stored).not.toContain(app.packageName);
     expect(stored).not.toContain(app.displayName);

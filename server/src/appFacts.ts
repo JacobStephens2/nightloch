@@ -1,3 +1,5 @@
+export const APP_DISPLAY_NAME_LIMIT = 128;
+
 const PACKAGE_NAME = /^[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*$/;
 const UNSAFE_TEXT = /[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu;
 

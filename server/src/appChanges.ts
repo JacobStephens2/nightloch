@@ -1,4 +1,4 @@
-import { appText, asObject, readAppFacts } from "./appFacts";
+import { APP_DISPLAY_NAME_LIMIT, appText, asObject, readAppFacts } from "./appFacts";
 import { MailSenderForAccount } from "./email";
 import { parseIsoInstant } from "./time";
 import { Env, HMAC_MAX_SKEW_SECONDS } from "./types";
@@ -60,7 +60,7 @@ export async function recordAppChange(
      FROM macs WHERE id = ? AND account_id = ? AND kind = 'phone'
      ON CONFLICT (phone_id, change_id) DO NOTHING`
   ).bind(
-    changeId, action, packageName, appText(displayName, 128), opensWebLinks == null ? null : Number(opensWebLinks),
+    changeId, action, packageName, appText(displayName, APP_DISPLAY_NAME_LIMIT), opensWebLinks == null ? null : Number(opensWebLinks),
     appText(installSource, 255), appText(signingCertificateFingerprint, 255), seenMs, submillisecondNs,
     Number(timeExact), Number(reportedLate), phoneId, accountId,
   );

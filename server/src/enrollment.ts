@@ -1,4 +1,4 @@
-import { appText, readAppFacts } from "./appFacts";
+import { APP_DISPLAY_NAME_LIMIT, appText, readAppFacts } from "./appFacts";
 import { randomToken, sha256Hex, TOKEN_PATTERN } from "./crypto";
 import { MailSenderForAccount } from "./email";
 import { DEVICE_KIND_LABEL } from "./macs";
@@ -42,7 +42,7 @@ function enrollmentWatchedApps(value: unknown, env: Env): string[] | null {
     if (!app) return null;
     // Link-handling capability includes apps that are turned off.
     if (isWatchedApp(app, packages) && !names.has(app.packageName)) {
-      names.set(app.packageName, appText(app.displayName, 128) ?? app.packageName);
+      names.set(app.packageName, appText(app.displayName, APP_DISPLAY_NAME_LIMIT) ?? app.packageName);
     }
   }
   return [...names.keys()].sort().map((packageName) => names.get(packageName)!);
