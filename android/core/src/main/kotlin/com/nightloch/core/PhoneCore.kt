@@ -7,11 +7,34 @@ import java.time.Instant
 
 interface PhoneProbe {
     fun existingApps(): List<ExistingApp>
+    fun appFacts(packageName: String): AppFacts?
+    fun changedPackages(since: Int): PackageChanges?
+    fun bootCount(): Int
+    fun now(): Instant
     fun elapsedRealtimeMillis(): Long
     fun heartbeatSnapshot(): PhoneSnapshot
 }
 
-data class ExistingApp(val packageName: String, val displayName: String, val opensWebLinks: Boolean, val enabled: Boolean)
+data class AppFacts(
+    val packageName: String,
+    val displayName: String? = null,
+    val opensWebLinks: Boolean? = null,
+    val installSource: String? = null,
+    val signingCertificateFingerprint: String? = null,
+)
+
+data class ExistingApp(val facts: AppFacts, val enabled: Boolean)
+
+data class PackageChanges(val nextSequence: Int, val packageNames: Set<String>)
+
+data class WebLinkHandler(
+    val exported: Boolean,
+    val requiresPermission: Boolean,
+    val restrictsUri: Boolean,
+) {
+    val opensAnyWebLink: Boolean
+        get() = exported && !requiresPermission && !restrictsUri
+}
 
 data class MonitorReading(val healthy: Boolean, val changedAt: Instant)
 
@@ -31,17 +54,17 @@ class PhoneEnrollment(val phoneName: String, val phoneId: String, val signingKey
 class PhoneCore(private val probe: PhoneProbe) {
     private var heartbeatDueAt = 0L
 
-    fun enroll(code: String, phoneName: String): WireRequest {
+    fun enroll(code: String, phoneName: String, existingApps: List<ExistingApp> = probe.existingApps()): WireRequest {
         val body = JsonObject().apply {
             addProperty("code", code.trim())
             addProperty("kind", "phone")
             addProperty("macName", phoneName)
             add("existingApps", JsonArray().apply {
-                probe.existingApps().forEach { app ->
+                existingApps.forEach { app ->
                     add(JsonObject().apply {
-                        addProperty("packageName", app.packageName)
-                        addProperty("displayName", app.displayName)
-                        addProperty("opensWebLinks", app.opensWebLinks)
+                        addProperty("packageName", app.facts.packageName)
+                        addProperty("displayName", app.facts.displayName)
+                        addProperty("opensWebLinks", app.facts.opensWebLinks)
                         addProperty("enabled", app.enabled)
                     })
                 }

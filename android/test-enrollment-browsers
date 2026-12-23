@@ -43,7 +43,8 @@ if [[ $("$adb" shell getprop ro.kernel.qemu | tr -d '\r') != 1 ]]; then
     echo 'Run this test on an Android emulator.' >&2
     exit 1
 fi
-for package in "$app_package" "$test_package" com.example.nightlochtest.{harbor,lookout,shore}; do
+fixtures=(harbor lookout shore site exacturi)
+for package in "$app_package" "$test_package" "${fixtures[@]/#/com.example.nightlochtest.}"; do
     if [[ $("$adb" shell pm path "$package" 2>/dev/null || true) == package:* ]]; then
         echo "Use a clean emulator. Already installed: $package" >&2
         exit 1
@@ -55,8 +56,14 @@ previous_browser=$("$adb" shell cmd role get-role-holders --user 0 "$role" | tr 
 
 keytool -genkeypair -keystore "$fixture_dir/fixture.jks" -storepass android -keypass android \
     -alias fixture -dname 'CN=Nightloch fixture' -keyalg RSA -validity 30 -noprompt
-for browser in harbor lookout shore; do
+for browser in "${fixtures[@]}"; do
     package="com.example.nightlochtest.$browser"
+    restriction=''
+    case "$browser" in
+        lookout) restriction='android:host="*"' ;;
+        site) restriction='android:host="example.invalid"' ;;
+        exacturi) restriction='android:ssp="//example.invalid/"' ;;
+    esac
     cat > "$fixture_dir/AndroidManifest.xml" <<EOF
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="$package" android:versionCode="1">
     <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36" />
@@ -66,8 +73,8 @@ for browser in harbor lookout shore; do
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="http" />
-                <data android:scheme="https" />
+                <data android:scheme="http" $restriction />
+                <data android:scheme="https" $restriction />
             </intent-filter>
         </activity>
     </application>

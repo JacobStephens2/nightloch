@@ -23,6 +23,10 @@ class ExistingBrowsersTest : Instrumentation() {
                 check(app.getBoolean("opensWebLinks")) { "$browser was omitted from the web link handlers" }
                 check(app.getBoolean("enabled") == (browser != "shore")) { "Wrong enabled state for $browser" }
             }
+            for (site in listOf("site", "exacturi")) {
+                val app = checkNotNull(byPackage["com.example.nightlochtest.$site"]) { "Missing $site fixture" }
+                check(!app.getBoolean("opensWebLinks")) { "$site handles specific URLs only" }
+            }
         }
         val details = Bundle().apply {
             putString("stream", result.fold({ "\nPASS: Phone enrollment includes default, nondefault, and disabled browsers\n" }, {

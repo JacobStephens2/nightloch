@@ -84,9 +84,13 @@ private class FakePhoneProbe : PhoneProbe {
     var elapsedMillis = 3_600_000L
 
     override fun elapsedRealtimeMillis() = elapsedMillis
+    override fun now() = Instant.parse("2026-12-15T15:00:00Z")
+    override fun bootCount() = 1
+    override fun changedPackages(since: Int): PackageChanges? = null
+    override fun appFacts(packageName: String) = existingApps().firstOrNull { it.facts.packageName == packageName }?.facts
 
     override fun heartbeatSnapshot() = PhoneSnapshot(
-        observedAt = Instant.parse("2026-12-15T15:00:00Z"),
+        observedAt = now(),
         uptimeSeconds = elapsedMillis / 1_000,
         agentVersion = "1.0.0",
         deviceAdminEnabled = true,
@@ -97,8 +101,8 @@ private class FakePhoneProbe : PhoneProbe {
     )
 
     override fun existingApps() = listOf(
-        ExistingApp("com.example.harbor", "Harbor Browser", opensWebLinks = true, enabled = true),
-        ExistingApp("com.example.lookout", "Lookout Browser", opensWebLinks = true, enabled = false),
-        ExistingApp("com.example.paper", "Paper Notes", opensWebLinks = false, enabled = true),
+        ExistingApp(AppFacts("com.example.harbor", "Harbor Browser", opensWebLinks = true), enabled = true),
+        ExistingApp(AppFacts("com.example.lookout", "Lookout Browser", opensWebLinks = true), enabled = false),
+        ExistingApp(AppFacts("com.example.paper", "Paper Notes", opensWebLinks = false), enabled = true),
     )
 }

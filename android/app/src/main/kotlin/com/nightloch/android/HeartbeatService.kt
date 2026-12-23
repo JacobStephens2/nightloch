@@ -23,6 +23,7 @@ internal class HeartbeatService : Service() {
             .apply { setReferenceCounted(false) }
     }
     private var started = false
+    private var appChanges: AppChangeReporter? = null
 
     override fun onBind(intent: Intent?) = null
 
@@ -44,6 +45,7 @@ internal class HeartbeatService : Service() {
                     app.reportCheckIn(getString(R.string.enrollment_unavailable))
                     stopSelf()
                 } else {
+                    appChanges = AppChangeReporter(app, phone, executor).also { it.start() }
                     checkIn(phone)
                 }
             }
@@ -55,7 +57,7 @@ internal class HeartbeatService : Service() {
         // The foreground service needs CPU between check-ins even when the display sleeps.
         wakeLock.acquire(WAKE_LOCK_TIMEOUT_MILLIS)
         executor.execute {
-            val accepted = runCatching { core.heartbeatIfDue(phone)?.let(app.worker::checkIn) }.getOrDefault(false)
+            val accepted = runCatching { core.heartbeatIfDue(phone)?.let(app.worker::submitReport) }.getOrDefault(false)
             mainExecutor.execute finishCheckIn@{
                 if (!started) return@finishCheckIn
                 when (accepted) {
@@ -81,6 +83,7 @@ internal class HeartbeatService : Service() {
 
     override fun onDestroy() {
         started = false
+        appChanges?.stop()
         timer.removeCallbacksAndMessages(null)
         executor.shutdownNow()
         if (wakeLock.isHeld) wakeLock.release()
