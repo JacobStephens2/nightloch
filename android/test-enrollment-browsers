@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project=$(cd "$(dirname "$0")" && pwd)
+sdk=${ANDROID_HOME:-"$HOME/Android/Sdk"}
+adb="$sdk/platform-tools/adb"
+tools="$sdk/build-tools/36.0.0"
+fixture_dir=$(mktemp -d)
+packages=()
+role=android.app.role.BROWSER
+test_package=com.nightloch.android.test
+app_package=com.nightloch.android
+previous_browser=''
+role_changed=false
+
+cleanup() {
+    local status=$? cleanup_failed=0
+    if $role_changed; then
+        if [[ -n "$previous_browser" ]]; then
+            "$adb" shell cmd role add-role-holder --user 0 "$role" "$previous_browser" >/dev/null || cleanup_failed=1
+        else
+            "$adb" shell cmd role clear-role-holders --user 0 "$role" >/dev/null || cleanup_failed=1
+        fi
+        if ((cleanup_failed)); then
+            echo 'Could not restore the emulator browser role.' >&2
+        fi
+    fi
+    for package in "${packages[@]}"; do
+        if ! "$adb" uninstall "$package"; then
+            echo "Could not remove $package from the emulator." >&2
+            cleanup_failed=1
+        fi
+    done
+    rm -rf "$fixture_dir" || cleanup_failed=1
+    if ((status == 0 && cleanup_failed)); then
+        status=1
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+
+if [[ $("$adb" shell getprop ro.kernel.qemu | tr -d '\r') != 1 ]]; then
+    echo 'Run this test on an Android emulator.' >&2
+    exit 1
+fi
+fixtures=(harbor lookout shore site exacturi)
+for package in "$app_package" "$test_package" "${fixtures[@]/#/com.example.nightlochtest.}"; do
+    if [[ $("$adb" shell pm path "$package" 2>/dev/null || true) == package:* ]]; then
+        echo "Use a clean emulator. Already installed: $package" >&2
+        exit 1
+    fi
+done
+
+"$project/build-app" :app:assembleDebug :app:assembleDebugAndroidTest
+previous_browser=$("$adb" shell cmd role get-role-holders --user 0 "$role" | tr -d '\r')
+
+keytool -genkeypair -keystore "$fixture_dir/fixture.jks" -storepass android -keypass android \
+    -alias fixture -dname 'CN=Nightloch fixture' -keyalg RSA -validity 30 -noprompt
+for browser in "${fixtures[@]}"; do
+    package="com.example.nightlochtest.$browser"
+    restriction=''
+    case "$browser" in
+        lookout) restriction='android:host="*"' ;;
+        site) restriction='android:host="example.invalid"' ;;
+        exacturi) restriction='android:ssp="//example.invalid/"' ;;
+    esac
+    cat > "$fixture_dir/AndroidManifest.xml" <<EOF
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="$package" android:versionCode="1">
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36" />
+    <application android:label="$browser test browser" android:hasCode="false">
+        <activity android:name="android.app.Activity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="http" $restriction />
+                <data android:scheme="https" $restriction />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+EOF
+    "$tools/aapt2" link -I "$sdk/platforms/android-36/android.jar" --manifest "$fixture_dir/AndroidManifest.xml" \
+        -o "$fixture_dir/unsigned.apk"
+    "$tools/apksigner" sign --ks "$fixture_dir/fixture.jks" --ks-pass pass:android \
+        --out "$fixture_dir/$browser.apk" "$fixture_dir/unsigned.apk"
+    "$adb" install "$fixture_dir/$browser.apk"
+    packages+=("$package")
+done
+
+"$adb" shell cmd role add-role-holder --user 0 "$role" com.example.nightlochtest.harbor
+role_changed=true
+"$adb" shell pm disable-user --user 0 com.example.nightlochtest.shore
+
+"$adb" install "$project/app/build/outputs/apk/debug/app-debug.apk"
+packages+=("$app_package")
+"$adb" install "$project/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
+packages+=("$test_package")
+result=$("$adb" shell am instrument -w "$test_package/com.nightloch.android.ExistingBrowsersTest")
+printf '%s\n' "$result"
+grep -q 'PASS: Phone enrollment includes default, nondefault, and disabled browsers' <<< "$result"

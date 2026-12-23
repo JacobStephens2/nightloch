@@ -93,7 +93,7 @@ A web page where Partners and the Monitored User sign in with an emailed link to
 _Avoid_: portal, admin panel
 
 **Episode**:
-One stretch of the same detection (signal and app) on one **Device**, from its first sighting until 30 minutes pass without another. Each install of a **Watched App** is its own Episode, over when the app is removed or after 30 minutes, whichever comes first.
+One stretch of the same detection (signal and app) on one **Device**, from its first sighting until 30 minutes pass without another. Each install of a **Watched App** is its own Episode, over when the app is removed or after 30 minutes, whichever comes first. A **Phone**'s device admin Episode starts when the Phone reports device admin is off and stays open until it reports device admin is on again. See ADR 0010.
 _Avoid_: incident, event
 
 **Dashboard-Only Delivery**:

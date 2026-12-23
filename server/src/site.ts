@@ -1,11 +1,12 @@
 import { normalizeEmail, operatorEmail } from "./accounts";
 import { ACCESS_REQUEST_DAYS } from "./accessRequests";
+import { APP_CHANGE_RETENTION_DAYS } from "./appChanges";
 import { ACCESS_REQUESTS_PATH, isValidEmail } from "./auth";
 import { DEFAULT_FROM_EMAIL } from "./email";
 import { EMAIL_HISTORY_DAYS } from "./emailHistory";
 import { escapeHtml, htmlResponse } from "./html";
 import { MAX_NAME_LENGTH } from "./invitations";
-import { LATEST_INSTALLER_URL, latestReleaseVersion } from "./releases";
+import { latestReleaseVersions, macInstallerUrl } from "./releases";
 import { HEARTBEAT_RETENTION_DAYS, REPORT_HISTORY_DAYS } from "./report";
 import { Env, MailSender } from "./types";
 
@@ -149,7 +150,7 @@ function requestForm(values: { name?: string; email?: string; note?: string } = 
 function homePage(latestVersion: string | null): Response {
   const download = latestVersion
     ? {
-        button: `\n    <a class="button ghost" href="${LATEST_INSTALLER_URL}">Download Nightloch ${escapeHtml(latestVersion)} for Mac</a>`,
+        button: `\n    <a class="button ghost" href="${macInstallerUrl(latestVersion)}">Download Nightloch ${escapeHtml(latestVersion)} for Mac</a>`,
         note: `\n  <p class="fine">The installer asks for an Enrollment Code from your Nightloch Dashboard.</p>`,
       }
     : { button: "", note: "" };
@@ -290,11 +291,14 @@ function privacyPage(): Response {
   <h1>Privacy</h1>
   <h2>What Nightloch collects</h2>
   <p>Your Mac sends Heartbeats and event facts, such as what happened, when it happened, and which app was involved. The server never receives screen contents. Your Partners receive Alerts and Reports and can see Episodes on your Dashboard.</p>
+  <p>Your Phone sends Heartbeats and a signed App Change whenever it sees an app installed or removed. Each App Change includes a unique ID, the app name and package name, whether it opens web links, its install source and signing certificate fingerprint, and when it was seen and whether that time is exact. Sometimes only the package name is available.</p>
   <h2>Who can see it</h2>
-  <p>The Operator runs the hosted Nightloch server on Cloudflare and receives Access Requests by email. For other Accounts, the Operator's support view shows each Mac's last Heartbeat and Nightloch version. The Operator could read the database directly and has chosen not to build a way to view other Accounts' Episodes, Reports, or Email History through Nightloch.</p>
+  <p>You and your Partners see every app by name on your Dashboard when it is installed or removed, including health, banking, and dating apps. The Dashboard shows the package name if the app name is unavailable. You cannot hide an App Change.</p>
+  <p>The Operator runs the hosted Nightloch server on Cloudflare and receives Access Requests by email. For other Accounts, the Operator's support view shows each Device's last Heartbeat and Nightloch version. The Operator could read the database directly and has chosen not to build a way to view other Accounts' Episodes, Reports, Email History, or App Changes through Nightloch.</p>
   <h2>Retention and deletion</h2>
   <p>The server keeps Access Requests for ${ACCESS_REQUEST_DAYS} days, Email History for ${EMAIL_HISTORY_DAYS} days, raw Heartbeats for ${HEARTBEAT_RETENTION_DAYS} days, and hourly Coverage and finished Episodes for ${REPORT_HISTORY_DAYS} days.</p>
-  <p>Asking to remove a Mac or delete your Account starts a 7-day Departure. Nightloch emails your Partners right away, the Mac keeps reporting, and you can cancel during those 7 days. When the Departure completes, Nightloch removes the Mac or deletes your Account's data from the service.</p>
+  <p>The server keeps App Changes for ${APP_CHANGE_RETENTION_DAYS} days from when the Phone saw them, even if the Phone leaves the Account before then.</p>
+  <p>Asking to remove a Device or delete your Account starts a 7-day Departure. Nightloch emails your Partners right away, the Device keeps reporting, and you can cancel during those 7 days. When the Departure completes, Nightloch removes the Device or deletes your Account's data from the service.</p>
 </div></section>`
   );
 }
@@ -384,7 +388,7 @@ async function handleAccessRequest(request: Request, env: Env, deps: SiteDeps): 
 /** Every request to nightloch.com. The app's pages and API are never served here. */
 export async function handleSiteRequest(request: Request, env: Env, deps: SiteDeps): Promise<Response> {
   const url = new URL(request.url);
-  if (url.pathname === "/" && request.method === "GET") return homePage(await latestReleaseVersion(env.DB));
+  if (url.pathname === "/" && request.method === "GET") return homePage((await latestReleaseVersions(env.DB)).mac);
   if (url.pathname === PRIVACY_PATH && request.method === "GET") return privacyPage();
   if (url.pathname === "/request-access" && request.method === "POST") return handleAccessRequest(request, env, deps);
   return sitePage("Not found · Nightloch", `<div class="message"><div class="wrap"><h1>Page not found</h1><p class="lead"><a href="/">Back to Nightloch</a></p></div></div>`, 404);

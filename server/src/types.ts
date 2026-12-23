@@ -10,6 +10,8 @@ export interface Env {
   FROM_EMAIL?: string;
   /** Comma-separated signals recorded for the dashboard but not emailed. */
   DASHBOARD_ONLY_SIGNALS?: string;
+  /** Comma-separated packages whose installs always send a Watched App Alert. */
+  WATCHED_APP_PACKAGES?: string;
 }
 
 export type SignalType =
@@ -20,7 +22,10 @@ export type SignalType =
   | "relay_list_stale";
 
 /** What an Episode can record: agent detections, plus gaps and failed checks the server notices. */
-export type EpisodeSignal = SignalType | "heartbeat_gap" | "nightloch_health" | "monitor_down";
+export const DEVICE_ADMIN_DISABLED = "device_admin_disabled";
+export const WATCHED_APP_INSTALL = "watched_app_install";
+export type EpisodeSignal = SignalType | "heartbeat_gap" | "nightloch_health" | "monitor_down"
+  | "phone_monitor_down" | "separate_space" | typeof DEVICE_ADMIN_DISABLED | typeof WATCHED_APP_INSTALL;
 
 export interface MonitorSnapshot {
   everAccountableRunning: boolean;
@@ -29,6 +34,21 @@ export interface MonitorSnapshot {
   userAgentReachable: boolean;
   nightlochScreenRecordingGranted: boolean;
 }
+
+export interface PhoneMonitorReading {
+  healthy: boolean;
+  /** ISO 8601 time from the Phone when this check last changed. */
+  changedAt: string;
+}
+
+export interface PhoneMonitorSnapshot {
+  everAccountableInstalled: PhoneMonitorReading;
+  everAccountableAccessibilityEnabled: PhoneMonitorReading;
+  nightlochBatteryExempt: boolean;
+  separateSpacePresent: boolean;
+}
+
+export type HeartbeatMonitors = Partial<MonitorSnapshot & PhoneMonitorSnapshot>;
 
 export interface ActiveDetectionSummary {
   signal: SignalType;
@@ -40,12 +60,33 @@ export interface HeartbeatPayload {
   /** Older agents send Heartbeats without a version. */
   agentVersion?: string;
   macName: string;
-  serial: string;
+  /** Required from Macs. Phones use their enrollment ID in storage instead. */
+  serial?: string;
+  /** Sent by Phones. Omission gives no new information about device admin. */
+  deviceAdminEnabled?: boolean;
+  /** A queued device-admin activation, independent of live Heartbeats. */
+  deviceAdminObservationOnly?: boolean;
+  /** Sent by a Phone on its first Heartbeat after silence, using the request timestamp's clock. */
+  gapHistory?: PhoneGapHistory;
   uptimeSeconds: number;
   timestamp: string;
-  monitors: MonitorSnapshot;
+  monitors: HeartbeatMonitors;
   relayListVersion: string | null;
   activeDetections: ActiveDetectionSummary[];
+}
+
+interface PhonePeriod {
+  /** ISO instants. The period includes its start and excludes its end. */
+  startedAt: string;
+  endedAt: string;
+}
+
+export interface PhoneGapHistory {
+  poweredOff: PhonePeriod[];
+  offline: PhonePeriod[];
+  /** Continuous stretches when Nightloch ran. A restart begins a new stretch. */
+  running: PhonePeriod[];
+  stops: { timestamp: string; reason: "user" | "android" }[];
 }
 
 export interface DetectionPayload {
@@ -95,6 +136,12 @@ export interface UninstallingPayload {
   timestamp: string;
 }
 
+export interface DeviceAdminDisabledPayload {
+  kind: "device-admin-disabled";
+  macName: string;
+  timestamp: string;
+}
+
 export interface EmailMessage {
   from: string;
   to: string[];
@@ -120,16 +167,8 @@ export interface Clock {
 
 export type OnionooFetcher = () => Promise<string>;
 
-export const BLIND_SPOTS: readonly string[] = [
-  "bridged Tor (obfs4, webtunnel, Snowflake)",
-  "other devices (phone, hotspot, another computer)",
-  "VPN, proxy, and DNS-over-HTTPS (DoH)",
-  "TechLockdown tampering",
-  "a deliberately forged agent",
-  "windows hidden without the capture-exclusion flag",
-];
-
 export const HEARTBEAT_GAP_THRESHOLD_SECONDS = 600;
+export const PHONE_HEARTBEAT_GAP_THRESHOLD_SECONDS = 1800;
 export const EPISODE_CLOSE_THRESHOLD_SECONDS = 1800;
 export const ONIONOO_REFRESH_INTERVAL_SECONDS = 3600;
 export const HMAC_MAX_SKEW_SECONDS = 300;

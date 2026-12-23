@@ -2,6 +2,7 @@ import { FIRST_ACCOUNT_ID, normalizeEmail } from "./accounts";
 import { deliveryFor } from "./delivery";
 import { EMAIL_DELIVERY_LEASE_SECONDS, MailSenderForAccount, partnerAudienceColumns } from "./email";
 import { RECOVERY_SIGNALS } from "./episodes";
+import { DEVICE_KIND_LABEL, DeviceKind } from "./macs";
 import { prepareAwakeCoverageRollup } from "./report";
 import { formatEastern } from "./time";
 import { Env } from "./types";
@@ -25,6 +26,7 @@ interface DepartureNotice {
 interface MacDepartureNotice extends DepartureNotice {
   outcome: "cancelled" | "completed" | null;
   mac_label: string;
+  device_kind: DeviceKind;
   notice_recipients: string;
 }
 
@@ -93,8 +95,8 @@ export async function startMacDeparture(
   // Heartbeats can change the Dashboard label. Keep the notice on one line even for a legacy name.
   const label = macLabel.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ");
   const result = await db.prepare(
-    `INSERT INTO mac_departures (id, mac_id, account_id, mac_label, ends_at, notice_retry_at)
-     SELECT ?, id, account_id, ?, ?, ? FROM macs WHERE id = ? AND account_id = ?
+    `INSERT INTO mac_departures (id, mac_id, account_id, mac_label, ends_at, notice_retry_at, device_kind)
+     SELECT ?, id, account_id, ?, ?, ?, kind FROM macs WHERE id = ? AND account_id = ?
      ON CONFLICT (mac_id) WHERE outcome IS NULL DO NOTHING`
   ).bind(id, label, nowSec + DEPARTURE_SECONDS, nowSec, macId, accountId).run();
   return result.meta.changes === 1 ? id : null;
@@ -122,7 +124,8 @@ export async function completeMacDepartures(env: Env, nowSec: number): Promise<v
     db.prepare(
       `INSERT INTO episodes (mac_id, account_id, mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery, explained)
        SELECT mac_id, account_id, mac_name, 'heartbeat_gap', 'No Heartbeats',
-              'Heartbeats stopped before the Mac completed its Departure', gap_started_at, ?, ?, ?, 0
+              CASE device_kind WHEN 'phone' THEN 'Heartbeats stopped before the Phone completed its Departure'
+                ELSE 'Heartbeats stopped before the Mac completed its Departure' END, gap_started_at, ?, ?, ?, 0
        FROM mac_gap_state WHERE mac_id IN (${due}) AND gap_started_at IS NOT NULL AND departure_ended_at IS NULL`
     ).bind(nowSec, nowSec, deliveryFor(env, "heartbeat_gap"), nowSec),
     db.prepare(`UPDATE mac_gap_state SET departure_ended_at = ? WHERE mac_id IN (${due})`).bind(nowSec, nowSec),
@@ -205,7 +208,7 @@ export async function deliverMacDepartureNotices(
        SELECT id FROM mac_departures WHERE notice_retry_at <= ?2 AND (?3 IS NULL OR id = ?3)
        ORDER BY notice_retry_at, id LIMIT ${NOTICE_BATCH_SIZE}
      )
-     RETURNING id, account_id, ends_at, outcome, start_notified, mac_label, notice_recipients`
+     RETURNING id, account_id, ends_at, outcome, start_notified, mac_label, notice_recipients, device_kind`
   ).bind(leasedUntil, nowSec, departureId ?? null).all<MacDepartureNotice>();
 
   for (const notice of results) {
@@ -213,13 +216,14 @@ export async function deliverMacDepartureNotices(
     if (phase === null) continue;
     const endsAt = notice.outcome === null ? nowSec + DEPARTURE_SECONDS : notice.ends_at;
     const notified = new Set<string>(JSON.parse(notice.notice_recipients));
+    const device = DEVICE_KIND_LABEL[notice.device_kind];
     const text = phase === "started"
       ? startNoticeText(notice.mac_label, `Removal can take place as early as ${departureEndTime(endsAt)}. Check the Dashboard for the deadline.`, notice.outcome === "cancelled")
       : phase === "cancelled"
-        ? `The Monitored User cancelled the Departure for ${notice.mac_label}. The Mac remains on the Account.`
-        : `The Departure for ${notice.mac_label} completed. The Mac was removed from the Account and its signing key was revoked.`;
+        ? `The Monitored User cancelled the Departure for ${notice.mac_label}. The ${device} remains on the Account.`
+        : `The Departure for ${notice.mac_label} completed. The ${device} was removed from the Account and its signing key was revoked.`;
     try {
-      const sent = await mailSenderFor(notice.account_id).notifyPartners("Nightloch: Mac Departure", text, {
+      const sent = await mailSenderFor(notice.account_id).notifyPartners(`Nightloch: ${device} Departure`, text, {
         alreadyNotified: phase === "started" ? notified : undefined,
         idempotencyScope: `mac-departure/${notice.id}/${phase}`,
       });

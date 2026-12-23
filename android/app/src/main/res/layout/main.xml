@@ -1,0 +1,119 @@
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/content"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:clipToPadding="false" android:fillViewport="true">
+
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="vertical" android:padding="24dp"
+        android:focusableInTouchMode="true">
+
+        <TextView style="@style/Nightloch.Label"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:drawablePadding="10dp" android:drawableStart="@drawable/ic_nightloch"
+            android:gravity="center_vertical" android:text="@string/app_name" />
+
+        <LinearLayout android:id="@+id/setup"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="28dp" android:orientation="vertical">
+
+            <TextView style="@style/Nightloch.Heading" android:accessibilityHeading="true"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="@string/setup_title" />
+
+            <TextView style="@style/Nightloch.Body"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="10dp" android:text="@string/app_change_disclosure" />
+
+            <TextView style="@style/Nightloch.Body"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="10dp" android:text="@string/code_instructions" />
+
+            <TextView style="@style/Nightloch.Label" android:labelFor="@id/device_name"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="20dp" android:text="@string/phone_name" />
+            <EditText android:id="@+id/device_name" style="@style/Nightloch.Input"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:importantForAutofill="no"
+                android:inputType="textCapWords|textNoSuggestions" android:imeOptions="actionNext"
+                android:maxLength="128" android:text="@string/default_phone_name" />
+
+            <TextView style="@style/Nightloch.Label" android:labelFor="@id/enrollment_code"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="14dp" android:text="@string/enrollment_code" />
+            <EditText android:id="@+id/enrollment_code" style="@style/Nightloch.Input"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:importantForAutofill="no"
+                android:inputType="textVisiblePassword|textNoSuggestions" android:imeOptions="actionDone|flagNoPersonalizedLearning"
+                android:saveEnabled="false" />
+
+            <TextView android:id="@+id/enrollment_error" style="@style/Nightloch.Error"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="10dp" android:accessibilityLiveRegion="polite" android:visibility="gone" />
+        </LinearLayout>
+
+        <LinearLayout android:id="@+id/status"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="28dp" android:orientation="vertical" android:visibility="gone">
+
+            <TextView android:id="@+id/running" style="@style/Nightloch.Heading" android:accessibilityHeading="true"
+                android:layout_width="match_parent" android:layout_height="wrap_content" />
+
+            <TextView style="@style/Nightloch.Label"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="24dp" android:text="@string/last_check_in" />
+
+            <TextView android:id="@+id/last_check_in" style="@style/Nightloch.Body"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="6dp" />
+
+            <TextView android:id="@+id/check_in_error" style="@style/Nightloch.Error"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="10dp" android:accessibilityLiveRegion="polite" android:visibility="gone" />
+        </LinearLayout>
+
+        <LinearLayout android:id="@+id/device_admin_options"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="20dp" android:orientation="vertical">
+            <TextView style="@style/Nightloch.Body"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="@string/device_admin_explainer" />
+            <Button android:id="@+id/enable_device_admin" style="?android:attr/borderlessButtonStyle"
+                android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="@string/enable_device_admin" android:textAllCaps="false" android:textColor="#136453" />
+            <LinearLayout android:id="@+id/restricted_settings_help"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:orientation="vertical">
+                <TextView style="@style/Nightloch.Body"
+                    android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:text="@string/restricted_settings_explainer" />
+                <Button android:id="@+id/restricted_settings" style="?android:attr/borderlessButtonStyle"
+                    android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:text="@string/open_app_info" android:textAllCaps="false" android:textColor="#136453" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <LinearLayout android:id="@+id/battery_options"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="20dp" android:orientation="vertical">
+            <TextView style="@style/Nightloch.Body"
+                android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/battery_explainer" />
+            <Button android:id="@+id/battery" style="?android:attr/borderlessButtonStyle"
+                android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="@string/allow_battery" android:textAllCaps="false" android:textColor="#136453" />
+        </LinearLayout>
+
+        <LinearLayout android:id="@+id/notification_options"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="12dp" android:orientation="vertical">
+            <TextView style="@style/Nightloch.Body"
+                android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/notification_explainer" />
+            <Button android:id="@+id/notifications" style="?android:attr/borderlessButtonStyle"
+                android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="@string/allow_notifications" android:textAllCaps="false" android:textColor="#136453" />
+        </LinearLayout>
+
+        <Button android:id="@+id/join" style="@style/Nightloch.Button"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="18dp" android:minHeight="52dp" android:text="@string/join" />
+    </LinearLayout>
+</ScrollView>

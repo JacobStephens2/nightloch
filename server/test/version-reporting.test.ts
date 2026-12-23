@@ -18,16 +18,23 @@ const signingKeys = {
 const START = Date.parse("2026-12-15T18:00:00Z") / 1000;
 const testEnv: Env = { ...env, OPERATOR_EMAIL: OPERATOR };
 
+function release(tag_name: string, overrides: { draft?: boolean; prerelease?: boolean; published_at?: string } = {}) {
+  const assets = [{ name: tag_name.startsWith("v") ? "Nightloch.pkg" : "Nightloch.apk", state: "uploaded" }];
+  return { tag_name, draft: false, prerelease: false, published_at: "2026-12-15T12:00:00Z", assets, ...overrides };
+}
+
 let now = START;
 let milliseconds = 0;
-let releaseTag = "v1.10.0";
+let releases = [release("v1.10.0")];
 let releaseStatus = 200;
 const sent: EmailMessage[] = [];
 const overrides = {
   clock: { now: () => new Date(now * 1000 + milliseconds) },
   mailSender: { async send(message: EmailMessage) { sent.push(message); } },
   onionooFetcher: async () => '{"relays":[]}',
-  releaseFetcher: async () => Response.json({ tag_name: releaseTag }, { status: releaseStatus }),
+  releaseFetcher: async (input: RequestInfo | URL) => String(input).endsWith("/latest")
+    ? new Response(null, { status: 404 })
+    : Response.json(releases, { status: releaseStatus }),
 };
 const worker = createWorker(overrides);
 
@@ -82,12 +89,13 @@ beforeAll(async () => {
 beforeEach(async () => {
   now = START;
   milliseconds = 0;
-  releaseTag = "v1.10.0";
+  releases = [release("v1.10.0")];
   releaseStatus = 200;
   sent.length = 0;
   await env.DB.batch([
     env.DB.prepare("DELETE FROM heartbeats"),
     env.DB.prepare("DELETE FROM latest_release"),
+    env.DB.prepare("DELETE FROM latest_phone_release"),
     env.DB.prepare("DELETE FROM mac_version_changes"),
     env.DB.prepare("DELETE FROM mac_departures"),
     env.DB.prepare("INSERT OR IGNORE INTO macs (id, account_id) VALUES ('legacy', 1)"),
@@ -162,7 +170,7 @@ it("shows Update available only for older versions on the signed-in Account's Da
   // A newly published Release changes the comparison without changing the agent.
   await heartbeat("legacy", "Alex Mac", "1.10.0");
   expect(await firstDashboard()).not.toContain("Update available");
-  releaseTag = "v1.10.1";
+  releases = [release("v1.10.1")];
   await worker.scheduled({ cron: "0 * * * *" } as ScheduledController, testEnv);
   expect(await firstDashboard()).toContain("Update available");
 
@@ -200,8 +208,8 @@ it("distinguishes last Heartbeats a year apart on the Operator support page", as
   await heartbeat("legacy", "Alex Mac", "1.1.0");
   const cookie = await signIn(OPERATOR, "/operator");
   const page = await request(SUPPORT, undefined, cookie).then(res => res.text());
-  const older = page.match(/Jamie Mac<\/td><td>(.*?)<\/td>/)?.[1];
-  const newer = page.match(/Alex Mac<\/td><td>(.*?)<\/td>/)?.[1];
+  const older = page.match(/Jamie Mac<\/td><td>Mac<\/td><td>(.*?)<\/td>/)?.[1];
+  const newer = page.match(/Alex Mac<\/td><td>Mac<\/td><td>(.*?)<\/td>/)?.[1];
   expect(older).toBeDefined();
   expect(newer).toBeDefined();
   expect(older).not.toEqual(newer);
@@ -362,7 +370,7 @@ it("retains version notices after a Mac Departure completes", async () => {
   now += 8 * 86_400;
   await worker.scheduled({ cron: "* * * * *" } as ScheduledController, testEnv);
   const html = await (await request("/dashboard", undefined, partnerCookie)).text();
-  expect(html).toContain("No Macs yet.");
+  expect(html).toContain("No Devices yet.");
   expect(html).toContain("Nightloch updated from 0.1.0 to 0.2.0");
 });
 
@@ -396,4 +404,140 @@ it.each([
   const labels = [...html.matchAll(notice)].map((match) => match[1]);
   expect(labels).toHaveLength(2);
   expect(new Set(labels).size).toBe(2);
+});
+
+async function enrollPhone() {
+  const cookie = await signIn(env.MONITORED_USER_EMAIL);
+  const codePage = await request("/dashboard/enrollment-code", {}, cookie);
+  const code = (await codePage.text()).match(/<pre>([a-f0-9]{64})<\/pre>/)![1];
+  const enrolled = await worker.fetch(new Request(ORIGIN + "/v1/enroll", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ code, kind: "phone", macName: "Pocket" }),
+  }), testEnv);
+  expect(enrolled.status).toBe(201);
+  const { macId, signingKey } = await enrolled.json<{ macId: string; signingKey: string }>();
+  return { cookie, macId, signingKey };
+}
+
+async function phoneHeartbeat({ macId, signingKey }: { macId: string; signingKey: string }, agentVersion: string) {
+  const body = JSON.stringify({
+    kind: "heartbeat", macName: "Pocket", agentVersion, uptimeSeconds: 60,
+    timestamp: new Date(now * 1000).toISOString(), monitors: {}, relayListVersion: null, activeDetections: [],
+  });
+  const checkIn = await worker.fetch(new Request(ORIGIN + "/v1/heartbeat", {
+    method: "POST", body, headers: {
+      "X-Nightloch-Mac-Id": macId, "X-Nightloch-Timestamp": String(now),
+      "X-Nightloch-Signature": await signPayload(signingKey, now, body, macId),
+    },
+  }), testEnv);
+  expect(checkIn.status).toBe(200);
+}
+
+it("keeps the Mac Release update notice scoped to Macs before the first Android Release", async () => {
+  const phone = await enrollPhone();
+  await phoneHeartbeat(phone, "1.0.0");
+  await heartbeat("legacy", "Alex Mac", "1.9.0");
+  await expect(worker.scheduled({ cron: "0 * * * *" } as ScheduledController, testEnv)).resolves.toBeUndefined();
+  const page = await request("/dashboard", undefined, phone.cookie).then((res) => res.text());
+  expect(page).toContain("Alex Mac: Update available (Nightloch 1.10.0)");
+  expect(page).not.toContain("Pocket: Update available");
+});
+
+it("compares a Phone and a Mac with only their own Releases", async () => {
+  const phone = await enrollPhone();
+  await phoneHeartbeat(phone, "1.0.0");
+  await heartbeat("legacy", "Alex Mac", "1.10.0");
+  const dashboard = () => request("/dashboard", undefined, phone.cookie).then((res) => res.text());
+  const refresh = () => worker.scheduled({ cron: "0 * * * *" } as ScheduledController, testEnv);
+
+  releases = [release("android-v2.0.0"), release("v1.10.0")];
+  await refresh();
+  const phoneUpdate = await dashboard();
+  expect(phoneUpdate).toContain("Pocket: Update available (Nightloch 2.0.0)");
+  expect(phoneUpdate).not.toContain("Alex Mac: Update available");
+
+  now += 60;
+  await phoneHeartbeat(phone, "2.0.0");
+  releases = [release("v1.10.1"), release("android-v2.0.0")];
+  await refresh();
+  const macUpdate = await dashboard();
+  expect(macUpdate).toContain("Alex Mac: Update available (Nightloch 1.10.1)");
+  expect(macUpdate).not.toContain("Pocket: Update available");
+  expect(macUpdate).toMatch(/Pocket: Nightloch updated from 1\.0\.0 to 2\.0\.0.*Dec 15, 2026, 1:01 PM EST/);
+});
+
+it("ignores drafts and prereleases for both kinds and clears missing Releases", async () => {
+  const phone = await enrollPhone();
+  await phoneHeartbeat(phone, "2.0.0");
+  await heartbeat("legacy", "Alex Mac", "1.10.0");
+  const dashboard = () => request("/dashboard", undefined, phone.cookie).then((res) => res.text());
+  const cron = { cron: "0 * * * *" } as ScheduledController;
+
+  releases = [release("v1.11.0"), release("android-v3.0.0")];
+  await worker.scheduled(cron, testEnv);
+  expect(await dashboard()).toContain("Pocket: Update available (Nightloch 3.0.0)");
+
+  releases = [
+    release("v2.0.0", { draft: true }),
+    release("v3.0.0", { prerelease: true }),
+    release("v4.0.0-rc.1"),
+    release("android-v3.0.0", { draft: true }),
+    release("android-v4.0.0", { prerelease: true }),
+    release("android-v5.0.0-rc.1"),
+    release("v1.10.0"),
+  ];
+  await worker.scheduled(cron, testEnv);
+  expect(await dashboard()).not.toContain("Update available");
+});
+
+it("follows GitHub's designated Mac Release when a newer publication exists", async () => {
+  const stable = release("v1.0.0", { published_at: "2026-12-10T12:00:00Z" });
+  const newer = release("v2.0.0", { published_at: "2026-12-11T12:00:00Z" });
+  const android = release("android-v3.0.0", { published_at: "2026-12-12T12:00:00Z" });
+  const candidate = createWorker({
+    ...overrides,
+    releaseFetcher: async (input) => Response.json(
+      new URL(String(input)).pathname.endsWith("/releases/latest") ? stable : [android, newer, stable],
+    ),
+  });
+  const cookie = await signIn(env.MONITORED_USER_EMAIL);
+  await heartbeat("legacy", "Alex Mac", "1.0.0");
+  await candidate.scheduled({ cron: "0 * * * *" } as ScheduledController, testEnv);
+  const home = await candidate.fetch(new Request("https://nightloch.com/"), testEnv);
+  const html = await home.text();
+  const dashboard = await candidate.fetch(new Request(ORIGIN + "/dashboard", {
+    headers: { Cookie: cookie },
+  }), testEnv);
+  expect.soft(html.match(/Download Nightloch [^<]+ for Mac/)?.[0]).toBe("Download Nightloch 1.0.0 for Mac");
+  expect.soft(await dashboard.text()).not.toContain("Alex Mac: Update available");
+});
+
+it("updates Phones when the Mac designation lookup fails", async () => {
+  const phone = await enrollPhone();
+  await phoneHeartbeat(phone, "1.0.0");
+  await heartbeat("legacy", "Alex Mac", "1.0.0");
+  const cron = { cron: "0 * * * *" } as ScheduledController;
+  await worker.scheduled(cron, testEnv);
+  const candidate = createWorker({
+    ...overrides,
+    releaseFetcher: async (input) => String(input).endsWith("/latest")
+      ? new Response(null, { status: 503 })
+      : Response.json([release("v1.11.0"), release("android-v2.0.0")]),
+  });
+  await expect(candidate.scheduled(cron, testEnv)).rejects.toThrow("HTTP 503");
+  const page = await request("/dashboard", undefined, phone.cookie).then((response) => response.text());
+  expect(page).toContain("Pocket: Update available (Nightloch 2.0.0)");
+  expect(page).toContain("Alex Mac: Update available (Nightloch 1.10.0)");
+});
+
+it("skips Android Releases without a published APK", async () => {
+  const phone = await enrollPhone();
+  await phoneHeartbeat(phone, "1.0.0");
+  releases = [
+    release("android-v2.0.0"),
+    { ...release("android-v9.0.0", { published_at: "2026-12-15T13:00:00Z" }), assets: [] },
+  ];
+  await worker.scheduled({ cron: "0 * * * *" } as ScheduledController, testEnv);
+  const page = await request("/dashboard", undefined, phone.cookie).then((response) => response.text());
+  expect(page).toContain("Pocket: Update available (Nightloch 2.0.0)");
 });

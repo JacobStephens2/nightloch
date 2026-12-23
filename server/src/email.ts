@@ -91,8 +91,10 @@ export function accountMailSender(
   };
 }
 
-export async function sendAlertEmail(mailSender: AccountMailSender, macName: string, text: string): Promise<void> {
-  await mailSender.notifyPartners(`Accountability check-in needed (${macName})`, text);
+export async function sendAlertEmail(
+  mailSender: AccountMailSender, macName: string, text: string, idempotencyScope?: string,
+): Promise<void> {
+  await mailSender.notifyPartners(`Accountability check-in needed (${macName})`, text, { idempotencyScope });
 }
 
 function formatEasternTime(isoTimestamp: string): string {

@@ -131,7 +131,7 @@ ${approvalAction(request, nowSec, hasAccount)}
   }).join("\n");
 
   return htmlPage("Access Requests", `<h1>Access Requests</h1>
-<p><a href="${OPERATOR_MACS_PATH}">Mac support</a></p>
+<p><a href="${OPERATOR_MACS_PATH}">Device support</a></p>
 <form action="/operator/logout" method="post"><button type="submit">Sign out</button></form>
 ${message ? `<p class="note" role="alert">${escapeHtml(message)}</p>` : ""}
 ${items || '<p class="muted">No recent Access Requests.</p>'}`, status, {
