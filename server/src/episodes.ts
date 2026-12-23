@@ -4,7 +4,7 @@ import { DEVICE_ADMIN_DISABLED, EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, 
 
 /** Episodes written on a check transition stay open until recovery. */
 type MonitorSignal = "nightloch_health" | "monitor_down";
-export const RECOVERY_SIGNALS = ["nightloch_health", "monitor_down", DEVICE_ADMIN_DISABLED] as const;
+export const RECOVERY_SIGNALS = ["nightloch_health", "monitor_down", DEVICE_ADMIN_DISABLED, "phone_monitor_down", "separate_space"] as const;
 
 export function endsOnRecovery(signal: EpisodeSignal): boolean {
   return RECOVERY_SIGNALS.some((recoverySignal) => recoverySignal === signal);

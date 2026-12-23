@@ -3,6 +3,16 @@ import { DEVICE_ADMIN_DISABLED, Env, EpisodeSignal } from "./types";
 export type Delivery = "email" | "dashboard";
 
 export const DASHBOARD_URL = "https://app.nightloch.com/dashboard";
+export const PHONE_CHECK_POLICY = {
+  everAccountable: { signal: "phone_monitor_down", delivery: "email" },
+  nightloch: { signal: "nightloch_health", delivery: "dashboard" },
+  separateSpace: { signal: "separate_space", delivery: "dashboard" },
+} as const;
+
+// The battery exemption uses nightloch_health, whose Mac delivery is configurable.
+export const PHONE_ONLY_DELIVERY = new Map<string, Delivery>(
+  [PHONE_CHECK_POLICY.everAccountable, PHONE_CHECK_POLICY.separateSpace].map(({ signal, delivery }) => [signal, delivery]),
+);
 
 /** Every signal, with how the dashboard names it. */
 export const SIGNAL_LABELS: Record<EpisodeSignal, string> = {
@@ -14,6 +24,8 @@ export const SIGNAL_LABELS: Record<EpisodeSignal, string> = {
   heartbeat_gap: "Heartbeat Gap",
   nightloch_health: "Nightloch's own checks failing",
   monitor_down: "EverAccountable or SIP stopped",
+  phone_monitor_down: "EverAccountable stopped",
+  separate_space: "Separate space",
   [DEVICE_ADMIN_DISABLED]: "Device admin turned off",
 };
 
@@ -27,10 +39,10 @@ export function dashboardOnlySignals(env: Env): string[] {
   return (env.DASHBOARD_ONLY_SIGNALS ?? "")
     .split(",")
     .map((s) => s.trim())
-    .filter((s) => s.length > 0 && s !== DEVICE_ADMIN_DISABLED)
+    .filter((s) => s.length > 0 && s !== DEVICE_ADMIN_DISABLED && !PHONE_ONLY_DELIVERY.has(s))
     .sort();
 }
 
 export function deliveryFor(env: Env, signal: EpisodeSignal): Delivery {
-  return dashboardOnlySignals(env).includes(signal) ? "dashboard" : "email";
+  return PHONE_ONLY_DELIVERY.get(signal) ?? (dashboardOnlySignals(env).includes(signal) ? "dashboard" : "email");
 }
