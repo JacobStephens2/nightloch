@@ -194,24 +194,21 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           : await unconfirmedSilence(env.DB, mac, nowSec);
 
         const writes = prepareHeartbeat(env.DB, mac, payload, receivedAtMs);
-        let heartbeatId: number;
         if (mac.kind === "phone" && !existingGap?.alert_sent_at) {
           // A Phone can resume between cron runs. Check the previous receipt and
           // write the new Heartbeat in one batch, so neither cron nor another
           // Heartbeat can hide the silence or open a second Gap for it.
-          const [, { results }, { meta }] = await env.DB.batch<OpenGap>([
+          const [, { results }] = await env.DB.batch<OpenGap>([
             prepareOpenHeartbeatGaps(env, nowSec, mac.mac_id), openGap, ...writes,
           ]);
           existingGap = results[0] ?? null;
-          heartbeatId = meta.last_row_id;
         } else {
-          const [{ meta }] = await env.DB.batch(writes);
-          heartbeatId = meta.last_row_id;
+          await env.DB.batch(writes);
         }
 
         const monitors = payload.monitors ?? {};
         if (mac.kind === "phone") {
-          await recordPhoneMonitorReadings(env.DB, nowSec, mac, heartbeatId, monitors);
+          await recordPhoneMonitorReadings(env.DB, mac);
         }
 
         await env.DB.prepare("DELETE FROM mac_uninstall_state WHERE mac_id = ?")
@@ -478,7 +475,6 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         }
       }
       await deliverHeartbeatGapAlerts(env, mailSenderFor, nowSec, "current");
-      await deliverPhoneMonitorAlerts(env.DB, nowSec, mailSenderFor);
       if (departureWork.closed_gap_alert_due && deliveryFor(env, "heartbeat_gap") === "email") {
         try {
           await deliverClosedGapAlert(env, mailSenderFor, nowSec);
@@ -523,6 +519,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           console.error("could not process Account Departure notices", err);
         }
       }
+      await deliverPhoneMonitorAlerts(env.DB, nowSec, mailSenderFor);
     },
   };
 }

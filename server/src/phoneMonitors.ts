@@ -64,9 +64,29 @@ function preparePhoneEpisodeChange(
   ).bind(phone.mac_id, phone.mac_name, check.label, isRecovery ? 1 : 0, at, nowSec)];
 }
 
-export async function recordPhoneMonitorReadings(
-  db: D1Database, nowSec: number, phone: Device, heartbeatId: number, monitors: Partial<PhoneMonitorSnapshot>,
-): Promise<void> {
+interface PendingHeartbeat {
+  id: number;
+  mac_name: string;
+  received_at: number;
+  monitors_json: string;
+}
+
+export async function recordPhoneMonitorReadings(db: D1Database, phone: Device): Promise<void> {
+  const nextHeartbeat = db.prepare(
+    `SELECT id, mac_name, received_at, monitors_json FROM heartbeats
+     WHERE mac_id = ? AND phone_monitors_pending = 1 ORDER BY id LIMIT 1`
+  ).bind(phone.mac_id);
+  // Limit how much of a backlog one request can take from the D1 call budget.
+  for (let remaining = 4; remaining > 0; remaining--) {
+    const heartbeat = await nextHeartbeat.first<PendingHeartbeat>();
+    if (!heartbeat) return;
+    await applyPhoneMonitorReadings(db, { ...phone, mac_name: heartbeat.mac_name }, heartbeat);
+  }
+}
+
+async function applyPhoneMonitorReadings(db: D1Database, phone: Device, heartbeat: PendingHeartbeat): Promise<void> {
+  const nowSec = heartbeat.received_at;
+  const monitors: Partial<PhoneMonitorSnapshot> = JSON.parse(heartbeat.monitors_json);
   const { results } = await db.prepare(
     "SELECT monitor_key, is_healthy, changed_at, pending_since FROM mac_monitor_states WHERE mac_id = ?"
   ).bind(phone.mac_id).all<CheckState & { monitor_key: string }>();
@@ -83,7 +103,9 @@ export async function recordPhoneMonitorReadings(
 
     let pendingSince = null;
     let isHealthy = reading?.healthy === true;
-    let changedAt = nowSec;
+    const recoveredAt = reading?.healthy && reading.changedAt !== undefined && previous
+      ? Math.min(nowSec, Math.max(previous.changed_at, reading.changedAt)) : nowSec;
+    let changedAt = recoveredAt;
     if (!isHealthy && check.kind === "everAccountable" && previous?.is_healthy === 1) {
       // A missing reading has no transition timestamp. Keep the start from the
       // first missing Heartbeat, or from an explicit failure it followed.
@@ -98,35 +120,31 @@ export async function recordPhoneMonitorReadings(
     const healthy = isHealthy ? 1 : 0;
     if (previous?.is_healthy === healthy && previous.pending_since === pendingSince) continue;
     const changed = previous?.is_healthy !== healthy;
-    // An overlapping request can make this Heartbeat stale before these writes run.
+    const pendingRecovery = reading?.healthy && reading.changedAt !== undefined ? previous?.pending_since : null;
+    // Only the first batch processing this Heartbeat can apply these changes.
     writes.push(db.prepare(
       `INSERT INTO mac_monitor_states (mac_id, account_id, mac_name, monitor_key, is_healthy, changed_at, pending_since)
        SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE EXISTS (SELECT 1 FROM macs WHERE id = ?1)
-         AND ?11 = (SELECT id FROM heartbeats WHERE mac_id = ?1 ORDER BY received_at DESC, id DESC LIMIT 1)
+         AND EXISTS (SELECT 1 FROM heartbeats WHERE id = ?8 AND phone_monitors_pending = 1)
        ON CONFLICT(mac_id, monitor_key) DO UPDATE
        SET mac_name = excluded.mac_name, is_healthy = excluded.is_healthy,
-           changed_at = excluded.changed_at, pending_since = excluded.pending_since
-       WHERE is_healthy IS ?8 AND changed_at IS ?9 AND pending_since IS ?10`
+           changed_at = excluded.changed_at, pending_since = excluded.pending_since`
     ).bind(
       phone.mac_id, phone.account_id, phone.mac_name, check.key, healthy,
-      changed ? nowSec : previous.changed_at, pendingSince,
-      previous?.is_healthy ?? null, previous?.changed_at ?? null, previous?.pending_since ?? null, heartbeatId
+      changed || pendingRecovery != null ? changedAt : previous.changed_at, pendingSince, heartbeat.id
     ));
     if (changed && (previous || !isHealthy)) {
       writes.push(...preparePhoneEpisodeChange(db, phone, check, isHealthy, changedAt, nowSec));
-    } else if (check.kind === "everAccountable" && reading?.healthy && reading.changedAt !== undefined &&
-        previous?.pending_since != null) {
+    } else if (pendingRecovery != null && recoveredAt - pendingRecovery >= EVERACCOUNTABLE_GRACE_SECONDS) {
       // A qualifying outage can recover before the next Heartbeat reports it.
-      const recoveredAt = Math.min(nowSec, reading.changedAt);
-      if (recoveredAt - previous.pending_since >= EVERACCOUNTABLE_GRACE_SECONDS) {
-        writes.push(
-          ...preparePhoneEpisodeChange(db, phone, check, false, previous.pending_since, nowSec),
-          ...preparePhoneEpisodeChange(db, phone, check, true, recoveredAt, nowSec)
-        );
-      }
+      writes.push(
+        ...preparePhoneEpisodeChange(db, phone, check, false, pendingRecovery, nowSec),
+        ...preparePhoneEpisodeChange(db, phone, check, true, recoveredAt, nowSec)
+      );
     }
   }
-  if (writes.length > 0) await db.batch(writes);
+  writes.push(db.prepare("UPDATE heartbeats SET phone_monitors_pending = 0 WHERE id = ?").bind(heartbeat.id));
+  await db.batch(writes);
 }
 
 interface PendingAlert {
@@ -143,7 +161,8 @@ export async function deliverPhoneMonitorAlerts(
 ): Promise<void> {
   const leasedUntil = nowSec + EMAIL_DELIVERY_LEASE_SECONDS;
   // Claim each Phone's oldest Alert first so a recovery can't overtake its outage.
-  for (let remaining = 20; remaining > 0; remaining--) {
+  // A Heartbeat can report two outage/recovery pairs. The shared minute job retries one Alert.
+  for (let remaining = phoneId === null ? 1 : 4; remaining > 0; remaining--) {
     const alert = await db.prepare(
       `UPDATE phone_monitor_alerts SET retry_at = ?1 WHERE id = (
          SELECT queued.id FROM phone_monitor_alerts queued

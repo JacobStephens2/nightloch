@@ -6,6 +6,7 @@ import phoneHeartbeat from "../../contracts/heartbeat-phone.json";
 import { signPayload } from "../src/hmac";
 import { EmailMessage, Env } from "../src/types";
 import { createWorker } from "../src/worker";
+import { meterD1 } from "./meter-d1";
 
 const ORIGIN = "https://app.nightloch.com";
 const NOW = Date.parse("2026-12-15T15:00:00Z");
@@ -80,7 +81,7 @@ function setup(deliver?: (message: EmailMessage, idempotencyKey?: string) => Pro
   function advance(seconds: number) {
     now += seconds * 1000;
   }
-  const scheduled = () => worker.scheduled({ cron: "* * * * *" } as ScheduledController, env);
+  const scheduled = (workerEnv = settings) => worker.scheduled({ cron: "* * * * *" } as ScheduledController, workerEnv);
   return { advance, checkIn, dashboard, enroll, generateCode, post, scheduled, sent, signIn };
 }
 
@@ -786,6 +787,140 @@ it("keeps Dashboard-Only Episodes when a simultaneous EverAccountable Alert fail
   expect(s.sent.map(({ text }) => text)).toEqual([
     expect.stringContaining("EverAccountable accessibility service stopped"),
   ]);
+});
+
+it("sends the weekly Report within the D1 budget with Phone Alerts queued", async () => {
+  let unavailable = true;
+  const s = setup(async ({ text }) => {
+    if (unavailable && text.startsWith("EverAccountable installation ")) {
+      throw new Error("temporary mail failure");
+    }
+  });
+  const { beat } = await enrollPhone(s);
+  let elapsed = 0;
+  const monitor = (healthy: boolean, changedAt: number) => ({
+    everAccountableInstalled: { healthy, changedAt: new Date(NOW + changedAt * 1000).toISOString() },
+  });
+  expect((await beat(monitor(true, 0))).status).toBe(200);
+  for (let i = 0; i < 10; i++) {
+    const stoppedAt = elapsed;
+    s.advance(11 * 60);
+    elapsed += 11 * 60;
+    expect((await beat(monitor(false, stoppedAt))).status).toBe(200);
+    s.advance(60);
+    elapsed += 60;
+    expect((await beat(monitor(true, elapsed))).status).toBe(200);
+  }
+  unavailable = false;
+  const reportAt = Date.parse("2026-12-21T01:00:00Z");
+  s.advance((reportAt - NOW) / 1000 - elapsed);
+  const budget = meterD1(env.DB, 50);
+  await expect(s.scheduled({ ...env, DB: budget.db })).resolves.toBeUndefined();
+  expect(s.sent.some(({ to, subject }) => to.includes(PARTNER) && subject.startsWith("Weekly Accountability Report"))).toBe(true);
+});
+
+it("reports the observed Phone recovery time when its next Heartbeat is delayed", async () => {
+  const s = setup();
+  const { beat } = await enrollPhone(s);
+  const check = (healthy: boolean, minutes: number) => beat({
+    everAccountableInstalled: { healthy, changedAt: new Date(NOW + minutes * 60_000).toISOString() },
+  });
+  expect((await check(true, 0)).status).toBe(200);
+  s.advance(12 * 60);
+  expect((await check(false, 1)).status).toBe(200);
+  s.sent.length = 0;
+  s.advance(4 * 60);
+  expect((await check(true, 13)).status).toBe(200);
+  expect(s.sent.map(({ text }) => text)).toEqual([
+    `EverAccountable installation recovered on Pocket at ${new Date(NOW + 13 * 60_000).toISOString()}.`,
+  ]);
+});
+
+it("reports an 11-minute outage when its failure and recovery Heartbeats overlap", async () => {
+  let reachedRead!: () => void;
+  let resumeRead!: () => void;
+  const readingStarted = new Promise<void>((resolve) => { reachedRead = resolve; });
+  const readingReleased = new Promise<void>((resolve) => { resumeRead = resolve; });
+  let pauseNextMonitorRead = false;
+  const db = {
+    batch: env.DB.batch.bind(env.DB),
+    prepare(sql: string) {
+      const statement = env.DB.prepare(sql);
+      if (!pauseNextMonitorRead || !sql.includes("SELECT monitor_key, is_healthy, changed_at, pending_since")) {
+        return statement;
+      }
+
+      pauseNextMonitorRead = false;
+      return {
+        bind(...values: unknown[]) {
+          const bound = statement.bind(...values);
+          return {
+            async all<T>() {
+              const result = await bound.all<T>();
+              reachedRead();
+              await readingReleased;
+              return result;
+            },
+          };
+        },
+      } as unknown as D1PreparedStatement;
+    },
+  } as D1Database;
+  const s = setup(undefined, { ...env, DB: db });
+  const { owner, beat } = await enrollPhone(s);
+  const reading = (healthy: boolean, changedMinute: number) => ({
+    everAccountableAccessibilityEnabled: {
+      healthy,
+      changedAt: new Date(NOW + changedMinute * 60_000).toISOString(),
+    },
+  });
+
+  expect((await beat(reading(true, 0))).status).toBe(200);
+  s.sent.length = 0;
+  pauseNextMonitorRead = true;
+  s.advance(11 * 60 + 30);
+  const failed = beat(reading(false, 1));
+  await readingStarted;
+  try {
+    s.advance(90);
+    expect((await beat(reading(true, 12))).status).toBe(200);
+  } finally {
+    resumeRead();
+    expect((await failed).status).toBe(200);
+  }
+
+  expect.soft(s.sent.map(({ text }) => text)).toEqual([
+    expect.stringContaining("EverAccountable accessibility service stopped"),
+    expect.stringContaining("EverAccountable accessibility service recovered"),
+  ]);
+  expect(await (await s.dashboard(owner)).text()).toContain(
+    "<td>EverAccountable accessibility service</td>"
+  );
+});
+
+it("uses the Phone's recovery time in the Alert and the Episode", async () => {
+  const s = setup();
+  const { owner, beat } = await enrollPhone(s);
+  const reading = (healthy: boolean, changedMinute: number) => ({
+    everAccountableAccessibilityEnabled: {
+      healthy,
+      changedAt: new Date(NOW + changedMinute * 60_000).toISOString(),
+    },
+  });
+
+  expect((await beat(reading(true, 0))).status).toBe(200);
+  s.sent.length = 0;
+  s.advance(12 * 60);
+  expect((await beat(reading(false, 1))).status).toBe(200);
+  s.advance(3 * 60);
+  expect((await beat(reading(true, 13))).status).toBe(200);
+
+  expect.soft(s.sent.at(-1)?.text).toContain(
+    `recovered on Pocket at ${new Date(NOW + 13 * 60_000).toISOString()}`
+  );
+  expect(await (await s.dashboard(owner)).text()).toMatch(
+    /10:13 AM EST \(12m\)<\/td>[\s\S]*?<td>EverAccountable accessibility service<\/td>/
+  );
 });
 
 it("records 31 minutes of Phone silence when the Heartbeat arrives before the minute job", async () => {
