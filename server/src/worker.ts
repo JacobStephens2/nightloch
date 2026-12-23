@@ -23,6 +23,7 @@ import { Interval } from "./intervals";
 import { authenticateDevice, DEVICE_KIND_LABEL, Device } from "./macs";
 import { defaultOnionooFetcher, getRelayStateForAgent, refreshTorRelays } from "./onionoo";
 import { refreshLatestRelease, RELEASE_REFRESH_CRON } from "./releases";
+import { deliverWatchedAppAlerts } from "./watchedApps";
 import { prepareCoverage, REPORT_HISTORY_DAYS, rollupAndPrune, sendWeeklyReports } from "./report";
 import {
   Clock,
@@ -176,7 +177,8 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       }
       if (url.pathname === "/v1/app-change") {
         if (auth.kind !== "phone") return jsonResponse({ error: "Only Phones can send App Changes" }, 403);
-        return await recordAppChange(env.DB, auth.mac_id, auth.account_id, body, nowSec, auth.signedAtSec)
+        return await recordAppChange(env, auth.mac_id, auth.account_id, body, nowSec, auth.signedAtSec,
+          (accountId) => getMailSender(env, accountId))
           ? jsonResponse({ ok: true })
           : jsonResponse({ error: "Invalid App Change payload" }, 400);
       }
@@ -455,6 +457,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
 
       // 2. Close episodes silent for > 30 minutes
       await closeStaleEpisodes(env.DB, nowSec);
+      await deliverWatchedAppAlerts(env.DB, mailSenderFor, nowSec);
 
       // 3. Check Heartbeat Gaps, and check for due Departures in the same D1 call.
       const hourly = nowDate.getUTCMinutes() === 0;

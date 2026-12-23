@@ -28,6 +28,7 @@ const CONVERSATION_SIGNALS: EpisodeSignal[] = [
   "tor_relay_connection",
   "monitor_down",
   "heartbeat_gap",
+  "watched_app_install",
 ];
 /** The same rule in SQL. A gap the Mac explained as offline time isn't one. Bind CONVERSATION_SIGNALS. */
 const NEEDS_CONVERSATION_SQL = `(explained = 0 AND signal IN (${CONVERSATION_SIGNALS.map(() => "?").join(", ")}))`;
@@ -49,6 +50,9 @@ interface EpisodeRow {
   explained: number;
   talked_at: number | null;
   talked_by: string | null;
+  app_change_id: string | null;
+  app_removed_at_ms: number | null;
+  app_removal_time_exact: number | null;
 }
 
 interface MacRow {
@@ -155,6 +159,7 @@ async function renderAppChanges(
 /** "Dec 11, 11:34 AM – 12:25 PM EST (50m)", or a single time for one sighting. */
 function formatWhen(e: EpisodeRow, nowSec: number): string {
   if (e.ended_at === null) {
+    if (e.app_change_id !== null) return escapeHtml(formatEasternDateTime(e.started_at));
     const status = endsOnRecovery(e.signal)
       ? `<span class="bad">Ongoing</span>`
       : `<span class="muted">${escapeHtml(formatSightingStatus(e, nowSec))}</span>`;
@@ -173,14 +178,16 @@ function signalLabel(signal: string): string {
 }
 
 function deliveryNote(env: Env): string {
-  const dashboardOnly = dashboardOnlySignals(env);
-  if (dashboardOnly.length === 0) return "";
+  const dashboardOnly = dashboardOnlySignals(env).filter((s) => s !== "watched_app_install");
   const stillEmailed = (Object.keys(SIGNAL_LABELS) as EpisodeSignal[])
-    .filter((s) => !dashboardOnly.includes(s))
+    .filter((s) => s !== "watched_app_install" && !dashboardOnly.includes(s))
     .map(signalLabel);
-  const emailed = [...stillEmailed, "uninstalls", "config changes"];
+  const emailed = [...stillEmailed, "Watched App installs", "uninstalls", "config changes"];
+  const tuned = dashboardOnly.length
+    ? `<br>Shown only here while being tuned: ${escapeHtml(dashboardOnly.map(signalLabel).join("; "))}.`
+    : "";
   return `<h2>What gets emailed</h2>
-<p>Emailed: ${escapeHtml(emailed.join("; "))}.<br>Shown only here while being tuned: ${escapeHtml(dashboardOnly.map(signalLabel).join("; "))}.</p>`;
+<p>Emailed: ${escapeHtml(emailed.join("; "))}.${tuned}</p>`;
 }
 
 function parseMonitors(json: string): Partial<MonitorSnapshot> {
@@ -222,11 +229,14 @@ async function markTalked(request: Request, env: Env, viewer: DashboardViewer, n
   const form = await request.formData();
   const undo = form.get("undo") === "1";
   await env.DB.prepare(
-    `UPDATE episodes SET talked_at = ?, talked_by = ?
-     WHERE account_id = ? AND id = ? AND ended_at IS NOT NULL AND false_alarm IS NULL AND talked_at IS ${undo ? "NOT NULL" : "NULL"}
+    `UPDATE episodes SET talked_at = ?, talked_by = ?, ended_at = COALESCE(ended_at, started_at + ?)
+     WHERE account_id = ? AND id = ?
+       AND (ended_at IS NOT NULL OR (app_change_id IS NOT NULL AND started_at <= ?))
+       AND false_alarm IS NULL AND talked_at IS ${undo ? "NOT NULL" : "NULL"}
        AND ${NEEDS_CONVERSATION_SQL}`
   )
-    .bind(undo ? null : nowSec, undo ? null : partnerName, accountId, Number(form.get("id")), ...CONVERSATION_SIGNALS)
+    .bind(undo ? null : nowSec, undo ? null : partnerName, EPISODE_CLOSE_THRESHOLD_SECONDS, accountId,
+      Number(form.get("id")), nowSec - EPISODE_CLOSE_THRESHOLD_SECONDS, ...CONVERSATION_SIGNALS)
     .run();
   return redirect(dashboard);
 }
@@ -253,12 +263,19 @@ function talkedCell(e: EpisodeRow, viewer: DashboardViewer, nowSec: number): str
 
 type MacLabel = (mac: Pick<EpisodeRow, "mac_id" | "mac_name">) => string;
 
+function episodeDetail(e: EpisodeRow): string {
+  if (e.app_change_id === null) return escapeHtml(e.detail ?? "");
+  if (e.app_removed_at_ms === null) return "Still installed";
+  const when = renderEasternTime(e.app_removed_at_ms);
+  return e.app_removal_time_exact ? `Removed ${when}` : `Removal found ${when} · Exact time unknown`;
+}
+
 function renderEpisodes(episodes: EpisodeRow[], macLabel: MacLabel | undefined, nowSec: number, lastCell?: (e: EpisodeRow) => string): string {
   const rows = episodes
     .map(
       (e) => `<tr>
 <td>${formatWhen(e, nowSec)}</td>
-<td>${escapeHtml(e.explained ? "Offline Gap" : signalLabel(e.signal))}<br><span class="muted">${escapeHtml(e.detail ?? "")}</span></td>
+<td>${escapeHtml(e.explained ? "Offline Gap" : signalLabel(e.signal))}<br><span class="muted">${episodeDetail(e)}</span></td>
 <td>${escapeHtml(e.subject)}</td>${macLabel ? `\n<td>${escapeHtml(macLabel(e))}</td>` : ""}
 <td><span class="tag">${e.delivery === "dashboard" ? "Dashboard only" : "Emailed"}</span></td>${lastCell ? `\n<td>${lastCell(e)}</td>` : ""}
 </tr>`
@@ -460,15 +477,20 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
 
   // The order decides what the limit drops: false alarms first, Tor and outages last.
   const { results: episodes } = await env.DB.prepare(
-    `SELECT id, mac_id, mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery, false_alarm, explained, talked_at, talked_by
-     FROM episodes
-     WHERE account_id = ? AND (started_at >= ? OR ended_at IS NULL OR ended_at >= ?)
+    `SELECT e.id, e.mac_id, e.mac_name, e.signal, e.subject, e.detail, e.started_at, e.last_seen_at,
+            COALESCE(e.ended_at, CASE WHEN e.app_change_id IS NOT NULL AND e.started_at <= ? THEN e.started_at + ? END) AS ended_at,
+            e.delivery, e.false_alarm, e.explained, e.talked_at, e.talked_by, e.app_change_id,
+            removal.seen_at_ms AS app_removed_at_ms, removal.time_exact AS app_removal_time_exact
+     FROM episodes e LEFT JOIN app_changes removal
+       ON removal.phone_id = e.mac_id AND removal.change_id = e.app_removal_id
+     WHERE e.account_id = ? AND (e.started_at >= ? OR e.ended_at IS NULL OR e.ended_at >= ?)
      ORDER BY false_alarm IS NOT NULL,
               NOT ${NEEDS_CONVERSATION_SQL},
               started_at DESC
      LIMIT ${EPISODE_LIMIT}`
   )
-    .bind(accountId, nowSec - EPISODE_WINDOW_DAYS * 86_400, nowSec - EPISODE_WINDOW_DAYS * 86_400, ...CONVERSATION_SIGNALS)
+    .bind(nowSec - EPISODE_CLOSE_THRESHOLD_SECONDS, EPISODE_CLOSE_THRESHOLD_SECONDS, accountId,
+      nowSec - EPISODE_WINDOW_DAYS * 86_400, nowSec - EPISODE_WINDOW_DAYS * 86_400, ...CONVERSATION_SIGNALS)
     .all<EpisodeRow>();
 
   const coverage = await coverageBetween(env.DB, accountId, nowSec - COVERAGE_WINDOW_DAYS * 86_400, nowSec);
@@ -484,7 +506,7 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
   const falseAlarms = episodes.filter((e) => e.false_alarm !== null);
   const showMac = new Set([...macs, ...episodes].map((r) => r.mac_id)).size > 1;
   const macLabel: MacLabel = ({ mac_id, mac_name }) => macLabels.get(mac_id) ?? mac_name;
-  const episodeMacLabel = showMac ? macLabel : undefined;
+  const episodeMacLabel = showMac || episodes.some((e) => e.app_change_id !== null) ? macLabel : undefined;
 
   const problems = [
     ...uninstalls.map((u) => `Nightloch was uninstalled from ${u.mac_name} on ${formatEasternDateTime(u.uninstalled_at)}`),
@@ -502,7 +524,7 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
       );
     }),
     ...open
-      .filter((e) => e.ended_at === null && !endsOnRecovery(e.signal) && nowSec <= sightingDeadline(e))
+      .filter((e) => e.ended_at === null && e.app_change_id === null && !endsOnRecovery(e.signal) && nowSec <= sightingDeadline(e))
       .map((e) => `${signalLabel(e.signal)}: ${e.subject}, last seen ${formatEasternDateTime(e.last_seen_at)}`),
   ];
   const past = conversation.filter((e) => e.ended_at !== null).length;

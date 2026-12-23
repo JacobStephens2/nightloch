@@ -4,7 +4,7 @@ import install from "../../contracts/app-change-install.json";
 import packageOnlyRemoval from "../../contracts/app-change-remove-package-only.json";
 import removal from "../../contracts/app-change-remove.json";
 import { signPayload } from "../src/hmac";
-import { EmailMessage } from "../src/types";
+import { EmailMessage, Env } from "../src/types";
 import { createWorker } from "../src/worker";
 
 const ORIGIN = "https://app.nightloch.com";
@@ -16,13 +16,13 @@ const DASHBOARD = "/accounts/2/dashboard";
 const PHONE_ID = "pocket-phone";
 const PHONE_KEY = "pocket-signing-key";
 
-function setup() {
+function setup(overrides: Partial<Env> = {}, beforeSend?: (message: EmailMessage) => void) {
   let now = NOW;
   const sent: EmailMessage[] = [];
-  const settings = { ...env, OPERATOR_EMAIL: OPERATOR };
+  const settings = { ...env, OPERATOR_EMAIL: OPERATOR, ...overrides };
   const worker = createWorker({
     clock: { now: () => new Date(now * 1000) },
-    mailSender: { async send(message) { sent.push(message); } },
+    mailSender: { async send(message) { beforeSend?.(message); sent.push(message); } },
     onionooFetcher: async () => '{"relays":[]}',
   });
   function request(path: string, init?: RequestInit) {
@@ -56,7 +56,8 @@ function setup() {
   }
   const dashboard = (cookie: string, path = DASHBOARD) => request(path, { headers: { Cookie: cookie } });
   const advance = (seconds: number) => { now += seconds; };
-  const scheduled = () => worker.scheduled({ cron: "* * * * *" } as ScheduledController, settings);
+  const scheduled = (changes: Partial<Env> = {}) =>
+    worker.scheduled({ cron: "* * * * *" } as ScheduledController, { ...settings, ...changes });
   return { advance, checkIn, dashboard, post, request, scheduled, sent, signIn };
 }
 
@@ -80,6 +81,175 @@ beforeEach(async () => {
 function appChanges(page: string): string {
   return page.match(/<h2[^>]*>App Changes<\/h2>([\s\S]*?)<\/section>/)?.[1] ?? "";
 }
+
+function browserInstall(changeId: string, time: string) {
+  return {
+    ...install, changeId, seenAt: `2026-12-15T${time}Z`,
+    app: { ...install.app, displayName: "Example Browser", opensWebLinks: true },
+  };
+}
+
+function appRemoval(changeId: string, seenAt: string) {
+  return { ...removal, changeId, seenAt };
+}
+
+function watchedRows(page: string): string[] {
+  return [...page.matchAll(/<tr>[\s\S]*?<\/tr>/g)].map(([row]) => row)
+    .filter((row) => row.includes("Watched App installed"));
+}
+
+it("immediately emails Partners with the app, Phone and install time when an app opens web links", async () => {
+  const { checkIn, dashboard, sent, signIn } = setup({ DASHBOARD_ONLY_SIGNALS: "watched_app_install" });
+  const partner = await signIn(PARTNER);
+  expect((await checkIn(browserInstall("browser", "15:10:00"))).status).toBe(200);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toMatchObject({ to: [PARTNER], cc: [OWNER] });
+  expect(sent[0].text).toMatch(/Example Browser.*10:10 AM EST.*Pocket/);
+  const page = await (await dashboard(partner)).text();
+  expect(page).toMatch(/Needs a conversation[\s\S]*Watched App installed[\s\S]*Example Browser[\s\S]*<h2[^>]*>App Changes/);
+  expect(page).toMatch(/What gets emailed<\/h2>\s*<p>Emailed:[^<]*Watched App installs/);
+});
+
+it("gives each reinstall its own Episode and email and closes only the removed install", async () => {
+  const { advance, checkIn, dashboard, sent, signIn } = setup();
+  const partner = await signIn(PARTNER);
+  advance(92 * 60);
+  expect((await checkIn(browserInstall("first", "16:42:00"))).status).toBe(200);
+  advance(2 * 60);
+  expect((await checkIn(appRemoval("removed", "2026-12-15T16:44:00Z"))).status).toBe(200);
+  expect(sent).toHaveLength(1);
+  advance(6 * 60);
+  expect((await checkIn(browserInstall("second", "16:50:00"))).status).toBe(200);
+  expect(sent).toHaveLength(2);
+
+  const [second, first] = watchedRows(await (await dashboard(partner)).text());
+  expect(first).toMatch(/11:42 AM.*11:44 AM EST \(2m\)/);
+  expect(first).toContain("We talked about this");
+  expect(second).toMatch(/11:50 AM EST[\s\S]*Still installed/);
+  expect(second).not.toContain("We talked about this");
+});
+
+it("lets a Partner mark a kept app at 30 minutes and adds a later removal without reopening it", async () => {
+  const { advance, checkIn, dashboard, post, scheduled, sent, signIn } = setup();
+  const partner = await signIn(PARTNER);
+  expect((await checkIn(browserInstall("kept", "15:10:00"))).status).toBe(200);
+  advance(1799);
+  let [row] = watchedRows(await (await dashboard(partner)).text());
+  expect(row).not.toContain("We talked about this");
+  advance(1);
+  [row] = watchedRows(await (await dashboard(partner)).text());
+  expect(row).toMatch(/10:10 AM.*10:40 AM EST \(30m\)/);
+  expect(row).toContain("Still installed");
+  const id = row.match(/name="id" value="(\d+)"/)?.[1];
+  expect(id).toBeDefined();
+  expect((await post(`${DASHBOARD}/talked`, { id: id! }, partner)).status).toBe(303);
+
+  advance(2 * 86_400);
+  await scheduled();
+  expect((await checkIn(appRemoval("after-talk", "2026-12-17T15:40:00Z"))).status).toBe(200);
+  const page = await (await dashboard(partner)).text();
+  expect(page).toMatch(/Nothing waiting\.[\s\S]*Talked about/);
+  [row] = watchedRows(page);
+  expect(row).toMatch(/10:40 AM EST \(30m\)[\s\S]*Removed[\s\S]*Dec 17, 2026, 10:40 AM EST/);
+  expect(row).toContain("Move back");
+  expect(row).not.toContain("Still installed");
+  expect(sent).toHaveLength(1);
+});
+
+it("matches an out-of-order removal to the preceding install and only emails each install once", async () => {
+  const { advance, checkIn, dashboard, sent, signIn } = setup();
+  const partner = await signIn(PARTNER);
+  advance(3 * 3600);
+  expect((await checkIn(appRemoval("backlog-remove", "2026-12-15T16:44:00Z"))).status).toBe(200);
+  expect((await checkIn(browserInstall("backlog-reinstall", "16:50:00"))).status).toBe(200);
+  const lateInstall = browserInstall("backlog-install", "16:42:00");
+  const retries = await Promise.all([checkIn(lateInstall), checkIn(lateInstall)]);
+  expect(retries.map((response) => response.status)).toEqual([200, 200]);
+  expect(sent).toHaveLength(2);
+  expect(sent[1].text).toMatch(/11:42 AM EST[\s\S]*Reported late/);
+
+  const [second, first] = watchedRows(await (await dashboard(partner)).text());
+  expect(first).toMatch(/11:42 AM.*11:44 AM EST \(2m\)/);
+  expect(second).toMatch(/11:50 AM.*12:20 PM EST \(30m\)[\s\S]*Still installed/);
+});
+
+it("retries a failed Alert without opening another Episode or emailing after success", async () => {
+  let fail = true;
+  const { advance, checkIn, dashboard, scheduled, sent, signIn } = setup({}, (message) => {
+    if (fail && message.text.startsWith("Watched App ")) {
+      fail = false;
+      throw new Error("Simulated mail transport failure");
+    }
+  });
+  const partner = await signIn(PARTNER);
+  const browser = browserInstall("retry-alert", "15:10:00");
+  expect((await checkIn(browser)).status).toBe(200);
+  expect(sent).toHaveLength(0);
+  expect(watchedRows(await (await dashboard(partner)).text())).toHaveLength(1);
+  advance(60);
+  await Promise.all([scheduled(), scheduled(), checkIn(browser)]);
+  expect(sent).toHaveLength(1);
+  advance(5 * 60);
+  await scheduled();
+  expect(sent).toHaveLength(1);
+  expect(watchedRows(await (await dashboard(partner)).text())).toHaveLength(1);
+});
+
+it("emails for every default named package including a package-only discovery, and only shows other VPNs and stores", async () => {
+  const { checkIn, dashboard, sent, signIn } = setup();
+  const partner = await signIn(PARTNER);
+  const namedPackages = [
+    "org.torproject.torbrowser", "org.torproject.torbrowser_alpha", "org.torproject.android",
+    "org.torproject.android.nightly", "org.torproject.vpn",
+  ];
+  for (const packageName of namedPackages) {
+    expect((await checkIn({
+      ...install, changeId: packageName.replaceAll(".", "_"), timeExact: false, app: { packageName },
+    })).status).toBe(200);
+  }
+  expect(sent).toHaveLength(5);
+  for (const [i, packageName] of namedPackages.entries()) {
+    expect(sent[i].text).toContain(packageName);
+    expect(sent[i].text).toContain("The exact install time is unknown.");
+  }
+  expect((await checkIn({
+    ...packageOnlyRemoval, changeId: "gone", app: { packageName: "org.torproject.android" },
+  })).status).toBe(200);
+  for (const [packageName, displayName] of [["example.vpn", "Example VPN"], ["example.store", "Example Store"]]) {
+    expect((await checkIn({ ...install, changeId: displayName.replaceAll(" ", "-"),
+      app: { ...install.app, packageName, displayName },
+    })).status).toBe(200);
+  }
+  expect(sent).toHaveLength(5);
+  const page = await (await dashboard(partner)).text();
+  const changes = appChanges(page);
+  expect(changes).toContain("Example Store");
+  expect(changes).toContain("Example VPN");
+  const rows = watchedRows(page);
+  expect(rows).toHaveLength(5);
+  const gone = rows.find((row) => row.includes(">org.torproject.android<"));
+  expect(gone).toMatch(/Removal found[\s\S]*Exact time unknown/);
+});
+
+it("config changes email the old and new named lists and new installs use the new list", async () => {
+  const { checkIn, scheduled, sent } = setup({ WATCHED_APP_PACKAGES: "example.old" });
+  await scheduled();
+  await scheduled({ WATCHED_APP_PACKAGES: "example.new, example.added" });
+  await scheduled({ WATCHED_APP_PACKAGES: " example.added,example.new,example.new" });
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toMatchObject({ to: [PARTNER], cc: [OWNER] });
+  expect(sent[0].text).toContain("Watched App packages changed:\n  old: example.old\n  new: example.added, example.new");
+  const prior = { ...install, changeId: "already-reported", app: { ...install.app, packageName: "example.new" } };
+  expect((await checkIn(prior)).status).toBe(200);
+  expect(sent).toHaveLength(1);
+  const changed = setup({ WATCHED_APP_PACKAGES: "example.new,example.added" });
+  expect((await changed.checkIn(prior)).status).toBe(200);
+  expect(changed.sent).toHaveLength(0);
+  for (const [changeId, packageName] of [["old-package", "example.old"], ["new-package", "example.new"]]) {
+    expect((await changed.checkIn({ ...install, changeId, app: { ...install.app, packageName } })).status).toBe(200);
+  }
+  expect(changed.sent).toHaveLength(1);
+});
 
 it("shows installs and removals below what needs a conversation for the Account's Partner and Monitored User", async () => {
   const { checkIn, dashboard, request, sent, signIn } = setup();

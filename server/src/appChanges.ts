@@ -1,4 +1,6 @@
-import { HMAC_MAX_SKEW_SECONDS } from "./types";
+import { MailSenderForAccount } from "./email";
+import { Env, HMAC_MAX_SKEW_SECONDS } from "./types";
+import { deliverWatchedAppAlerts, prepareWatchedAppInstall, reconcileWatchedAppRemoval, watchedAppPackages } from "./watchedApps";
 
 export const APP_CHANGE_RETENTION_DAYS = 365;
 const APP_CHANGE_LATE_MS = 60_000;
@@ -48,7 +50,8 @@ function observationTimeMs(value: unknown): number | null {
 }
 
 export async function recordAppChange(
-  db: D1Database, phoneId: string, accountId: number, payload: unknown, nowSec: number, signedAtSec: number
+  env: Env, phoneId: string, accountId: number, payload: unknown, nowSec: number, signedAtSec: number,
+  mailSenderFor: MailSenderForAccount
 ): Promise<boolean> {
   const message = asObject(payload);
   if (message?.kind !== "app-change") return false;
@@ -76,7 +79,8 @@ export async function recordAppChange(
   const reportedLate = signedAtSec * 1000 - seenMs > APP_CHANGE_LATE_MS;
 
   // Check the enrollment again in the write. A Departure can complete after authentication.
-  await db.prepare(
+  const { DB: db } = env;
+  const insert = db.prepare(
     `INSERT INTO app_changes (account_id, phone_id, phone_name, change_id, action, package_name, display_name,
                               opens_web_links, install_source, signing_certificate_fingerprint, seen_at_ms, time_exact, reported_late)
      SELECT account_id, id, COALESCE(last_heartbeat_mac_name, name, 'Unnamed Phone'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
@@ -86,7 +90,15 @@ export async function recordAppChange(
     changeId, action, packageName, appText(displayName, 128), opensWebLinks == null ? null : Number(opensWebLinks),
     appText(installSource, 255), appText(signingCertificateFingerprint, 255), seenMs, Number(timeExact), Number(reportedLate),
     phoneId, accountId,
-  ).run();
+  );
+  const watchedInstall = action === "install" && (opensWebLinks || watchedAppPackages(env).includes(packageName));
+  const [, opened] = await db.batch<{ id: number }>([
+    insert,
+    ...(watchedInstall ? [prepareWatchedAppInstall(db, phoneId, changeId, nowSec)] : []),
+    reconcileWatchedAppRemoval(db, phoneId, accountId, changeId, nowSec),
+  ]);
+  const episode = watchedInstall ? opened.results[0] : undefined;
+  if (episode) await deliverWatchedAppAlerts(db, mailSenderFor, nowSec, episode.id);
   return true;
 }
 
