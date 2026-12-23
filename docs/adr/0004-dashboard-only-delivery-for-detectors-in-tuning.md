@@ -56,3 +56,7 @@ An entry stayed under "Needs a conversation" for 14 days even after the conversa
 **The Monitored User can't set the mark.** They see that the entry is waiting for a Partner, and the server refuses the request from their session, even if their address is also registered as a Partner. A button they could press would clear a real Episode with no conversation behind it.
 
 This stops dismissal through the Dashboard only. The Monitored User runs the server and could still edit the database directly.
+
+## Amendment, 2026-12-22: delivery for Phone checks
+
+Phone EverAccountable outages that pass the ten-minute grace period always email. Separate-space detections and loss of a Phone's battery exemption use Dashboard-Only Delivery. The Dashboard explains these rules. The server ignores Phone EverAccountable and separate-space entries in `DASHBOARD_ONLY_SIGNALS`. The `nightloch_health` setting controls Mac health checks.

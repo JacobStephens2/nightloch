@@ -5,7 +5,18 @@
   "timestamp": "2026-12-15T15:00:00Z",
   "uptimeSeconds": 3600,
   "deviceAdminEnabled": true,
-  "monitors": {},
+  "monitors": {
+    "everAccountableInstalled": {
+      "healthy": true,
+      "changedAt": "2026-12-14T18:30:00Z"
+    },
+    "everAccountableAccessibilityEnabled": {
+      "healthy": true,
+      "changedAt": "2026-12-14T18:35:00Z"
+    },
+    "nightlochBatteryExempt": true,
+    "separateSpacePresent": false
+  },
   "relayListVersion": null,
   "activeDetections": []
 }

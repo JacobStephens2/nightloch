@@ -24,6 +24,7 @@ import { Interval } from "./intervals";
 import { authenticateDevice, DEVICE_KIND_LABEL, Device } from "./macs";
 import { defaultOnionooFetcher, getRelayStateForAgent, refreshTorRelays } from "./onionoo";
 import { parsePhoneGapHistory } from "./phoneGaps";
+import { deliverPhoneMonitorAlerts, recordPhoneMonitorReadings } from "./phoneMonitors";
 import { refreshLatestRelease, RELEASE_REFRESH_CRON } from "./releases";
 import { REPORT_HISTORY_DAYS, rollupAndPrune, sendWeeklyReports } from "./report";
 import {
@@ -245,6 +246,11 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           await env.DB.batch(writes);
         }
 
+        const monitors = payload.monitors ?? {};
+        if (mac.kind === "phone") {
+          await recordPhoneMonitorReadings(env.DB, mac);
+        }
+
         await env.DB.prepare("DELETE FROM mac_uninstall_state WHERE mac_id = ?")
           .bind(mac.mac_id)
           .run();
@@ -300,12 +306,10 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           );
         }
 
-        const transitions = mac.kind === "phone" ? [] : await processMonitorTransitions(
-          env.DB,
-          nowSec,
-          mac,
-          payload.monitors
-        );
+        if (mac.kind === "phone") {
+          await deliverPhoneMonitorAlerts(env.DB, nowSec, () => mailSender, mac.mac_id);
+        }
+        const transitions = mac.kind === "mac" ? await processMonitorTransitions(env.DB, nowSec, mac, monitors) : [];
         for (const t of transitions) {
           const signal = isNightlochHealth(t.monitorKey) ? "nightloch_health" : "monitor_down";
           // EverAccountable and SIP always email (ADR 0004).
@@ -582,6 +586,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           console.error("could not process Account Departure notices", err);
         }
       }
+      await deliverPhoneMonitorAlerts(env.DB, nowSec, mailSenderFor);
     },
   };
 }

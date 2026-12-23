@@ -163,9 +163,9 @@ it.each([
   expect((await checkIn(heartbeat, START)).status).toBe(200);
   expect((await checkIn({ ...offlineHeartbeat, gapHistory }, START + 3 * HOUR)).status).toBe(200);
   const page = await dashboard();
-  expect(page).toContain("Heartbeats stopped");
+  expect(page).toContain('Heartbeat Gap<br><span class="muted">Heartbeats stopped</span>');
   expect(page).toContain("Unexplained 3.0h");
-  expect(page).not.toContain("Other detections");
+  expect(page).not.toContain("Offline Gap");
 });
 
 it("keeps the Gap open until a valid resuming Heartbeat arrives", async () => {

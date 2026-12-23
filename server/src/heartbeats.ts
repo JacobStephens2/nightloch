@@ -40,11 +40,14 @@ export function prepareHeartbeat(
 ): D1PreparedStatement[] {
   const nowSec = Math.floor(receivedAtMs / 1000);
   const version = typeof payload.agentVersion === "string" && valid(payload.agentVersion) ? payload.agentVersion : null;
+  const observedMs = typeof payload.timestamp === "string" ? Date.parse(payload.timestamp) : NaN;
+  const observedAt = Number.isFinite(observedMs) ? Math.min(nowSec, Math.floor(observedMs / 1000)) : nowSec;
   return [
     db.prepare(
       `INSERT INTO heartbeats
-       (mac_id, account_id, mac_name, serial, uptime_seconds, received_at, received_at_ms, monitors_json, relay_list_version, active_detections_json, agent_version, device_kind)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       (mac_id, account_id, mac_name, serial, uptime_seconds, received_at, received_at_ms, monitors_json, relay_list_version,
+        active_detections_json, agent_version, device_kind, phone_monitors_pending, phone_monitors_observed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).bind(
       mac.mac_id,
       mac.account_id,
@@ -53,11 +56,13 @@ export function prepareHeartbeat(
       payload.uptimeSeconds,
       nowSec,
       receivedAtMs,
-      JSON.stringify(payload.monitors),
+      JSON.stringify(payload.monitors ?? {}),
       payload.relayListVersion ?? null,
       JSON.stringify(payload.activeDetections ?? []),
       version,
-      mac.kind
+      mac.kind,
+      mac.kind === "phone" ? 1 : 0,
+      mac.kind === "phone" ? observedAt : null,
     ),
     db.prepare(
       `WITH incoming AS (
