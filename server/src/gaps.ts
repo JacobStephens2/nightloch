@@ -3,6 +3,7 @@ import { AccountMailSender, EMAIL_DELIVERY_LEASE_SECONDS, MailSenderForAccount, 
 import { LATEST_HEARTBEATS_CTE } from "./heartbeats";
 import { clip, Interval, subtract, totalSeconds } from "./intervals";
 import { DEVICE_KIND_LABEL, Device, DeviceKind } from "./macs";
+import { PhoneGapEvidence } from "./phoneGaps";
 import { prepareCoverage } from "./report";
 import { Env, HEARTBEAT_GAP_THRESHOLD_SECONDS, OfflinePayload, PHONE_HEARTBEAT_GAP_THRESHOLD_SECONDS, PowerEvent } from "./types";
 
@@ -13,7 +14,7 @@ export function heartbeatGapThreshold(kind: DeviceKind): number {
 export type GapExplanation =
   | { kind: "sleep" }
   | { kind: "offline"; detail: string; offline: Interval[]; asleep: Interval[] }
-  | { kind: "unexplained" };
+  | { kind: "unexplained"; detail?: string };
 
 function sleepIntervals(events: PowerEvent[]): Interval[] {
   const parsed = events
@@ -63,36 +64,62 @@ async function offlineIntervals(
   return results.map((r) => [r.started_at, r.ended_at]);
 }
 
-/** Sleep alone explains a gap first. Offline time is used only when sleep isn't enough. */
-export async function explainGap(
-  db: D1Database,
-  mac: Device,
-  gap: Interval,
-  powerEvents: PowerEvent[]
-): Promise<GapExplanation> {
-  const threshold = heartbeatGapThreshold(mac.kind);
-  const covers = (intervals: Interval[]) =>
-    intervals.length > 0 && gap[1] - gap[0] - totalSeconds(intervals) <= threshold;
+function coversGap(gap: Interval, intervals: Interval[], kind: DeviceKind): boolean {
+  return gap[1] - gap[0] - totalSeconds(intervals) <= heartbeatGapThreshold(kind);
+}
 
-  const asleep = clip(sleepIntervals(powerEvents), gap);
-  if (gap[1] - gap[0] <= threshold || covers(asleep)) {
-    return { kind: "sleep" };
-  }
-  const offline = clip(await offlineIntervals(db, mac.mac_id, gap, lastBoot(powerEvents, gap)), gap);
-  if (!covers(clip([...asleep, ...offline], gap))) {
+function explainOffline(gap: Interval, kind: DeviceKind, asleep: Interval[], offline: Interval[]): GapExplanation {
+  if (!coversGap(gap, clip([...asleep, ...offline], gap), kind)) {
     return { kind: "unexplained" };
   }
-  const device = DEVICE_KIND_LABEL[mac.kind];
+  const device = DEVICE_KIND_LABEL[kind];
   if (asleep.length === 0) {
     return { kind: "offline", detail: `The ${device} was offline and Nightloch kept running`, offline: [gap], asleep: [] };
   }
   const awakeOffline = subtract(offline, asleep);
   return {
     kind: "offline",
-    detail: `The ${device} was asleep or offline, and Nightloch kept running`,
+    detail: `The ${device} was ${kind === "phone" ? "switched off" : "asleep"} or offline, and Nightloch kept running`,
     offline: awakeOffline,
     asleep: subtract([gap], awakeOffline),
   };
+}
+
+/** Sleep alone explains a Mac gap first. Offline time is used only when sleep isn't enough. */
+export async function explainGap(
+  db: D1Database,
+  mac: Device,
+  gap: Interval,
+  powerEvents: PowerEvent[]
+): Promise<GapExplanation> {
+  const asleep = clip(sleepIntervals(powerEvents), gap);
+  if (coversGap(gap, asleep, mac.kind)) return { kind: "sleep" };
+  const offline = clip(await offlineIntervals(db, mac.mac_id, gap, lastBoot(powerEvents, gap)), gap);
+  return explainOffline(gap, mac.kind, asleep, offline);
+}
+
+export function explainPhoneGap(gap: Interval, evidence: PhoneGapEvidence): GapExplanation {
+  const stops = evidence.stops.filter(({ at }) => at >= gap[0] && at <= gap[1]);
+  if (stops.some(({ reason }) => reason === "user")) {
+    return { kind: "unexplained", detail: "Nightloch was stopped by the Monitored User" };
+  }
+  if (stops.length > 0) {
+    return { kind: "unexplained", detail: "Android stopped Nightloch" };
+  }
+
+  const poweredOff = clip(evidence.poweredOff, gap);
+  if (coversGap(gap, poweredOff, "phone")) return { kind: "sleep" };
+  const awake = subtract([gap], poweredOff);
+  const runs = awake.map((span) => clip(evidence.running, span));
+  const firstRun = runs[0]?.[0];
+  // Within each awake stretch, a break in running means Nightloch restarted.
+  // The first Heartbeat also establishes that it was running at the start.
+  if (runs.some((stretches) => stretches.length > 1)
+    || (awake[0]?.[0] === gap[0] && firstRun && firstRun[0] > gap[0])) {
+    return { kind: "unexplained" };
+  }
+  const runningOffline = runs.flat().flatMap((run) => clip(evidence.offline, run));
+  return explainOffline(gap, "phone", poweredOff, runningOffline);
 }
 
 /** Which open Gap row the Episode may consume. Departure completion closes that row in the same transaction as revocation. */
@@ -121,8 +148,11 @@ export function prepareGapRecord(
   explanation: GapExplanation = { kind: "unexplained" },
   guard?: OpenGapGuard
 ): D1PreparedStatement[] {
-  const explained = explanation.kind === "offline";
   const openGap = openGapPredicate(guard);
+  if (explanation.kind === "sleep") {
+    return prepareCoverage(env.DB, mac, [gap], "explained_sleep_minutes", openGap);
+  }
+  const explained = explanation.kind === "offline";
   const retryAt = guard ? "(SELECT email_retry_at FROM mac_gap_state WHERE mac_id = ?1)" : "NULL";
   const episode = env.DB.prepare(
     `INSERT INTO episodes (mac_id, account_id, mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery, explained, gap_alert_retry_at)
@@ -134,7 +164,7 @@ export function prepareGapRecord(
       mac.mac_id,
       mac.account_id,
       mac.mac_name,
-      explained ? explanation.detail : unexplainedDetail,
+      explanation.detail ?? unexplainedDetail,
       gap[0],
       gap[1],
       gap[1],
@@ -161,12 +191,14 @@ export async function recordClosedGap(
   explanation: GapExplanation | undefined,
   guard: OpenGapGuard
 ): Promise<"closed" | "alert-pending" | null> {
-  const [episode] = await env.DB.batch<{ gap_alert_retry_at: number | null }>([
+  const results = await env.DB.batch<{ gap_alert_retry_at: number | null }>([
     ...prepareGapRecord(env, mac, gap, detail, explanation, guard),
     env.DB.prepare(
       `DELETE FROM mac_gap_state WHERE mac_id = ? AND ${activeGapCondition(guard)}`
     ).bind(mac.mac_id),
   ]);
+  if (explanation?.kind === "sleep") return results.at(-1)?.meta.changes ? "closed" : null;
+  const [episode] = results;
   if (episode.results.length === 0) return null;
   return episode.results[0].gap_alert_retry_at === null ? "closed" : "alert-pending";
 }
