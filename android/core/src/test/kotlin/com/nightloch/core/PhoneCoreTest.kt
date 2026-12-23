@@ -3,14 +3,21 @@ package com.nightloch.core
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
 import java.time.Instant
 
 class PhoneCoreTest {
+    @get:Rule
+    val storage = TemporaryFolder()
+
     @Test
     fun signingVector() {
         val vector = contract("hmac-test-vector")
@@ -55,6 +62,66 @@ class PhoneCoreTest {
     }
 
     @Test
+    fun deviceAdminDisableReportsAtOnceAndTheNextHeartbeatSaysOff() {
+        val probe = FakePhoneProbe()
+        val core = PhoneCore(probe)
+        val reports = DeviceAdminReports(probe, File(storage.root, "device-admin"))
+        assertNotNull(core.heartbeatIfDue(phone))
+
+        probe.deviceAdminEnabled = false
+        reports.recordDisabled()
+        val submitted = mutableListOf<WireRequest>()
+        assertTrue(reports.sendPending(phone) {
+            submitted += it
+            true
+        })
+
+        val notice = submitted.single()
+        assertEquals("/v1/device-admin-disabled", notice.path)
+        assertEquals(contract("device-admin-disabled"), JsonParser.parseString(notice.body))
+        assertEquals("1797346800", notice.headers["X-Nightloch-Timestamp"])
+        assertEquals("pocket-id", notice.headers["X-Nightloch-Mac-Id"])
+        assertNull(core.heartbeatIfDue(phone))
+
+        probe.elapsedMillis += 300_000
+        val heartbeat = core.heartbeatIfDue(phone)!!
+        val expected = contract("heartbeat-phone").apply {
+            addProperty("deviceAdminEnabled", false)
+            addProperty("uptimeSeconds", 3900)
+        }
+        assertEquals(expected, JsonParser.parseString(heartbeat.body))
+    }
+
+    @Test
+    fun deviceAdminDisableSurvivesAProcessRestartAndUsesAFreshSignatureOnReconnect() {
+        val probe = FakePhoneProbe()
+        val file = File(storage.root, "device-admin")
+        val offline = DeviceAdminReports(probe, file)
+        probe.deviceAdminEnabled = false
+        offline.recordDisabled()
+        val attempt = runCatching {
+            offline.sendPending(phone) { throw IOException("Worker unreachable") }
+        }
+        assertEquals("Worker unreachable", attempt.exceptionOrNull()?.message)
+
+        probe.observedAt = probe.observedAt.plusSeconds(600)
+        val reconnected = DeviceAdminReports(probe, file)
+        val submitted = mutableListOf<WireRequest>()
+        assertFalse(reconnected.sendPending(phone) {
+            submitted += it
+            false
+        })
+        val retry = submitted.single()
+        assertEquals(contract("device-admin-disabled"), JsonParser.parseString(retry.body))
+        assertEquals("1797347400", retry.headers["X-Nightloch-Timestamp"])
+        assertTrue(reconnected.sendPending(phone) {
+            assertEquals(retry, it)
+            true
+        })
+        assertTrue(DeviceAdminReports(probe, file).sendPending(phone) { error("Report already accepted") })
+    }
+
+    @Test
     fun nextHeartbeatIsDueInFiveMinutesEvenWhenTheFirstRequestFailed() {
         val probe = FakePhoneProbe()
         val core = PhoneCore(probe)
@@ -82,9 +149,11 @@ class PhoneCoreTest {
 
 private class FakePhoneProbe : PhoneProbe {
     var elapsedMillis = 3_600_000L
+    var deviceAdminEnabled = true
+    var observedAt: Instant = Instant.parse("2026-12-15T15:00:00Z")
 
     override fun elapsedRealtimeMillis() = elapsedMillis
-    override fun now() = Instant.parse("2026-12-15T15:00:00Z")
+    override fun now() = observedAt
     override fun bootCount() = 1
     override fun changedPackages(since: Int): PackageChanges? = null
     override fun appFacts(packageName: String) = existingApps().firstOrNull { it.facts.packageName == packageName }?.facts
@@ -93,7 +162,7 @@ private class FakePhoneProbe : PhoneProbe {
         observedAt = now(),
         uptimeSeconds = elapsedMillis / 1_000,
         agentVersion = "1.0.0",
-        deviceAdminEnabled = true,
+        deviceAdminEnabled = deviceAdminEnabled,
         everAccountableInstalled = MonitorReading(true, Instant.parse("2026-12-14T18:30:00Z")),
         everAccountableAccessibilityEnabled = MonitorReading(true, Instant.parse("2026-12-14T18:35:00Z")),
         nightlochBatteryExempt = true,

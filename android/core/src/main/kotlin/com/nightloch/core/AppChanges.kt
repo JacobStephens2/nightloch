@@ -4,10 +4,6 @@ import com.google.gson.Gson
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import java.io.File
-import java.io.FileOutputStream
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption.ATOMIC_MOVE
-import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.time.Instant
 import java.util.UUID
 
@@ -186,12 +182,7 @@ class AppChanges(
         }.toString()
 
     private fun save(next: State) {
-        val staging = File(file.parentFile, "${file.name}.new")
-        FileOutputStream(staging).use { output ->
-            output.write(gson.toJson(next).toByteArray(Charsets.UTF_8))
-            output.fd.sync()
-        }
-        Files.move(staging.toPath(), file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+        file.writeAtomically(gson.toJson(next))
         loaded = next
     }
 

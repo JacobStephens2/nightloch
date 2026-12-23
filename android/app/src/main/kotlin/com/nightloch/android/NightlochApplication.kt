@@ -14,6 +14,7 @@ internal class NightlochApplication : Application() {
     val probe by lazy { AndroidPhoneProbe(this) }
     val enrollment by lazy { EnrollmentStore(this) }
     val appChanges by lazy { AppChanges(probe, File(noBackupFilesDir, "app-changes.json")) }
+    val deviceAdminReporter by lazy { DeviceAdminReporter(this) }
     val worker = WorkerClient()
     val observers = mutableSetOf<() -> Unit>()
     private val checkInPreferences by lazy { getSharedPreferences("check-in", MODE_PRIVATE) }

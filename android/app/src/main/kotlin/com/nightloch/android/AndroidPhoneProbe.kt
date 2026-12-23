@@ -1,5 +1,6 @@
 package com.nightloch.android
 
+import android.app.admin.DevicePolicyManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInfo
@@ -98,7 +99,11 @@ internal class AndroidPhoneProbe(private val context: Context) : PhoneProbe {
         uptimeSeconds = elapsedRealtimeMillis() / 1_000,
         agentVersion = BuildConfig.VERSION_NAME,
         nightlochBatteryExempt = isBatteryExempt(),
+        deviceAdminEnabled = isDeviceAdminEnabled(),
     )
+
+    fun isDeviceAdminEnabled(): Boolean =
+        context.getSystemService(DevicePolicyManager::class.java).isAdminActive(NightlochDeviceAdmin.component(context))
 
     fun isBatteryExempt(): Boolean =
         context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName)
