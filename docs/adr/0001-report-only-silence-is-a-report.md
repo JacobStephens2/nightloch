@@ -25,6 +25,8 @@ Being cut off from the network on purpose is still worth noticing, so the explan
 - **Nightloch must have run throughout.** Offline periods are kept only in the daemon's memory, a pause in its polling ends a period, and each report says when the daemon started. A gap it was stopped, suspended, or restarted during stays unexplained.
 - **Being offline doesn't hide detections.** The agent keeps what it couldn't send and delivers it on reconnecting, with the time it was seen and the same delivery as if it were live. These are in memory too, so stopping the daemon loses them but leaves the gap unexplained.
 
+The next Heartbeat or wake report settles the gap, so the offline report has to arrive first. The agent holds them back for about a minute of failed tries, counted only while the Mac is connected (#128).
+
 A forged offline report is possible, as any forged report is (ADR 0002).
 
 If gaps return to email (ADR 0004), an Offline Gap will still email when it passes 10 minutes, because the Mac can't explain it until it reconnects. The "Heartbeats resumed" email then gives the reason.

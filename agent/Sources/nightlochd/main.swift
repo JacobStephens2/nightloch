@@ -202,10 +202,11 @@ var outbox = DetectionOutbox()
 var outboxFailed = false
 
 /// Returns false if the next Heartbeat or wake report should wait for another try.
-@MainActor func reportOfflineTime() async -> Bool {
-    guard !offlineTracker.unreported.isEmpty else { return true }
+@MainActor func reportOfflineTime(connected: Bool) async -> Bool {
+    let periods = offlineTracker.reportable
+    guard !periods.isEmpty else { return true }
     if let req = try? engine.buildOffline(
-        periods: offlineTracker.unreported,
+        periods: periods,
         macName: macName,
         serial: hardwareSerial,
         timestamp: Date()
@@ -213,14 +214,12 @@ var outboxFailed = false
         offlineTracker.reportDelivered()
         return true
     }
-    return offlineTracker.reportFailed()
+    return offlineTracker.reportFailed(connected: connected)
 }
 
 while true {
     let snapshot = probe.captureSnapshot()
-    let hadUnreported = !offlineTracker.unreported.isEmpty
-    offlineTracker.poll(connected: snapshot.networkConnected, at: snapshot.timestamp)
-    if !hadUnreported && !offlineTracker.unreported.isEmpty {
+    if offlineTracker.poll(connected: snapshot.networkConnected, at: snapshot.timestamp) {
         ticksSinceHeartbeat = 12 // Back online: check in now, not up to a minute later
     }
     let checkInDue = ticksSinceHeartbeat >= 12
@@ -238,8 +237,9 @@ while true {
 
     if !checkInDue {
         ticksSinceHeartbeat += 1
-    } else if await !reportOfflineTime() {
-        ticksSinceHeartbeat = 12 // Try again at the next poll
+    } else if await !reportOfflineTime(connected: snapshot.networkConnected) {
+        // Try again at the next poll, or in a minute if there's no network. Reconnecting is noticed sooner.
+        ticksSinceHeartbeat = snapshot.networkConnected ? 12 : 0
     } else {
         ticksSinceHeartbeat = 0
         switch sleepTracker.next(connected: snapshot.networkConnected, bootedAt: bootedAt, readLog: readPowerLog) {
