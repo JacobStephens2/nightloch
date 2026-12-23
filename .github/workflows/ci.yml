@@ -3,6 +3,7 @@ name: CI
 on:
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, edited] # A PR can be retargeted to main.
   workflow_dispatch:
 
 permissions:
@@ -30,8 +31,8 @@ jobs:
           cache: npm
           cache-dependency-path: server/package-lock.json
       - run: npm ci
-      - run: npx tsc --noEmit
-      - run: npx vitest run
+      - run: npm run typecheck
+      - run: npm test
       - run: bash ../scripts/worker-cutover-test.sh
       - run: bash ../scripts/enrollment-test.sh
       - run: bash ../scripts/launchd-test.sh
