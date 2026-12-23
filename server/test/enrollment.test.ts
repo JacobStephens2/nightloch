@@ -1105,7 +1105,11 @@ it("does not offer the Mac Release to a Phone", async () => {
   expect((await beat()).status).toBe(200);
   const mac = await (await s.enroll(await s.generateCode(owner))).json<{ macId: string; signingKey: string }>();
   expect((await s.checkIn(mac.macId, mac.signingKey, { ...heartbeat, macName: MAC_NAME, agentVersion: "1.0.0" })).status).toBe(200);
-  const refresh = createWorker({ releaseFetcher: async () => Response.json({ tag_name: "v9.0.0" }) });
+  const refresh = createWorker({
+    releaseFetcher: async () => Response.json([
+      { tag_name: "v9.0.0", draft: false, prerelease: false, published_at: "2026-12-15T12:00:00Z" },
+    ]),
+  });
   await refresh.scheduled({ cron: "0 * * * *" } as ScheduledController, env);
   const page = await (await s.dashboard(owner)).text();
   expect(page).toContain("Workshop Mac: Update available");

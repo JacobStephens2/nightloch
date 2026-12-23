@@ -13,4 +13,5 @@ During 2027 Android starts requiring apps from every source to come from a regis
 
 - The package name and signing key can't change without everyone reinstalling, so the key has to be backed up somewhere other than the Operator's Mac.
 - Android has a "restricted settings" step for apps from outside a store, and setup has to walk people through it before device admin can be turned on.
-- Android Releases use their own tags and are never marked as the repo's latest Release, because the Mac download link and update notice follow that.
+- Publish the signed APK as `android-vX.Y.Z` with `gh release create android-vX.Y.Z <signed-apk> --latest=false`. Mac Releases use `vX.Y.Z` and continue to be marked as the repo's latest Release.
+- The Worker checks published Releases hourly and uses the newest publication for each Device kind, ignoring drafts and prereleases. nightloch.com links directly to `Nightloch.pkg` on the selected Mac tag.

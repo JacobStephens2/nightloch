@@ -99,7 +99,7 @@ cp "${work}/Nightloch.pkg" "$installer"
 checksum="$(shasum -a 256 "$installer" | awk '{print $1}')"
 
 echo "==> Publishing ${tag}..."
-# The asset is always Nightloch.pkg, so nightloch.com's .../releases/latest/download/Nightloch.pkg link follows it.
+# nightloch.com links to the Nightloch.pkg asset on the newest Mac tag.
 gh release create "$tag" "$installer" --repo "$REPO" --target "$commit" --title "Nightloch ${version}" --latest --notes "Signed and notarized installer for macOS 14.2 or later, built from ${commit}.
 
 SHA-256 of Nightloch.pkg: \`${checksum}\`

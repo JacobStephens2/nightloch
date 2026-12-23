@@ -39,10 +39,11 @@ function workerEnv(overrides: Partial<Env> = {}): Env {
   };
 }
 
-function setup() {
+function setup(releaseFetcher?: typeof fetch) {
   const clock = new FakeClock(T0);
   const mail = new FakeMailSender();
-  const worker = createWorker({ clock, mailSender: mail });
+  const worker = createWorker({ clock, mailSender: mail, releaseFetcher });
+  const refreshReleases = () => worker.scheduled({ cron: "0 * * * *" } as ScheduledController, workerEnv());
   const get = (url: string) => worker.fetch(new Request(url, { redirect: "manual" }), workerEnv());
   const request = (fields: Record<string, string>, envOverrides: Partial<Env> = {}) =>
     worker.fetch(
@@ -54,7 +55,7 @@ function setup() {
       }),
       workerEnv(envOverrides)
     );
-  return { clock, get, mail, request };
+  return { clock, get, mail, request, refreshReleases };
 }
 
 async function textAt(response: Response, selector: string): Promise<string> {
@@ -73,7 +74,7 @@ describe("nightloch.com", () => {
   });
 
   beforeEach(async () => {
-    await env.DB.exec("DELETE FROM access_requests; DELETE FROM sent_emails; DELETE FROM latest_release;");
+    await env.DB.exec("DELETE FROM access_requests; DELETE FROM sent_emails; DELETE FROM latest_release; DELETE FROM latest_phone_release;");
   });
 
   it("shows the Nightloch page with a sign-in link in the header and a request-access form", async () => {
@@ -109,15 +110,23 @@ describe("nightloch.com", () => {
     expect(html).not.toMatch(/<svg[\s\S]*?<script/);
   });
 
-  it("links to the latest Release's installer once there is one", async () => {
-    const { get } = setup();
-    const before = await (await get("https://nightloch.com/")).text();
-    expect(before).not.toContain("/releases/");
+  it("links to the newest published Mac installer even when Android Releases occupy the first page", async () => {
+    const macReleasePage = "https://api.github.com/repositories/123/releases?per_page=100&page=2";
+    const { get, refreshReleases } = setup(async (input) => {
+      if (String(input) === macReleasePage) return Response.json([
+        { tag_name: "v1.1.0", draft: false, prerelease: false, published_at: "2026-10-01T00:00:00Z" },
+        { tag_name: "v2.0.0", draft: false, prerelease: true, published_at: "2026-12-15T00:00:00Z" },
+        { tag_name: "v1.2.0", draft: false, prerelease: false, published_at: "2026-11-01T00:00:00Z" },
+      ]);
+      return Response.json([
+        { tag_name: "android-v2.1.0", draft: false, prerelease: false, published_at: "2026-12-01T00:00:00Z" },
+      ], { headers: { Link: `<${macReleasePage}>; rel="next", <${macReleasePage}>; rel="last"` } });
+    });
+    expect(await (await get("https://nightloch.com/")).text()).not.toContain("/releases/");
 
-    await env.DB.prepare("INSERT INTO latest_release (id, version) VALUES (1, '1.2.0')").run();
-    const home = await get("https://nightloch.com/");
+    await refreshReleases();
     expect(
-      await textAt(home, 'a[href="https://github.com/JacobStephens2/nightloch/releases/latest/download/Nightloch.pkg"]')
+      await textAt(await get("https://nightloch.com/"), 'a[href="https://github.com/JacobStephens2/nightloch/releases/download/v1.2.0/Nightloch.pkg"]')
     ).toBe("Download Nightloch 1.2.0 for Mac");
   });
 

@@ -18,16 +18,20 @@ const signingKeys = {
 const START = Date.parse("2026-12-15T18:00:00Z") / 1000;
 const testEnv: Env = { ...env, OPERATOR_EMAIL: OPERATOR };
 
+function release(tag_name: string, overrides: { draft?: boolean; prerelease?: boolean; published_at?: string } = {}) {
+  return { tag_name, draft: false, prerelease: false, published_at: "2026-12-15T12:00:00Z", ...overrides };
+}
+
 let now = START;
 let milliseconds = 0;
-let releaseTag = "v1.10.0";
+let releases = [release("v1.10.0")];
 let releaseStatus = 200;
 const sent: EmailMessage[] = [];
 const overrides = {
   clock: { now: () => new Date(now * 1000 + milliseconds) },
   mailSender: { async send(message: EmailMessage) { sent.push(message); } },
   onionooFetcher: async () => '{"relays":[]}',
-  releaseFetcher: async () => Response.json({ tag_name: releaseTag }, { status: releaseStatus }),
+  releaseFetcher: async () => Response.json(releases, { status: releaseStatus }),
 };
 const worker = createWorker(overrides);
 
@@ -82,12 +86,13 @@ beforeAll(async () => {
 beforeEach(async () => {
   now = START;
   milliseconds = 0;
-  releaseTag = "v1.10.0";
+  releases = [release("v1.10.0")];
   releaseStatus = 200;
   sent.length = 0;
   await env.DB.batch([
     env.DB.prepare("DELETE FROM heartbeats"),
     env.DB.prepare("DELETE FROM latest_release"),
+    env.DB.prepare("DELETE FROM latest_phone_release"),
     env.DB.prepare("DELETE FROM mac_version_changes"),
     env.DB.prepare("DELETE FROM mac_departures"),
     env.DB.prepare("INSERT OR IGNORE INTO macs (id, account_id) VALUES ('legacy', 1)"),
@@ -162,7 +167,7 @@ it("shows Update available only for older versions on the signed-in Account's Da
   // A newly published Release changes the comparison without changing the agent.
   await heartbeat("legacy", "Alex Mac", "1.10.0");
   expect(await firstDashboard()).not.toContain("Update available");
-  releaseTag = "v1.10.1";
+  releases = [release("v1.10.1")];
   await worker.scheduled({ cron: "0 * * * *" } as ScheduledController, testEnv);
   expect(await firstDashboard()).toContain("Update available");
 
@@ -411,10 +416,9 @@ async function enrollPhone() {
   return { cookie, macId, signingKey };
 }
 
-it("keeps the Mac Release update notice scoped to Macs", async () => {
-  const { cookie, macId, signingKey } = await enrollPhone();
+async function phoneHeartbeat({ macId, signingKey }: { macId: string; signingKey: string }, agentVersion: string) {
   const body = JSON.stringify({
-    kind: "heartbeat", macName: "Pocket", agentVersion: "1.0.0", uptimeSeconds: 60,
+    kind: "heartbeat", macName: "Pocket", agentVersion, uptimeSeconds: 60,
     timestamp: new Date(now * 1000).toISOString(), monitors: {}, relayListVersion: null, activeDetections: [],
   });
   const checkIn = await worker.fetch(new Request(ORIGIN + "/v1/heartbeat", {
@@ -424,11 +428,63 @@ it("keeps the Mac Release update notice scoped to Macs", async () => {
     },
   }), testEnv);
   expect(checkIn.status).toBe(200);
+}
+
+it("keeps the Mac Release update notice scoped to Macs before the first Android Release", async () => {
+  const phone = await enrollPhone();
+  await phoneHeartbeat(phone, "1.0.0");
   await heartbeat("legacy", "Alex Mac", "1.9.0");
-  await worker.scheduled({ cron: "0 * * * *" } as ScheduledController, testEnv);
-  const page = await request("/dashboard", undefined, cookie).then((res) => res.text());
+  await expect(worker.scheduled({ cron: "0 * * * *" } as ScheduledController, testEnv)).resolves.toBeUndefined();
+  const page = await request("/dashboard", undefined, phone.cookie).then((res) => res.text());
   expect(page).toContain("Alex Mac: Update available (Nightloch 1.10.0)");
-  expect(page.includes("Pocket: Update available")).toBe(false);
+  expect(page).not.toContain("Pocket: Update available");
+});
+
+it("compares a Phone and a Mac with only their own Releases", async () => {
+  const phone = await enrollPhone();
+  await phoneHeartbeat(phone, "1.0.0");
+  await heartbeat("legacy", "Alex Mac", "1.10.0");
+  const dashboard = () => request("/dashboard", undefined, phone.cookie).then((res) => res.text());
+  const refresh = () => worker.scheduled({ cron: "0 * * * *" } as ScheduledController, testEnv);
+
+  releases = [release("android-v2.0.0"), release("v1.10.0")];
+  await refresh();
+  const phoneUpdate = await dashboard();
+  expect(phoneUpdate).toContain("Pocket: Update available (Nightloch 2.0.0)");
+  expect(phoneUpdate).not.toContain("Alex Mac: Update available");
+
+  now += 60;
+  await phoneHeartbeat(phone, "2.0.0");
+  releases = [release("v1.10.1"), release("android-v2.0.0")];
+  await refresh();
+  const macUpdate = await dashboard();
+  expect(macUpdate).toContain("Alex Mac: Update available (Nightloch 1.10.1)");
+  expect(macUpdate).not.toContain("Pocket: Update available");
+  expect(macUpdate).toMatch(/Pocket: Nightloch updated from 1\.0\.0 to 2\.0\.0.*Dec 15, 2026, 1:01 PM EST/);
+});
+
+it("ignores drafts and prereleases for both kinds and clears missing Releases", async () => {
+  const phone = await enrollPhone();
+  await phoneHeartbeat(phone, "2.0.0");
+  await heartbeat("legacy", "Alex Mac", "1.10.0");
+  const dashboard = () => request("/dashboard", undefined, phone.cookie).then((res) => res.text());
+  const cron = { cron: "0 * * * *" } as ScheduledController;
+
+  releases = [release("v1.11.0"), release("android-v3.0.0")];
+  await worker.scheduled(cron, testEnv);
+  expect(await dashboard()).toContain("Pocket: Update available (Nightloch 3.0.0)");
+
+  releases = [
+    release("v2.0.0", { draft: true }),
+    release("v3.0.0", { prerelease: true }),
+    release("v4.0.0-rc.1"),
+    release("android-v3.0.0", { draft: true }),
+    release("android-v4.0.0", { prerelease: true }),
+    release("android-v5.0.0-rc.1"),
+    release("v1.10.0"),
+  ];
+  await worker.scheduled(cron, testEnv);
+  expect(await dashboard()).not.toContain("Update available");
 });
 
 it("uses the Phone vocabulary for a recorded Offline Gap", async () => {
