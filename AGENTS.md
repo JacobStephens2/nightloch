@@ -14,6 +14,12 @@ Work on this repo strengthens accountability. That puts it on the permitted side
 
 Tickets labelled only `ready-for-agent` can be completed headless on a Mac: code plus seam tests, no `sudo`, no System Settings prompts. Tickets also labelled `ready-for-human` have a **Human verification** section (install with `sudo`, permission grants, real-email or real-app checks). Finish the agent-verifiable criteria, then leave the human ones unticked for an interactive session. Don't attempt them headless.
 
+### Continuous integration
+
+CI runs on every pull request to `main` and can also be started manually. The Linux job type-checks and tests the Worker, exercises the Worker cutover locally, and runs the enrollment, launchd, and release script tests with fakes. The macOS job builds and tests the Swift package and tests daemon shutdown against a loopback server.
+
+Keep `sudo` installs, System Settings permission grants, real-app and email checks, and signing and notarization on the interactive Mac. The separate Deploy workflow runs its own server checks before migrating and deploying the Worker.
+
 ### Server tests
 
 Server tests go through the Worker: requests in, responses and sent emails out. The one exception is data lifecycle, meaning that a Departure physically deletes rows and that service-wide records survive where promised. Those checks may read D1 directly, because no public route should expose that data (#71).
