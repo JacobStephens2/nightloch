@@ -23,7 +23,7 @@ export function htmlPage(title: string, body: string, status = 200, headers: Rec
   .episode-table { overflow-x: auto; }
   @media (max-width: 600px) {
     .device-table th, .device-table td, .episode-table th, .episode-table td { padding-inline: 2px; }
-    .device-table td:first-child, .device-support td:nth-child(2) { overflow-wrap: anywhere; }
+    .device-table td:first-child, .device-table td:last-child, .device-support td:nth-child(2) { overflow-wrap: anywhere; }
   }
   .muted { color: #6e6e73; } .tag { font-size: 12px; padding: 1px 6px; border-radius: 4px; background: #f0f0f2; }
   .bad { color: #b3261e; } .ok { color: #1e7b34; } .note { background: #f5f5f7; padding: 10px 14px; border-radius: 8px; }

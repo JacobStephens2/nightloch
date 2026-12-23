@@ -25,7 +25,7 @@ export type SignalType =
 export const DEVICE_ADMIN_DISABLED = "device_admin_disabled";
 export const WATCHED_APP_INSTALL = "watched_app_install";
 export type EpisodeSignal = SignalType | "heartbeat_gap" | "nightloch_health" | "monitor_down"
-  | typeof DEVICE_ADMIN_DISABLED | typeof WATCHED_APP_INSTALL;
+  | "phone_monitor_down" | "separate_space" | typeof DEVICE_ADMIN_DISABLED | typeof WATCHED_APP_INSTALL;
 
 export interface MonitorSnapshot {
   everAccountableRunning: boolean;
@@ -34,6 +34,21 @@ export interface MonitorSnapshot {
   userAgentReachable: boolean;
   nightlochScreenRecordingGranted: boolean;
 }
+
+export interface PhoneMonitorReading {
+  healthy: boolean;
+  /** ISO 8601 time from the Phone when this check last changed. */
+  changedAt: string;
+}
+
+export interface PhoneMonitorSnapshot {
+  everAccountableInstalled: PhoneMonitorReading;
+  everAccountableAccessibilityEnabled: PhoneMonitorReading;
+  nightlochBatteryExempt: boolean;
+  separateSpacePresent: boolean;
+}
+
+export type HeartbeatMonitors = Partial<MonitorSnapshot & PhoneMonitorSnapshot>;
 
 export interface ActiveDetectionSummary {
   signal: SignalType;
@@ -51,7 +66,7 @@ export interface HeartbeatPayload {
   deviceAdminEnabled?: boolean;
   uptimeSeconds: number;
   timestamp: string;
-  monitors: Partial<MonitorSnapshot>;
+  monitors: HeartbeatMonitors;
   relayListVersion: string | null;
   activeDetections: ActiveDetectionSummary[];
 }

@@ -3,7 +3,7 @@ import { accountPath, FIRST_ACCOUNT_ID } from "./accounts";
 import { accountAppChanges } from "./appChanges";
 import { ACCESS_REQUESTS_PATH, authLanding, AuthDeps, currentViewer, DashboardViewer, handleAuth, handleLoginRequest, handleLogout, isOperator, loginForm, OPERATOR_AUTH_PATH, OPERATOR_LOGIN_PATH, OPERATOR_MACS_PATH, SIGN_IN_FORM_PATH, signInPath } from "./auth";
 import { handleOperatorAccessRequests } from "./accessRequests";
-import { Delivery, dashboardOnlySignals, SIGNAL_LABELS } from "./delivery";
+import { Delivery, dashboardOnlySignals, PHONE_ONLY_DELIVERY, SIGNAL_LABELS } from "./delivery";
 import { activeAccountDeparture, cancelAccountDeparture, cancelMacDeparture, deliverAccountDepartureNotices, deliverMacDepartureNotices, departureEndTime, startAccountDeparture, startMacDeparture } from "./departures";
 import { renderEmailHistory } from "./emailHistory";
 import { createEnrollmentCode } from "./enrollment";
@@ -12,10 +12,11 @@ import { LATEST_HEARTBEATS_CTE, MacVersionChange, macVersionChanges } from "./he
 import { escapeHtml, htmlPage, redirect } from "./html";
 import { handleAcceptInvitation, handleInvite, invitationLanding, renderPartners } from "./invitations";
 import { DEVICE_KIND_LABEL, DeviceKind, DeviceSupportDetails, deviceSupportDetails } from "./macs";
+import { PHONE_CHECKS, PHONE_DASHBOARD_ONLY_CHECKS, phoneReading } from "./phoneMonitors";
 import { latestReleaseVersion } from "./releases";
 import { Coverage, coverageBetween, formatDurationMinutes } from "./report";
 import { formatAppChangeTime, formatEastern } from "./time";
-import { DEVICE_ADMIN_DISABLED, Env, EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, MonitorSnapshot, WATCHED_APP_INSTALL } from "./types";
+import { DEVICE_ADMIN_DISABLED, Env, EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, HeartbeatMonitors, MonitorSnapshot, WATCHED_APP_INSTALL } from "./types";
 
 const EPISODE_WINDOW_DAYS = 14;
 const COVERAGE_WINDOW_DAYS = 7;
@@ -27,6 +28,7 @@ const CONVERSATION_SIGNALS: EpisodeSignal[] = [
   "tor_process",
   "tor_relay_connection",
   "monitor_down",
+  "phone_monitor_down",
   "heartbeat_gap",
   DEVICE_ADMIN_DISABLED,
   WATCHED_APP_INSTALL,
@@ -177,22 +179,27 @@ function signalLabel(signal: string): string {
   return SIGNAL_LABELS[signal as EpisodeSignal] ?? signal;
 }
 
-function deliveryNote(env: Env): string {
+function deliveryNote(env: Env, hasPhone: boolean): string {
   const dashboardOnly = dashboardOnlySignals(env);
   const stillEmailed = (Object.keys(SIGNAL_LABELS) as EpisodeSignal[])
-    .filter((s) => s !== WATCHED_APP_INSTALL && !dashboardOnly.includes(s))
-    .map(signalLabel);
+    .filter((signal) => signal !== WATCHED_APP_INSTALL)
+    .filter((signal) => {
+      const phoneOnly = PHONE_ONLY_DELIVERY.get(signal);
+      return phoneOnly ? hasPhone && phoneOnly === "email" : !dashboardOnly.includes(signal);
+    })
+    .map((signal) => PHONE_ONLY_DELIVERY.has(signal) ? `${signalLabel(signal)} on a Phone` : signalLabel(signal));
   const emailed = [...stillEmailed, "Watched App installs", "uninstalls", "config changes"];
-  const tuned = dashboardOnly.length
-    ? `<br>Shown only here while being tuned: ${escapeHtml(dashboardOnly.map(signalLabel).join("; "))}.`
-    : "";
+  const tuned = dashboardOnly.length > 0
+    ? `<br>Shown only here while being tuned: ${escapeHtml(dashboardOnly.map(signalLabel).join("; "))}.` : "";
+  const phone = hasPhone
+    ? `<br>Phone checks shown only here: ${escapeHtml(PHONE_DASHBOARD_ONLY_CHECKS.map(({ label }) => label).join("; "))}.` : "";
   return `<h2>What gets emailed</h2>
-<p>Emailed: ${escapeHtml(emailed.join("; "))}.${tuned}</p>`;
+<p>Emailed: ${escapeHtml(emailed.join("; "))}.${tuned}${phone}</p>`;
 }
 
-function parseMonitors(json: string): Partial<MonitorSnapshot> {
+function parseMonitors(json: string): HeartbeatMonitors {
   try {
-    return JSON.parse(json);
+    return JSON.parse(json) ?? {};
   } catch {
     return {};
   }
@@ -200,18 +207,53 @@ function parseMonitors(json: string): Partial<MonitorSnapshot> {
 
 const CHECKS = Object.keys(MONITOR_LABELS) as (keyof MonitorSnapshot)[];
 
-/** A check that once reported for this Mac and now doesn't is failing, not unchecked. */
-function isLost(monitors: Partial<MonitorSnapshot>, key: keyof MonitorSnapshot, lost: Set<string>): boolean {
-  return (monitors[key] === null || monitors[key] === undefined) && lost.has(key);
+interface DashboardCheckState {
+  mac_id: string;
+  monitor_key: string;
+  is_healthy: number;
+  pending_since: number | null;
 }
 
-function renderChecks(monitors: Partial<MonitorSnapshot>, lost: Set<string>): string {
+type CheckStatus = "healthy" | "failing" | "lost" | "unchecked" | "pending";
+
+interface DashboardCheck {
+  label: string;
+  status: CheckStatus;
+  separateSpace?: boolean;
+}
+
+function dashboardChecks(device: MacRow, states: Map<string, DashboardCheckState> | undefined): DashboardCheck[] {
+  const monitors = parseMonitors(device.monitors_json);
+  if (device.kind === "phone") {
+    return PHONE_CHECKS.map((check) => {
+      const state = states?.get(check.key);
+      const reading = phoneReading(check, monitors);
+      let status: CheckStatus = reading?.healthy ? "healthy" : "unchecked";
+      if (state?.is_healthy === 0 || (check.kind === "separateSpace" && state && !reading)) {
+        status = reading ? "failing" : "lost";
+      } else if (state?.pending_since != null) {
+        status = "pending";
+      }
+      return { label: check.label, status, separateSpace: check.kind === "separateSpace" };
+    });
+  }
   return CHECKS.map((key) => {
-    const label = escapeHtml(MONITOR_LABELS[key]);
-    const healthy = monitors[key];
-    if (isLost(monitors, key, lost)) return `<span class="bad">✗ ${label}: can no longer be checked</span>`;
-    if (healthy === null || healthy === undefined) return `<span class="muted">? ${label}: not checked</span>`;
-    return healthy ? `<span class="ok">✓ ${label}</span>` : `<span class="bad">✗ ${label}</span>`;
+    const reading = monitors[key];
+    const status = reading == null ? (states?.has(key) ? "lost" : "unchecked") : reading ? "healthy" : "failing";
+    return { label: MONITOR_LABELS[key], status };
+  });
+}
+
+function renderChecks(checks: DashboardCheck[]): string {
+  return checks.map(({ label, status, separateSpace }) => {
+    const name = escapeHtml(separateSpace && status !== "failing" ? "Separate space" : label);
+    switch (status) {
+      case "lost": return `<span class="bad">✗ ${name}: can no longer be checked</span>`;
+      case "unchecked": return `<span class="muted">? ${name}: not checked</span>`;
+      case "pending": return `<span class="muted">? ${name}: checking</span>`;
+      case "healthy": return `<span class="ok">✓ ${separateSpace ? "No separate space detected" : name}</span>`;
+      case "failing": return `<span class="bad">✗ ${name}</span>`;
+    }
   }).join("<br>");
 }
 
@@ -451,7 +493,11 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
     .map((mac) => [mac.mac_id, mac.mac_label]));
   const { results: macs } = await env.DB.prepare(
     `${LATEST_HEARTBEATS_CTE}
-     SELECT mac_id, mac_name, kind, received_at, monitors_json
+     SELECT mac_id, mac_name, kind, received_at, CASE WHEN kind = 'phone' THEN COALESCE((
+       SELECT h.monitors_json FROM heartbeats h
+       WHERE h.mac_id = latest.mac_id AND h.phone_monitors_observed_at IS NOT NULL AND h.phone_monitors_pending = 0
+       ORDER BY h.phone_monitors_observed_at DESC, h.received_at_ms DESC, h.id DESC LIMIT 1
+     ), monitors_json) ELSE monitors_json END AS monitors_json
      FROM latest WHERE account_id = ? ORDER BY mac_name, mac_id`
   ).bind(accountId).all<MacRow>();
 
@@ -464,12 +510,21 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
     "SELECT mac_name, uninstalled_at FROM mac_uninstall_state WHERE account_id = ?"
   ).bind(accountId).all<{ mac_name: string; uninstalled_at: number }>();
 
-  // Checks the server last recorded as failing, per Mac.
-  const { results: failingChecks } = await env.DB.prepare(
-    "SELECT mac_id, monitor_key FROM mac_monitor_states WHERE account_id = ? AND is_healthy = 0"
-  ).bind(accountId).all<{ mac_id: string; monitor_key: string }>();
-  const lostFor = (macId: string) =>
-    new Set(failingChecks.filter((r) => r.mac_id === macId).map((r) => r.monitor_key));
+  // Phone EverAccountable checks can be pending until their grace period expires.
+  const { results: checkRows } = await env.DB.prepare(
+    `SELECT mac_id, monitor_key, is_healthy, pending_since FROM mac_monitor_states
+     WHERE account_id = ? AND (is_healthy = 0 OR pending_since IS NOT NULL OR monitor_key = 'separateSpacePresent')`
+  ).bind(accountId).all<DashboardCheckState>();
+  const checkStates = new Map<string, Map<string, DashboardCheckState>>();
+  for (const state of checkRows) {
+    let deviceStates = checkStates.get(state.mac_id);
+    if (!deviceStates) {
+      deviceStates = new Map();
+      checkStates.set(state.mac_id, deviceStates);
+    }
+    deviceStates.set(state.monitor_key, state);
+  }
+  const checksByDevice = new Map(macs.map((m) => [m.mac_id, dashboardChecks(m, checkStates.get(m.mac_id))]));
 
   const { results: sleeps } = await env.DB.prepare(
     "SELECT mac_id, kind, received_at FROM mac_power_notices WHERE account_id = ? AND kind != 'wake'"
@@ -517,18 +572,11 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
     ...gaps.map((g) => `No Heartbeats from ${macLabel(g)} since ${formatEasternDateTime(g.gap_started_at ?? g.alert_sent_at)}`),
     ...open.filter((e) => e.signal === DEVICE_ADMIN_DISABLED && e.ended_at === null)
       .map((e) => `Device admin is off on ${macLabel(e)}`),
-    ...macs.flatMap((m) => {
-      if (m.kind === "phone") return [];
-      const monitors = parseMonitors(m.monitors_json);
-      const lost = lostFor(m.mac_id);
-      return CHECKS.flatMap((key) =>
-        monitors[key] === false
-          ? [`${MONITOR_LABELS[key]} is failing on ${macLabel(m)}`]
-          : isLost(monitors, key, lost)
-            ? [`${MONITOR_LABELS[key]} can no longer be checked on ${macLabel(m)}`]
-            : []
-      );
-    }),
+    ...macs.flatMap((m) => checksByDevice.get(m.mac_id)!.flatMap(({ label, status, separateSpace }) => {
+      if (status === "lost") return [`${separateSpace ? "Separate space" : label} can no longer be checked on ${macLabel(m)}`];
+      if (status === "failing") return [`${label}${separateSpace ? "" : " is failing"} on ${macLabel(m)}`];
+      return [];
+    })),
     ...open
       .filter((e) => e.ended_at === null && e.app_change_id === null && !endsOnRecovery(e.signal) && nowSec <= sightingDeadline(e))
       .map((e) => `${signalLabel(e.signal)}: ${e.subject}, last seen ${formatEasternDateTime(e.last_seen_at)}`),
@@ -552,7 +600,7 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
         : `${ageMin} min ago`;
       const c = coverage.find((row) => row.mac_id === m.mac_id);
       const time = c ? renderCoverage(c) : "";
-      const checks = m.kind === "phone" ? "—" : renderChecks(parseMonitors(m.monitors_json), lostFor(m.mac_id));
+      const checks = renderChecks(checksByDevice.get(m.mac_id)!);
       return `<tr><td>${escapeHtml(macLabel(m))}</td><td>${DEVICE_KIND_LABEL[m.kind]}</td><td>${escapeHtml(formatEasternDateTime(m.received_at))}<br><span class="muted">${escapeHtml(state)}</span></td><td>${time}</td><td>${checks}</td></tr>`;
     });
   const pastRows = pastCoverage.map((row) =>
@@ -579,7 +627,7 @@ ${renderVersionChanges(await macVersionChanges(env.DB, accountId), macLabels)}
 ${await renderPartners(env, viewer, nowSec)}
 ${await renderAccountDeparture(env.DB, viewer, nowSec)}
 ${renderFalseAlarms(falseAlarms, episodeMacLabel, nowSec)}
-${deliveryNote(env)}
+${deliveryNote(env, registeredDevices.some((device) => device.kind === "phone"))}
 <p class="muted">Times are Eastern. Episodes based on sightings close after ${EPISODE_CLOSE_MINUTES} minutes without a new sighting.${episodes.length === EPISODE_LIMIT ? ` Only ${EPISODE_LIMIT} entries are shown; older false alarms are left out first.` : ""}</p>`,
     200,
     SAME_ORIGIN_FORMS
