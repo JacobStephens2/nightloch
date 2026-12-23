@@ -1,6 +1,6 @@
 # Competitors: accountability software on macOS
 
-Research date: 2026-12-15. Method: vendor product, pricing, help-center and app-store pages only, plus `gh` for open-source repos. Help-center pages that refuse automated fetches (Covenant Eyes, Ever Accountable) are cited from the search snippet and marked **snippet-only**. Where a vendor page is silent, this file says **not documented**. Capability detail from October is in [existing-solutions.md](existing-solutions.md); this file adds pricing and re-checks the claims that matter.
+Research date: 2026-12-15. What it says about Nightloch was updated 2026-12-23, after the hosted service and the Android app. Method: vendor product, pricing, help-center and app-store pages only, plus `gh` for open-source repos. Help-center pages that refuse automated fetches (Covenant Eyes, Ever Accountable) are cited from the search snippet and marked **snippet-only**. Where a vendor page is silent, this file says **not documented**. Capability detail from October is in [existing-solutions.md](existing-solutions.md); this file adds pricing and re-checks the claims that matter.
 
 ## Summary
 
@@ -81,7 +81,7 @@ Research date: 2026-12-15. Method: vendor product, pricing, help-center and app-
 | Canopy | Filtering, no screenshots | Not documented | Blocks some browsers | N/A | Not documented | Removal prevention, not alerts | Not documented | From $8.33/mo (annual) | Closed, hosted |
 | Best Accountability / Truple | Random screenshots | Not documented | Not documented | Not documented | Not documented | Tamper + uninstall | "Missing Event Notifications" (details not documented) | $20/mo, $200/yr | Closed, hosted |
 | BlockerX | Blocking + daily reports | Not documented | Not documented | Not documented | Not documented | Not documented | Not documented | $109.92/yr, $199.97 life | Closed, hosted |
-| **Nightloch** | No capture; detects evasion | Process + relay connections | Not covered | Detected | Not covered | Monitor stopped, Screen Recording lost, SIP off, uninstall | Heartbeat Gap + Partner Watchdog | Free | Open source, self-hosted Worker |
+| **Nightloch** | No capture; detects evasion | Process + relay connections | Not covered | Detected | Not covered | Monitor stopped, Screen Recording lost, SIP off, uninstall | Heartbeat Gap + Partner Watchdog | Free | Public code, hosted (invitation only) |
 
 ## Gap Nightloch fills (or doesn't)
 
@@ -89,14 +89,14 @@ Research date: 2026-12-15. Method: vendor product, pricing, help-center and app-
 
 - **Fills:** Tor detection, Capture-Hidden Content detection, and a fast, explained silence alert are each documented by **none** of the six vendors. A Partner-owned Watchdog has no counterpart; every vendor's silence handling, where it exists, runs on the vendor's own server.
 - **Partly overlaps:** Covenant Eyes' Service Interruption event already reports losing Screen Recording on Mac, and every vendor reports its own uninstall. Nightloch's distinct value is watching *another* vendor's monitor (Ever Accountable) from outside it.
-- **Doesn't fill:** Nightloch captures nothing, filters nothing, and sees only one Mac. It has no mobile story, while every competitor covers phones. It doesn't cover VPNs or private browsing, which Covenant Eyes (incognito) and filters partly do. It is a companion to a screenshot or filter tool, not a replacement.
+- **Doesn't fill:** Nightloch captures nothing and filters nothing. It covers Macs and Android Phones, but not iPhones, iPads or Windows. On a Phone it reports apps installed and removed, not what is done in them ([android-app-installs.md](android-app-installs.md)). It doesn't cover VPNs or private browsing, which Covenant Eyes (incognito) and filters partly do. It is a companion to a screenshot or filter tool, not a replacement.
 
 ## Implications for pricing and distribution
 
 *Analysis, not sourced fact.*
 
-- **Position as an add-on, not a rival.** Buyers already pay $110–210/year for a primary tool. Asking them to drop it would mean matching screenshots and mobile; asking them to add a free companion that closes the Mac's known blind spots does not.
-- **Free and open source is a real differentiator.** Every competitor is closed and vendor-hosted. Inspectable code and a Watchdog the Partner owns are trust arguments no vendor can make.
-- **Single-user, self-hosted Cloudflare deployment is the main barrier.** Competitors sell "install and invite a partner" in minutes. Reaching non-technical buyers would need a hosted option; if charged, roughly $3–5/month would sit well below the primary tools it complements.
+- **Position as an add-on, not a rival.** Buyers already pay $110–210/year for a primary tool. Asking them to drop it would mean matching screenshots and every platform; asking them to add a free companion that closes the Mac's known blind spots does not.
+- **Free, with public code, is a real differentiator.** Every competitor is closed and vendor-hosted. Inspectable code and a Watchdog the Partner owns are trust arguments no vendor can make.
+- **Access by request is the main barrier.** Competitors sell "install and invite a partner" in minutes. Nightloch is now hosted, but the Operator approves each Account ([ADR 0006](../adr/0006-a-hosted-service-for-people-the-operator-knows.md)). If charged, roughly $3–5/month would sit well below the primary tools it complements.
 - **Distribution through partners of the primary tools is plausible but unproven.** Ever Accountable offers custom integrations only as a business arrangement ([partnerships](https://everaccountable.com/partnerships/)). Recovery groups, counselors and accountability-partner communities are the more direct channel.
-- **macOS-only and Developer ID-signed outside the Mac App Store** fits the root daemon and Full Disk Access it needs; App Store distribution is unlikely to be workable.
+- **On the Mac, a Developer ID-signed installer outside the App Store** fits the root daemon and Full Disk Access it needs; App Store distribution is unlikely to be workable.
