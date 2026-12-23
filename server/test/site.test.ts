@@ -44,7 +44,8 @@ function setup(releaseFetcher?: typeof fetch) {
   const mail = new FakeMailSender();
   const worker = createWorker({ clock, mailSender: mail, releaseFetcher });
   const refreshReleases = () => worker.scheduled({ cron: "0 * * * *" } as ScheduledController, workerEnv());
-  const get = (url: string) => worker.fetch(new Request(url, { redirect: "manual" }), workerEnv());
+  const get = (url: string, envOverrides: Partial<Env> = {}) =>
+    worker.fetch(new Request(url, { redirect: "manual" }), workerEnv(envOverrides));
   const head = (url: string) => worker.fetch(new Request(url, { method: "HEAD" }), workerEnv());
   const request = (fields: Record<string, string>, envOverrides: Partial<Env> = {}) =>
     worker.fetch(
@@ -141,6 +142,19 @@ describe("nightloch.com", () => {
     const start = html.slice(html.indexOf('id="start"'), html.indexOf('id="questions"'));
     const steps = [...start.matchAll(/<h3>([^<]+)<\/h3>/g)].map((m) => m[1]);
     expect(steps).toEqual(["Request access", "Invite a partner", "Install on your Mac"]);
+  });
+
+  it("promises an email only for checks that send one", async () => {
+    const { get } = setup();
+    const page = async (DASHBOARD_ONLY_SIGNALS: string) => (await get("https://nightloch.com/", { DASHBOARD_ONLY_SIGNALS })).text();
+    const tuned = await page("tor_relay_connection,capture_hidden_window");
+    expect(tuned).toContain("Tor running on the Mac is emailed.");
+    expect(tuned).toContain("A connection to a Tor relay shows on the dashboard.");
+    expect(tuned).toContain("A window that opts out of screenshots shows on the dashboard.");
+    expect(tuned).toContain("Some checks only show on the dashboard");
+    const all = await page("");
+    expect(all).toContain("A connection to a Tor relay is emailed.");
+    expect(all).not.toContain("Some checks only show on the dashboard");
   });
 
   it("says the Android app is in testing, without offering it for download", async () => {
