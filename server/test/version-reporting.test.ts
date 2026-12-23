@@ -19,7 +19,7 @@ const START = Date.parse("2026-12-15T18:00:00Z") / 1000;
 const testEnv: Env = { ...env, OPERATOR_EMAIL: OPERATOR };
 
 function release(tag_name: string, overrides: { draft?: boolean; prerelease?: boolean; published_at?: string } = {}) {
-  const assets = tag_name.startsWith("v") ? [{ name: "Nightloch.pkg", state: "uploaded" }] : [];
+  const assets = [{ name: tag_name.startsWith("v") ? "Nightloch.pkg" : "Nightloch.apk", state: "uploaded" }];
   return { tag_name, draft: false, prerelease: false, published_at: "2026-12-15T12:00:00Z", assets, ...overrides };
 }
 
@@ -522,4 +522,34 @@ it("uses the Phone vocabulary for a recorded Offline Gap", async () => {
   const page = await request("/dashboard", undefined, cookie).then((res) => res.text());
   expect(page).toContain("The Phone was offline and Nightloch kept running");
   expect(page.includes("Mac was offline")).toBe(false);
+});
+
+it("updates Phones when the Mac designation lookup fails", async () => {
+  const phone = await enrollPhone();
+  await phoneHeartbeat(phone, "1.0.0");
+  await heartbeat("legacy", "Alex Mac", "1.0.0");
+  const cron = { cron: "0 * * * *" } as ScheduledController;
+  await worker.scheduled(cron, testEnv);
+  const candidate = createWorker({
+    ...overrides,
+    releaseFetcher: async (input) => String(input).endsWith("/latest")
+      ? new Response(null, { status: 503 })
+      : Response.json([release("v1.11.0"), release("android-v2.0.0")]),
+  });
+  await expect(candidate.scheduled(cron, testEnv)).rejects.toThrow("HTTP 503");
+  const page = await request("/dashboard", undefined, phone.cookie).then((response) => response.text());
+  expect(page).toContain("Pocket: Update available (Nightloch 2.0.0)");
+  expect(page).toContain("Alex Mac: Update available (Nightloch 1.10.0)");
+});
+
+it("skips Android Releases without a published APK", async () => {
+  const phone = await enrollPhone();
+  await phoneHeartbeat(phone, "1.0.0");
+  releases = [
+    release("android-v2.0.0"),
+    { ...release("android-v9.0.0", { published_at: "2026-12-15T13:00:00Z" }), assets: [] },
+  ];
+  await worker.scheduled({ cron: "0 * * * *" } as ScheduledController, testEnv);
+  const page = await request("/dashboard", undefined, phone.cookie).then((response) => response.text());
+  expect(page).toContain("Pocket: Update available (Nightloch 2.0.0)");
 });

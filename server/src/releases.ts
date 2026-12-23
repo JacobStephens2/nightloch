@@ -53,10 +53,11 @@ export async function refreshLatestReleases(db: D1Database, fetchReleases: typeo
       if (!version || !Number.isFinite(publishedAt)) continue;
 
       const kind = tag[1] === "v" ? "mac" : "phone";
-      if (kind === "mac") {
-        if (!release.assets?.some((asset) => asset.name === MAC_INSTALLER && asset.state === "uploaded")) continue;
-        macVersionsByTag.set(release.tag_name, version);
-      }
+      const hasInstaller = release.assets?.some(({ name, state }) =>
+        state === "uploaded" && (kind === "mac" ? name === MAC_INSTALLER : name.endsWith(".apk"))
+      );
+      if (!hasInstaller) continue;
+      if (kind === "mac") macVersionsByTag.set(release.tag_name, version);
       const previous = latest[kind];
       if (!previous || publishedAt > previous.publishedAt ||
           (publishedAt === previous.publishedAt && gt(version, previous.version))) {
@@ -66,22 +67,26 @@ export async function refreshLatestReleases(db: D1Database, fetchReleases: typeo
     next = response.headers.get("Link")?.match(/<([^>]+)>;\s*rel="next"/)?.[1];
   }
 
+  const phoneWrite = cacheRelease(db, "latest_phone_release", latest.phone?.version);
   let macVersion = latest.mac?.version;
-  if (macVersion !== undefined) {
-    // Preserve the Operator's latest designation when it points to a Mac installer.
-    const response = await fetchReleases(`${RELEASES_URL}/latest`, options);
-    if (response.ok) {
-      const { tag_name } = await response.json<Pick<GitHubRelease, "tag_name">>();
-      macVersion = macVersionsByTag.get(tag_name) ?? macVersion;
-    } else if (response.status !== 404) {
-      throw new Error(`Latest Release lookup returned HTTP ${response.status}`);
+  try {
+    if (macVersion !== undefined) {
+      // Preserve the Operator's latest designation when it points to a Mac installer.
+      const response = await fetchReleases(`${RELEASES_URL}/latest`, options);
+      if (response.ok) {
+        const { tag_name } = await response.json<Pick<GitHubRelease, "tag_name">>();
+        macVersion = macVersionsByTag.get(tag_name) ?? macVersion;
+      } else if (response.status !== 404) {
+        throw new Error(`Latest Release lookup returned HTTP ${response.status}`);
+      }
     }
+  } catch (error) {
+    // The list settled the Phone version even if the Mac designation is unavailable.
+    await phoneWrite.run();
+    throw error;
   }
 
-  await db.batch([
-    cacheRelease(db, "latest_release", macVersion),
-    cacheRelease(db, "latest_phone_release", latest.phone?.version),
-  ]);
+  await db.batch([cacheRelease(db, "latest_release", macVersion), phoneWrite]);
 }
 
 export async function latestReleaseVersions(db: D1Database): Promise<ReleaseVersions> {
