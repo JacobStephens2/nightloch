@@ -318,6 +318,115 @@ class AppChangesTest {
         assertEquals(listOf("install", "remove"), actions)
     }
 
+    @Test
+    fun aLaterInstallDoesNotTurnAnAlreadyReportedRemovalIntoAnInference() {
+        probe.install(notes)
+        AppChanges(probe, file).baselineForEnrollment()
+        probe.beforeAppList = { probe.remove(notes.packageName) }
+        val first = AppChanges(probe, file)
+        first.reconcile()
+        val removal = checkNotNull(first.nextRequest(phone))
+        assertEquals("remove", JsonParser.parseString(removal.body).asJsonObject["action"].asString)
+        first.accept(removal)
+
+        val probeWithLaterInstall = object : PhoneProbe by probe {
+            override fun existingApps(): List<ExistingApp> =
+                probe.existingApps().also { probe.install(notes) }
+        }
+        val second = AppChanges(probeWithLaterInstall, file)
+        second.reconcile()
+        assertNull("Only the old removal precedes the absent snapshot", second.nextRequest(phone))
+    }
+
+    @Test
+    fun aLaterLiveTransientInstallIsStillReportedAfterAnAcceptedInference() {
+        AppChanges(probe, file).baselineForEnrollment()
+        probe.install(notes)
+        probe.remove(notes.packageName)
+        val changes = AppChanges(probe, file)
+        changes.reconcile()
+        val recovered = checkNotNull(changes.nextRequest(phone))
+        assertTrue(JsonParser.parseString(recovered.body).asJsonObject["inferred"].asBoolean)
+        changes.accept(recovered)
+
+        probe.time = probe.time.plusSeconds(3600)
+        probe.install(notes)
+        probe.remove(notes.packageName)
+        changes.record(notes.packageName, added = true, replacing = false, archival = false)
+        changes.record(notes.packageName, added = false, replacing = false, archival = false)
+        val install = checkNotNull(changes.nextRequest(phone)) { "Later live install was lost" }
+        val body = JsonParser.parseString(install.body).asJsonObject
+        assertEquals("install", body["action"].asString)
+        assertTrue(body["timeExact"].asBoolean)
+        assertNull(body["inferred"])
+        changes.accept(install)
+        val removal = checkNotNull(changes.nextRequest(phone))
+        assertEquals("remove", JsonParser.parseString(removal.body).asJsonObject["action"].asString)
+    }
+
+    @Test
+    fun laterBroadcastsDoNotMergeIntoPreviouslyDeliveredInference() {
+        AppChanges(probe, file).baselineForEnrollment()
+        probe.install(notes)
+        probe.remove(notes.packageName)
+
+        val changes = AppChanges(probe, file)
+        changes.reconcile()
+        val recovered = checkNotNull(changes.nextRequest(phone))
+        assertTrue(JsonParser.parseString(recovered.body).asJsonObject["inferred"].asBoolean)
+        changes.accept(recovered)
+
+        probe.time = probe.time.plusSeconds(60)
+        probe.install(notes)
+        probe.remove(notes.packageName)
+        changes.record(notes.packageName, added = true, replacing = false, archival = false)
+        changes.record(notes.packageName, added = false, replacing = false, archival = false)
+
+        val exactActions = buildList {
+            while (true) {
+                val request = changes.nextRequest(phone) ?: break
+                val body = JsonParser.parseString(request.body).asJsonObject
+                assertTrue(body["timeExact"].asBoolean)
+                add(body["action"].asString)
+                changes.accept(request)
+            }
+        }
+        assertEquals(listOf("install", "remove"), exactActions)
+    }
+
+    @Test
+    fun oneNewCycleDuringReconcileIsInferredOnlyOnceAcrossRestarts() {
+        probe.install(notes)
+        val live = AppChanges(probe, file)
+        live.baselineForEnrollment()
+        val weather = AppFacts("com.example.weather")
+        probe.install(weather)
+        probe.remove(weather.packageName)
+        probe.remove(notes.packageName)
+        live.record(notes.packageName, added = false, replacing = false, archival = false)
+        live.accept(checkNotNull(live.nextRequest(phone)))
+
+        probe.beforeAppList = {
+            probe.install(notes)
+            probe.remove(notes.packageName)
+        }
+        val notesInferences = buildList {
+            repeat(2) {
+                val restarted = AppChanges(probe, file)
+                restarted.reconcile()
+                while (true) {
+                    val request = restarted.nextRequest(phone) ?: break
+                    val body = JsonParser.parseString(request.body).asJsonObject
+                    if (body["inferred"]?.asBoolean == true &&
+                        body.getAsJsonObject("app")["packageName"].asString == notes.packageName
+                    ) add(body["changeId"].asString)
+                    restarted.accept(request)
+                }
+            }
+        }
+        assertEquals(1, notesInferences.size)
+    }
+
     private fun assertContract(name: String, request: WireRequest) {
         assertEquals("/v1/app-change", request.path)
         assertEquals("pocket-id", request.headers["X-Nightloch-Mac-Id"])

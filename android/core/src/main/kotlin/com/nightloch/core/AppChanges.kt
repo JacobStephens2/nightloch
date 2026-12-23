@@ -42,30 +42,43 @@ class AppChanges(
         val nextSequence = changed?.nextSequence ?: sequence
         val installed = probe.existingApps().associateBy({ it.facts.packageName }, { it.facts })
         val duringScan = probe.changedPackages(nextSequence)
+        val cursorAfterSnapshot = duringScan?.nextSequence ?: nextSequence
         val seenAt = probe.now()
         val discoveries = buildMap {
             if (state.boot == null) return@buildMap
-            fun discover(action: String, facts: AppFacts, packageOnly: Boolean = false) {
-                val body = report(action, facts, seenAt, timeExact = false, inferred = packageOnly && action == "install")
-                put(facts.packageName, Recovery(action, facts, body, packageOnly))
+            fun discover(kind: RecoveryKind, facts: AppFacts) {
+                val body = report(kind.action, facts, seenAt, timeExact = false, inferred = kind.inferred)
+                put(facts.packageName, Recovery(kind, facts, body, cursorAfterSnapshot))
             }
+
+            val changesAfter = mutableMapOf<Int, PackageChanges?>()
+            fun changedBeforeCheckpoint(name: String, after: Int): Boolean {
+                if (after >= nextSequence) return false
+                val later = changesAfter.getOrPut(after) { probe.changedPackages(after) } ?: return false
+                // A newer occurrence can't justify a report under the earlier checkpoint.
+                // If Android's cursor moved, check whether this name changed past that checkpoint.
+                return name in later.packageNames && (later.nextSequence <= nextSequence ||
+                    name !in probe.changedPackages(nextSequence)?.packageNames.orEmpty())
+            }
+
             for ((name, facts) in installed) {
-                if (name !in state.apps) discover("install", facts)
+                if (name !in state.apps) discover(RecoveryKind.FOUND_INSTALL, facts)
             }
             for ((name, facts) in state.apps) {
-                if (name !in installed) discover("remove", facts)
+                if (name !in installed) discover(RecoveryKind.FOUND_REMOVAL, facts)
             }
             for (name in changed?.packageNames.orEmpty()) {
                 if (name in installed || name in state.apps) continue
                 val handledBefore = state.handledBefore[name].takeIf { sameBoot }
-                if (handledBefore != null && name !in probe.changedPackages(handledBefore)?.packageNames.orEmpty()) continue
+                if (handledBefore != null && !changedBeforeCheckpoint(name, handledBefore)) continue
                 val broadcastThrough = state.broadcastThrough[name].takeIf { sameBoot }
                 // A cursor may straddle a broadcast for this package. Infer only from a
                 // change after the cursor read at that broadcast, on the same boot.
                 val mayRepeatBroadcast = if (broadcastThrough != null) {
-                    name !in probe.changedPackages(broadcastThrough)?.packageNames.orEmpty()
+                    !changedBeforeCheckpoint(name, broadcastThrough)
                 } else sameBoot && name in state.observed
-                discover(if (mayRepeatBroadcast) "remove" else "install", AppFacts(name), packageOnly = true)
+                val kind = if (mayRepeatBroadcast) RecoveryKind.PACKAGE_ONLY_REMOVAL else RecoveryKind.INFERRED_INSTALL
+                discover(kind, AppFacts(name))
             }
         }
         // A removal discovered by the app list may be newer than the first cursor.
@@ -74,7 +87,7 @@ class AppChanges(
             gap.packageNames.filter { it in state.apps && it !in installed }.associateWith { gap.nextSequence }
         }.orEmpty()
         save(State(
-            boot, if (state.boot == null) duringScan?.nextSequence ?: nextSequence else nextSequence, installed,
+            boot, if (state.boot == null) cursorAfterSnapshot else nextSequence, installed,
             handledBefore = scanRemovals,
             pending = state.pending + discoveries.values.map { it.body },
         ))
@@ -87,19 +100,26 @@ class AppChanges(
         val seenAt = probe.now()
         val previous = state.apps[packageName]
         val current = if (added) probe.appFacts(packageName) else null
-        val recovery = recovered[packageName]
+        // Later broadcasts for the same package must report their own changes, even
+        // when the app is already gone by the time the install broadcast runs.
+        val recovery = recovered[packageName]?.takeUnless {
+            it.kind.inferred && packageName in probe.changedPackages(it.cursorAfterSnapshot)?.packageNames.orEmpty()
+        }
+        val inferred = recovery?.kind?.inferred == true
         val action = when {
             // An archived placeholder registered without an APK isn't a restored app.
             added && archival && current == null -> null
             added && (!replacing || previous == null) -> "install"
-            !added && (!archival || previous != null || recovery?.action == "remove" || recovery?.inferredInstall == true) -> "remove"
+            !added && (!archival || previous != null || recovery?.kind?.action == "remove" || inferred) -> "remove"
             else -> null
         }
-        val discovery = recovery?.takeIf { it.action == action && (!it.inferredInstall || current == null) }
-        val matchedInferredRemoval = recovery?.inferredInstall == true && action == "remove"
-        val removalAfterInstall = recovery?.takeIf { it.packageOnly && it.action == "remove" && action == "install" && current == null }
+        val discovery = recovery?.takeIf { it.kind.action == action && (!inferred || current == null) }
+        val matchedInferredRemoval = inferred && action == "remove"
+        val removalAfterInstall = recovery?.takeIf {
+            it.kind == RecoveryKind.PACKAGE_ONLY_REMOVAL && action == "install" && current == null
+        }
         val canUpgrade = discovery != null && discovery.body != offered && discovery.body in state.pending
-        val keepInferred = discovery?.inferredInstall == true && !canUpgrade
+        val keepInferred = discovery != null && inferred && !canUpgrade
         val facts = current ?: previous ?: discovery?.facts ?: AppFacts(packageName)
         val apps = when {
             !added -> state.apps - packageName
@@ -233,8 +253,13 @@ class AppChanges(
         val broadcastThrough: Map<String, Int> = emptyMap(),
     )
 
-    private data class Recovery(val action: String, val facts: AppFacts, val body: String, val packageOnly: Boolean) {
-        val inferredInstall get() = packageOnly && action == "install"
+    private data class Recovery(val kind: RecoveryKind, val facts: AppFacts, val body: String, val cursorAfterSnapshot: Int)
+
+    private enum class RecoveryKind(val action: String, val inferred: Boolean = false) {
+        FOUND_INSTALL("install"),
+        FOUND_REMOVAL("remove"),
+        PACKAGE_ONLY_REMOVAL("remove"),
+        INFERRED_INSTALL("install", inferred = true),
     }
 
     private companion object {
