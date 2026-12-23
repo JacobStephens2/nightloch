@@ -104,7 +104,14 @@ export function explainPhoneGap(
   previousSignedAt: number,
   resumedSignedAt: number
 ): GapExplanation {
-  const stops = evidence.stops.filter(({ at }) => at >= previousSignedAt && at <= resumedSignedAt);
+  // The signature can lag the server by the allowed clock skew. A stop inside this
+  // silence still counts when that lag places its timestamp after the signature.
+  const clockOffset = gap[0] - previousSignedAt;
+  const stops = evidence.stops.filter(({ at }) => {
+    const serverAt = at + clockOffset;
+    return (at >= previousSignedAt && at <= resumedSignedAt)
+      || (serverAt >= gap[0] && serverAt <= gap[1]);
+  });
   if (stops.some(({ reason }) => reason === "user")) {
     return { kind: "unexplained", detail: "Nightloch was stopped by the Monitored User" };
   }
@@ -113,7 +120,6 @@ export function explainPhoneGap(
   }
 
   // Match the prior receipt to its Phone timestamp. Recovery delivery time can vary.
-  const clockOffset = gap[0] - previousSignedAt;
   const toServerTime = ([start, end]: Interval): Interval => [
     start + clockOffset, Math.min(end, resumedSignedAt + 1) + clockOffset,
   ];
