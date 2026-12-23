@@ -23,6 +23,8 @@ internal class WorkerClient {
 
     fun checkIn(request: WireRequest): Boolean = post(request) { it.responseCode == HttpURLConnection.HTTP_OK }
 
+    fun reportAppChange(request: WireRequest): Boolean = post(request) { it.responseCode == HttpURLConnection.HTTP_OK }
+
     private fun <T> post(request: WireRequest, response: (HttpURLConnection) -> T): T {
         val connection = URL(BuildConfig.WORKER_ORIGIN + request.path).openConnection() as HttpURLConnection
         try {

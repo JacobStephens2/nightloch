@@ -4,13 +4,16 @@ import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Intent
+import com.nightloch.core.AppChanges
 import com.nightloch.core.PhoneCore
+import java.io.File
 import java.io.IOException
 import java.time.Instant
 
 internal class NightlochApplication : Application() {
     val probe by lazy { AndroidPhoneProbe(this) }
     val enrollment by lazy { EnrollmentStore(this) }
+    val appChanges by lazy { AppChanges(probe, File(noBackupFilesDir, "app-changes.json")) }
     val worker = WorkerClient()
     val observers = mutableSetOf<() -> Unit>()
     private val checkInPreferences by lazy { getSharedPreferences("check-in", MODE_PRIVATE) }
@@ -44,7 +47,7 @@ internal class NightlochApplication : Application() {
         Thread {
             val error = try {
                 enrollment.prepare()
-                val request = PhoneCore(probe).enroll(code, phoneName)
+                val request = PhoneCore(probe).enroll(code, phoneName, appChanges.baselineForEnrollment())
                 enrollment.write(worker.enroll(request, phoneName))
                 null
             } catch (rejection: EnrollmentRejected) {

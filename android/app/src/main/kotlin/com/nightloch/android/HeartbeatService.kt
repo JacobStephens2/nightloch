@@ -23,6 +23,7 @@ internal class HeartbeatService : Service() {
             .apply { setReferenceCounted(false) }
     }
     private var started = false
+    private var appChanges: AppChangeReporter? = null
 
     override fun onBind(intent: Intent?) = null
 
@@ -44,6 +45,7 @@ internal class HeartbeatService : Service() {
                     app.reportCheckIn(getString(R.string.enrollment_unavailable))
                     stopSelf()
                 } else {
+                    appChanges = AppChangeReporter(app, phone, executor).also { it.start() }
                     checkIn(phone)
                 }
             }
@@ -81,6 +83,7 @@ internal class HeartbeatService : Service() {
 
     override fun onDestroy() {
         started = false
+        appChanges?.stop()
         timer.removeCallbacksAndMessages(null)
         executor.shutdownNow()
         if (wakeLock.isHeld) wakeLock.release()
