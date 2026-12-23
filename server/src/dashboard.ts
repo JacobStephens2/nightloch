@@ -15,8 +15,8 @@ import { DEVICE_KIND_LABEL, DeviceKind, DeviceSupportDetails, deviceSupportDetai
 import { PHONE_CHECKS, PHONE_DASHBOARD_ONLY_CHECKS, phoneReading } from "./phoneMonitors";
 import { latestReleaseVersion } from "./releases";
 import { Coverage, coverageBetween, formatDurationMinutes } from "./report";
-import { formatEastern } from "./time";
-import { DEVICE_ADMIN_DISABLED, Env, EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, HeartbeatMonitors, MonitorSnapshot } from "./types";
+import { formatAppChangeTime, formatEastern } from "./time";
+import { DEVICE_ADMIN_DISABLED, Env, EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, HeartbeatMonitors, MonitorSnapshot, WATCHED_APP_INSTALL } from "./types";
 
 const EPISODE_WINDOW_DAYS = 14;
 const COVERAGE_WINDOW_DAYS = 7;
@@ -31,6 +31,7 @@ const CONVERSATION_SIGNALS: EpisodeSignal[] = [
   "phone_monitor_down",
   "heartbeat_gap",
   DEVICE_ADMIN_DISABLED,
+  WATCHED_APP_INSTALL,
 ];
 /** The same rule in SQL. A gap the Mac explained as offline time isn't one. Bind CONVERSATION_SIGNALS. */
 const NEEDS_CONVERSATION_SQL = `(explained = 0 AND signal IN (${CONVERSATION_SIGNALS.map(() => "?").join(", ")}))`;
@@ -52,6 +53,9 @@ interface EpisodeRow {
   explained: number;
   talked_at: number | null;
   talked_by: string | null;
+  app_change_id: string | null;
+  app_removed_at_ms: number | null;
+  app_removal_time_exact: number | null;
 }
 
 interface MacRow {
@@ -70,9 +74,11 @@ function formatEasternDateTime(epochSec: number): string {
   return formatEastern(epochSec, { ...DAY_AND_ZONE, ...TIME });
 }
 
-function renderEasternTime(epochMs: number, precision: Intl.DateTimeFormatOptions = {}): string {
+function renderEasternTime(
+  epochMs: number,
+  time = formatEastern(epochMs / 1000, { ...DAY_AND_ZONE, year: "numeric", ...TIME })
+): string {
   const date = new Date(epochMs).toISOString();
-  const time = formatEastern(epochMs / 1000, { ...DAY_AND_ZONE, year: "numeric", ...TIME, ...precision });
   return `<time datetime="${date}">${escapeHtml(time)}</time>`;
 }
 
@@ -138,10 +144,7 @@ async function renderAppChanges(
   const items = changes.map((change) => {
     const phone = phoneLabels.get(change.phone_id) ?? `${change.phone_name} (${change.phone_id}, Departed)`;
     const action = change.action === "install" ? "Installed" : "Removed";
-    const precision: Intl.DateTimeFormatOptions = {};
-    if (change.time_exact && change.seen_at_ms % 60_000 !== 0) precision.second = "2-digit";
-    if (change.time_exact && change.seen_at_ms % 1000 !== 0) precision.fractionalSecondDigits = 3;
-    const when = renderEasternTime(change.seen_at_ms, precision);
+    const when = renderEasternTime(change.seen_at_ms, formatAppChangeTime(change.seen_at_ms, Boolean(change.time_exact)));
     const timing = change.time_exact ? when : `Found ${when} · Exact time unknown`;
     const late = change.reported_late ? " · Reported late" : "";
     const app = change.display_name ?? change.package_name;
@@ -158,6 +161,7 @@ async function renderAppChanges(
 /** "Dec 11, 11:34 AM – 12:25 PM EST (50m)", or a single time for one sighting. */
 function formatWhen(e: EpisodeRow, nowSec: number): string {
   if (e.ended_at === null) {
+    if (e.app_change_id !== null) return escapeHtml(formatEasternDateTime(e.started_at));
     const status = endsOnRecovery(e.signal)
       ? `<span class="bad">Ongoing</span>`
       : `<span class="muted">${escapeHtml(formatSightingStatus(e, nowSec))}</span>`;
@@ -177,14 +181,14 @@ function signalLabel(signal: string): string {
 
 function deliveryNote(env: Env, hasPhone: boolean): string {
   const dashboardOnly = dashboardOnlySignals(env);
-  if (dashboardOnly.length === 0 && !hasPhone) return "";
   const stillEmailed = (Object.keys(SIGNAL_LABELS) as EpisodeSignal[])
+    .filter((signal) => signal !== WATCHED_APP_INSTALL)
     .filter((signal) => {
       const phoneOnly = PHONE_ONLY_DELIVERY.get(signal);
       return phoneOnly ? hasPhone && phoneOnly === "email" : !dashboardOnly.includes(signal);
     })
     .map((signal) => PHONE_ONLY_DELIVERY.has(signal) ? `${signalLabel(signal)} on a Phone` : signalLabel(signal));
-  const emailed = [...stillEmailed, "uninstalls", "config changes"];
+  const emailed = [...stillEmailed, "Watched App installs", "uninstalls", "config changes"];
   const tuned = dashboardOnly.length > 0
     ? `<br>Shown only here while being tuned: ${escapeHtml(dashboardOnly.map(signalLabel).join("; "))}.` : "";
   const phone = hasPhone
@@ -267,11 +271,13 @@ async function markTalked(request: Request, env: Env, viewer: DashboardViewer, n
   const form = await request.formData();
   const undo = form.get("undo") === "1";
   await env.DB.prepare(
-    `UPDATE episodes SET talked_at = ?, talked_by = ?
-     WHERE account_id = ? AND id = ? AND ended_at IS NOT NULL AND false_alarm IS NULL AND talked_at IS ${undo ? "NOT NULL" : "NULL"}
+    `UPDATE episodes SET talked_at = ?, talked_by = ?, ended_at = COALESCE(ended_at, app_install_deadline)
+     WHERE account_id = ? AND id = ?
+       AND (ended_at IS NOT NULL OR app_install_deadline <= ?)
+       AND false_alarm IS NULL AND talked_at IS ${undo ? "NOT NULL" : "NULL"}
        AND ${NEEDS_CONVERSATION_SQL}`
   )
-    .bind(undo ? null : nowSec, undo ? null : partnerName, accountId, Number(form.get("id")), ...CONVERSATION_SIGNALS)
+    .bind(undo ? null : nowSec, undo ? null : partnerName, accountId, Number(form.get("id")), nowSec, ...CONVERSATION_SIGNALS)
     .run();
   return redirect(dashboard);
 }
@@ -296,14 +302,21 @@ function talkedCell(e: EpisodeRow, viewer: DashboardViewer, nowSec: number): str
   return viewer.partnerName !== null ? talkedForm(e, viewer.accountId, false) : `<span class="muted">Waiting for a Partner to confirm you talked</span>`;
 }
 
-type MacLabel = (mac: Pick<EpisodeRow, "mac_id" | "mac_name">) => string;
+type EpisodeDeviceLabel = (episode: EpisodeRow) => string;
 
-function renderEpisodes(episodes: EpisodeRow[], macLabel: MacLabel | undefined, nowSec: number, lastCell?: (e: EpisodeRow) => string): string {
+function episodeDetail(e: EpisodeRow): string {
+  if (e.app_change_id === null) return escapeHtml(e.detail ?? "");
+  if (e.app_removed_at_ms === null) return "Still installed";
+  const when = renderEasternTime(e.app_removed_at_ms, formatAppChangeTime(e.app_removed_at_ms, Boolean(e.app_removal_time_exact)));
+  return e.app_removal_time_exact ? `Removed ${when}` : `Removal found ${when} · Exact time unknown`;
+}
+
+function renderEpisodes(episodes: EpisodeRow[], macLabel: EpisodeDeviceLabel | undefined, nowSec: number, lastCell?: (e: EpisodeRow) => string): string {
   const rows = episodes
     .map(
       (e) => `<tr>
 <td>${formatWhen(e, nowSec)}</td>
-<td>${escapeHtml(e.explained ? "Offline Gap" : signalLabel(e.signal))}<br><span class="muted">${escapeHtml(e.detail ?? "")}</span></td>
+<td>${escapeHtml(e.explained ? "Offline Gap" : signalLabel(e.signal))}<br><span class="muted">${episodeDetail(e)}</span></td>
 <td>${escapeHtml(e.subject)}</td>${macLabel ? `\n<td>${escapeHtml(macLabel(e))}</td>` : ""}
 <td><span class="tag">${e.delivery === "dashboard" ? "Dashboard only" : "Emailed"}</span></td>${lastCell ? `\n<td>${lastCell(e)}</td>` : ""}
 </tr>`
@@ -312,7 +325,7 @@ function renderEpisodes(episodes: EpisodeRow[], macLabel: MacLabel | undefined, 
   return `<div class="episode-table" role="region" aria-label="Episodes" tabindex="0"><table><tr><th>When</th><th>What</th><th>App / check</th>${macLabel ? "<th>Device</th>" : ""}<th>Delivery</th>${lastCell ? "<th>Conversation</th>" : ""}</tr>${rows}</table></div>`;
 }
 
-function renderFalseAlarms(episodes: EpisodeRow[], macLabel: MacLabel | undefined, nowSec: number): string {
+function renderFalseAlarms(episodes: EpisodeRow[], macLabel: EpisodeDeviceLabel | undefined, nowSec: number): string {
   if (episodes.length === 0) return "";
   const groups = new Map<string, EpisodeRow[]>();
   for (const e of episodes) {
@@ -475,6 +488,7 @@ function renderCoverage(coverage: Coverage): string {
 async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number, enrollmentCode?: string): Promise<Response> {
   const { accountId } = viewer;
   const registeredDevices = await deviceSupportDetails(env.DB, accountId);
+  const registeredLabels = new Map(registeredDevices.map((mac) => [mac.mac_id, mac.mac_label]));
   const macLabels = new Map(registeredDevices.filter((mac) => mac.last_heartbeat_at !== null)
     .map((mac) => [mac.mac_id, mac.mac_label]));
   const { results: macs } = await env.DB.prepare(
@@ -517,16 +531,22 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
   ).bind(accountId).all<{ mac_id: string; kind: string; received_at: number }>();
 
   // The order decides what the limit drops: false alarms first, Tor and outages last.
+  const episodeCutoff = nowSec - EPISODE_WINDOW_DAYS * 86_400;
   const { results: episodes } = await env.DB.prepare(
-    `SELECT id, mac_id, mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery, false_alarm, explained, talked_at, talked_by
-     FROM episodes
-     WHERE account_id = ? AND (started_at >= ? OR ended_at IS NULL OR ended_at >= ?)
+    `SELECT e.id, e.mac_id, e.mac_name, e.signal, e.subject, e.detail, e.started_at, e.last_seen_at,
+            COALESCE(e.ended_at, CASE WHEN e.app_install_deadline <= ? THEN e.app_install_deadline END) AS ended_at,
+            e.delivery, e.false_alarm, e.explained, e.talked_at, e.talked_by, e.app_change_id,
+            removal.seen_at_ms AS app_removed_at_ms, removal.time_exact AS app_removal_time_exact
+     FROM episodes e LEFT JOIN app_changes removal
+       ON removal.phone_id = e.mac_id AND removal.change_id = e.app_removal_id
+     WHERE e.account_id = ? AND (e.started_at >= ? OR e.ended_at IS NULL OR e.ended_at >= ? OR e.app_install_reported_at >= ?)
      ORDER BY false_alarm IS NOT NULL,
               NOT ${NEEDS_CONVERSATION_SQL},
+              MAX(started_at, COALESCE(app_install_reported_at, started_at)) DESC,
               started_at DESC
      LIMIT ${EPISODE_LIMIT}`
   )
-    .bind(accountId, nowSec - EPISODE_WINDOW_DAYS * 86_400, nowSec - EPISODE_WINDOW_DAYS * 86_400, ...CONVERSATION_SIGNALS)
+    .bind(nowSec, accountId, episodeCutoff, episodeCutoff, episodeCutoff, ...CONVERSATION_SIGNALS)
     .all<EpisodeRow>();
 
   const coverage = await coverageBetween(env.DB, accountId, nowSec - COVERAGE_WINDOW_DAYS * 86_400, nowSec);
@@ -541,8 +561,11 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
   const other = open.filter((e) => !needsConversation(e));
   const falseAlarms = episodes.filter((e) => e.false_alarm !== null);
   const showMac = new Set([...macs, ...episodes].map((r) => r.mac_id)).size > 1;
-  const macLabel: MacLabel = ({ mac_id, mac_name }) => macLabels.get(mac_id) ?? mac_name;
-  const episodeMacLabel = showMac ? macLabel : undefined;
+  const macLabel = ({ mac_id, mac_name }: Pick<EpisodeRow, "mac_id" | "mac_name">) => macLabels.get(mac_id) ?? mac_name;
+  const episodeMacLabel = showMac || episodes.some((e) => e.app_change_id !== null)
+    ? (e: EpisodeRow) => e.app_change_id === null ? macLabel(e)
+      : registeredLabels.get(e.mac_id) ?? `${e.mac_name} (${e.mac_id}, Departed)`
+    : undefined;
 
   const problems = [
     ...uninstalls.map((u) => `Nightloch was uninstalled from ${u.mac_name} on ${formatEasternDateTime(u.uninstalled_at)}`),
@@ -555,7 +578,7 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
       return [];
     })),
     ...open
-      .filter((e) => e.ended_at === null && !endsOnRecovery(e.signal) && nowSec <= sightingDeadline(e))
+      .filter((e) => e.ended_at === null && e.app_change_id === null && !endsOnRecovery(e.signal) && nowSec <= sightingDeadline(e))
       .map((e) => `${signalLabel(e.signal)}: ${e.subject}, last seen ${formatEasternDateTime(e.last_seen_at)}`),
   ];
   const past = conversation.filter((e) => e.ended_at !== null).length;

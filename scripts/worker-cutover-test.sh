@@ -114,7 +114,7 @@ it("preserves a sleep notice and the existing session after the switch and clean
   const statements = cleanup.replace(/^--.*$/gm, "").split(";").map((sql) => sql.trim()).filter(Boolean);
   await env.DB.batch(statements.map((sql) => env.DB.prepare(sql)));
   now += 20 * 60;
-  await current.scheduled(minute, env);
+  await current.scheduled(minute, { ...env, WATCHED_APP_PACKAGES: "example.watched" });
   const dashboard = await current.fetch(new Request(origin + "/dashboard", { headers: { Cookie: cookie } }), env);
   expect(dashboard.status).toBe(200);
   const page = await dashboard.text();
@@ -124,7 +124,13 @@ it("preserves a sleep notice and the existing session after the switch and clean
   expect(sent).toEqual([expect.objectContaining({
     to: [partner],
     subject: "Accountability check-in needed (server config)",
-    text: "Nightloch server configuration changed:\n\nPhone Heartbeat Gap threshold added: 30 minutes.",
+    text: [
+      "Nightloch server configuration changed:\n",
+      "Phone Heartbeat Gap threshold added: 30 minutes.",
+      "Watched App packages changed:",
+      "  old: (none)",
+      "  new: example.watched",
+    ].join("\n"),
   })]);
 });
 EOF

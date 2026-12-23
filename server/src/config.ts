@@ -8,6 +8,7 @@ import {
   HEARTBEAT_GAP_THRESHOLD_SECONDS,
   PHONE_HEARTBEAT_GAP_THRESHOLD_SECONDS,
 } from "./types";
+import { watchedAppPackages } from "./watchedApps";
 
 interface SecretSummary {
   present: boolean;
@@ -23,6 +24,8 @@ interface ConfigSnapshot {
   episodeCloseThresholdSeconds: number;
   /** Absent in baselines written before dashboard-only delivery existed. */
   dashboardOnlySignals?: string[];
+  /** Absent in baselines written before Watched App Alerts. */
+  watchedAppPackages?: string[];
   secrets: {
     RESEND_API_KEY: SecretSummary;
   };
@@ -36,11 +39,9 @@ async function summarizeSecret(value: string | undefined): Promise<SecretSummary
   return { present: true, fingerprint: full.slice(0, 12) };
 }
 
-function diffDeliveryPolicy(prev: ConfigSnapshot, next: ConfigSnapshot): string | null {
-  const before = prev.dashboardOnlySignals ?? [];
-  const after = next.dashboardOnlySignals ?? [];
+function diffList(label: string, before: string[] = [], after: string[] = []): string | null {
   if (JSON.stringify(before) === JSON.stringify(after)) return null;
-  return `Signals recorded on the dashboard but no longer emailed changed:\n  old: ${before.join(", ") || "(none)"}\n  new: ${after.join(", ") || "(none)"}`;
+  return `${label} changed:\n  old: ${before.join(", ") || "(none)"}\n  new: ${after.join(", ") || "(none)"}`;
 }
 
 function diffConfigs(prev: ConfigSnapshot, next: ConfigSnapshot & { phoneHeartbeatGapThresholdSeconds: number }): string[] {
@@ -75,8 +76,11 @@ function diffConfigs(prev: ConfigSnapshot, next: ConfigSnapshot & { phoneHeartbe
     );
   }
 
-  const deliveryChange = diffDeliveryPolicy(prev, next);
+  const deliveryChange = diffList("Signals recorded on the dashboard but no longer emailed",
+    prev.dashboardOnlySignals, next.dashboardOnlySignals);
   if (deliveryChange) changes.push(deliveryChange);
+  const watchedAppsChange = diffList("Watched App packages", prev.watchedAppPackages, next.watchedAppPackages);
+  if (watchedAppsChange) changes.push(watchedAppsChange);
 
   const oldResend = prev.secrets.RESEND_API_KEY;
   const newResend = next.secrets.RESEND_API_KEY;
@@ -111,6 +115,7 @@ export async function checkConfigChanges(
   }>();
   const resend = await summarizeSecret(env.RESEND_API_KEY);
   const dashboardOnly = dashboardOnlySignals(env);
+  const watchedPackages = watchedAppPackages(env);
   const updates: D1PreparedStatement[] = [];
 
   for (const account of accounts) {
@@ -123,6 +128,7 @@ export async function checkConfigChanges(
       phoneHeartbeatGapThresholdSeconds: PHONE_HEARTBEAT_GAP_THRESHOLD_SECONDS,
       episodeCloseThresholdSeconds: EPISODE_CLOSE_THRESHOLD_SECONDS,
       dashboardOnlySignals: dashboardOnly,
+      watchedAppPackages: watchedPackages,
       secrets: { RESEND_API_KEY: resend },
     } satisfies ConfigSnapshot;
     const snapshotJson = JSON.stringify(snapshot);
