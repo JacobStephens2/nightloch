@@ -25,7 +25,7 @@ import { authenticateDevice, DEVICE_KIND_LABEL, Device } from "./macs";
 import { defaultOnionooFetcher, getRelayStateForAgent, refreshTorRelays } from "./onionoo";
 import { parsePhoneGapHistory } from "./phoneGaps";
 import { deliverPhoneMonitorAlerts, recordPhoneMonitorReadings } from "./phoneMonitors";
-import { refreshLatestRelease, RELEASE_REFRESH_CRON } from "./releases";
+import { refreshLatestReleases, RELEASE_REFRESH_CRON } from "./releases";
 import { REPORT_HISTORY_DAYS, rollupAndPrune, sendWeeklyReports } from "./report";
 import {
   Clock,
@@ -492,7 +492,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
 
     async scheduled(event: ScheduledController, env: Env): Promise<void> {
       if (event.cron === RELEASE_REFRESH_CRON) {
-        await refreshLatestRelease(env.DB, overrides.releaseFetcher);
+        await refreshLatestReleases(env.DB, overrides.releaseFetcher);
         return;
       }
 

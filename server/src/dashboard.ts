@@ -13,7 +13,7 @@ import { escapeHtml, htmlPage, redirect } from "./html";
 import { handleAcceptInvitation, handleInvite, invitationLanding, renderPartners } from "./invitations";
 import { DEVICE_KIND_LABEL, DeviceKind, DeviceSupportDetails, deviceSupportDetails } from "./macs";
 import { PHONE_CHECKS, PHONE_DASHBOARD_ONLY_CHECKS, phoneReading } from "./phoneMonitors";
-import { latestReleaseVersion } from "./releases";
+import { latestReleaseVersions, ReleaseVersions } from "./releases";
 import { Coverage, coverageBetween, formatDurationMinutes } from "./report";
 import { formatAppChangeTime, formatEastern } from "./time";
 import { DEVICE_ADMIN_DISABLED, Env, EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, HeartbeatMonitors, MonitorSnapshot, WATCHED_APP_INSTALL } from "./types";
@@ -112,12 +112,12 @@ async function renderOperatorDeviceSupport(request: Request, env: Env, nowSec: n
 ${rows || '<tr><td colspan="5" class="muted">No registered Devices.</td></tr>'}</table>`);
 }
 
-function renderMacUpdateNotices(macs: DeviceSupportDetails[], latest: string | null): string {
-  if (!latest) return "";
-  return macs
-    .filter((mac) => mac.kind === "mac" && mac.agent_version !== null && lt(mac.agent_version, latest))
-    .map((mac) => `<p class="note">${escapeHtml(mac.mac_label)}: Update available (Nightloch ${escapeHtml(latest)}).</p>`)
-    .join("\n");
+function renderUpdateNotices(devices: DeviceSupportDetails[], versions: ReleaseVersions): string {
+  return devices.map((device) => {
+    const latest = versions[device.kind];
+    if (!latest || !device.agent_version || !lt(device.agent_version, latest)) return "";
+    return `<p class="note">${escapeHtml(device.mac_label)}: Update available (Nightloch ${escapeHtml(latest)}).</p>`;
+  }).filter(Boolean).join("\n");
 }
 
 function renderVersionChanges(changes: MacVersionChange[], macLabels: Map<string, string>): string {
@@ -621,7 +621,7 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
 <p>Monitored User: ${escapeHtml(viewer.monitoredUserEmail || "Address unavailable")}</p>
 <form method="post" action="${accountPath(accountId, "/logout")}" class="muted">Signed in as ${escapeHtml(viewer.email)} · <a href="${accountPath(accountId, "/dashboard/emails")}">Emails sent</a> · <a href="${SIGN_IN_FORM_PATH}">Request another sign-in link</a> · <button type="submit">Sign out</button></form>
 <div class="note">${headline}</div>
-${renderMacUpdateNotices(registeredDevices, await latestReleaseVersion(env.DB))}
+${renderUpdateNotices(registeredDevices, await latestReleaseVersions(env.DB))}
 <h2>Needs a conversation (last ${EPISODE_WINDOW_DAYS} days)</h2>
 ${conversation.length > 0 ? renderEpisodes(conversation, episodeMacLabel, nowSec, lastCell) : `<p class="muted">${talked.length > 0 ? "Nothing waiting." : "Nothing recorded."}</p>`}
 ${talked.length > 0 ? `<details><summary>Talked about <span class="tag">${talked.length}</span></summary>${renderEpisodes(talked, episodeMacLabel, nowSec, lastCell)}</details>` : ""}
