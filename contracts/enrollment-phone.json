@@ -1,5 +1,25 @@
 {
   "code": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
   "kind": "phone",
-  "macName": "Pocket"
+  "macName": "Pocket",
+  "existingApps": [
+    {
+      "packageName": "com.example.harbor",
+      "displayName": "Harbor Browser",
+      "opensWebLinks": true,
+      "enabled": true
+    },
+    {
+      "packageName": "com.example.lookout",
+      "displayName": "Lookout Browser",
+      "opensWebLinks": true,
+      "enabled": false
+    },
+    {
+      "packageName": "com.example.paper",
+      "displayName": "Paper Notes",
+      "opensWebLinks": false,
+      "enabled": true
+    }
+  ]
 }

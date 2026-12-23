@@ -1,7 +1,9 @@
+import { appText, readAppFacts } from "./appFacts";
 import { randomToken, sha256Hex, TOKEN_PATTERN } from "./crypto";
 import { MailSenderForAccount } from "./email";
 import { DEVICE_KIND_LABEL } from "./macs";
 import { Clock, Env } from "./types";
+import { isWatchedApp, watchedAppPackages } from "./watchedApps";
 
 const CODE_TTL_SECONDS = 24 * 60 * 60;
 const CLAIM_LEASE_SECONDS = 60 * 60;
@@ -30,11 +32,35 @@ function enrollmentResponse(body: { error: string } | { macId: string; signingKe
   return Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
 }
 
+function enrollmentWatchedApps(value: unknown, env: Env): string[] | null {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) return null;
+  const packages = watchedAppPackages(env);
+  const names = new Map<string, string>();
+  for (const entry of value) {
+    const app = readAppFacts(entry);
+    if (!app) return null;
+    // Link-handling capability includes apps that are turned off.
+    if (isWatchedApp(app, packages) && !names.has(app.packageName)) {
+      names.set(app.packageName, appText(app.displayName, 128) ?? app.packageName);
+    }
+  }
+  return [...names.keys()].sort().map((packageName) => names.get(packageName)!);
+}
+
+export async function accountEnrollmentWatchedApps(db: D1Database, accountId: number): Promise<Map<string, string[]>> {
+  const { results } = await db.prepare(
+    `SELECT id, enrollment_watched_apps FROM macs
+     WHERE account_id = ? AND kind = 'phone' AND enrollment_watched_apps IS NOT NULL`
+  ).bind(accountId).all<{ id: string; enrollment_watched_apps: string }>();
+  return new Map(results.map(({ id, enrollment_watched_apps }) => [id, JSON.parse(enrollment_watched_apps) as string[]]));
+}
+
 export async function handleEnrollment(
   request: Request, env: Env, clock: Clock, mailSenderFor: MailSenderForAccount
 ): Promise<Response> {
   const invalid = () => enrollmentResponse({ error: "Enrollment Code unavailable. Check the code and make sure your Account has an active Partner." }, 400);
-  let payload: { code?: unknown; macName?: unknown; kind?: unknown } | null;
+  let payload: { code?: unknown; macName?: unknown; kind?: unknown; existingApps?: unknown } | null;
   try {
     payload = await request.json();
   } catch {
@@ -50,6 +76,15 @@ export async function handleEnrollment(
   const device = DEVICE_KIND_LABEL[kind];
   if (!macName || macName.length > MAX_MAC_NAME_LENGTH || MAC_NAME_CONTROL.test(macName)) {
     return enrollmentResponse({ error: `Give the ${device} a name (up to ${MAX_MAC_NAME_LENGTH} characters).` }, 400);
+  }
+  const watchedApps = kind === "phone" ? enrollmentWatchedApps(payload?.existingApps, env) : [];
+  if (!watchedApps) return enrollmentResponse({ error: "Invalid existing apps for the Phone." }, 400);
+  const enrollmentApps = watchedApps.length ? JSON.stringify(watchedApps) : null;
+  let noticeText = `A request was made to add a ${device} named ${macName} to this Nightloch Account. The ${device} will appear on the Dashboard once enrollment finishes.`;
+  if (kind === "phone") {
+    noticeText += watchedApps.length
+      ? `\n\nWatched Apps already on this Phone:\n${watchedApps.map((name) => `- ${name}`).join("\n")}`
+      : "\n\nNo Watched Apps were reported as already on this Phone.";
   }
 
   const nowSec = () => Math.floor(clock.now().getTime() / 1000);
@@ -73,7 +108,7 @@ export async function handleEnrollment(
     for (let round = 0; round < MAX_NOTIFICATION_ROUNDS; round++) {
       const notice = await sender.notifyPartners(
         `Nightloch: ${device} enrollment`,
-        `A request was made to add a ${device} named ${macName} to this Nightloch Account. The ${device} will appear on the Dashboard once enrollment finishes.`,
+        noticeText,
         { alreadyNotified: notified, idempotencyScope: `enrollment/${codeHash}` }
       );
       if (notice && !notice.cc.length) return invalid();
@@ -84,15 +119,15 @@ export async function handleEnrollment(
       // accepted, tell the new Partner in the next round before creating the Mac.
       const [created] = await db.batch([
         db.prepare(
-          `INSERT INTO macs (id, account_id, signing_key, name, added_at, kind)
-           SELECT ?, account_id, ?, ?, ?, ? FROM enrollment_codes
+          `INSERT INTO macs (id, account_id, signing_key, name, added_at, kind, enrollment_watched_apps)
+           SELECT ?, account_id, ?, ?, ?, ?, ? FROM enrollment_codes
            WHERE code_hash = ? AND claim_id = ?
              AND EXISTS (SELECT 1 FROM partners WHERE account_id = enrollment_codes.account_id AND active = 1)
              AND NOT EXISTS (
                SELECT 1 FROM partners WHERE account_id = enrollment_codes.account_id AND active = 1
                  AND email NOT IN (SELECT value FROM json_each(?))
              )`
-        ).bind(macId, signingKey, macName, nowSec(), kind, codeHash, macId, JSON.stringify([...notified])),
+        ).bind(macId, signingKey, macName, nowSec(), kind, enrollmentApps, codeHash, macId, JSON.stringify([...notified])),
         db.prepare(
           "DELETE FROM enrollment_codes WHERE code_hash = ? AND claim_id = ? AND EXISTS (SELECT 1 FROM macs WHERE id = ?)"
         ).bind(codeHash, macId, macId),

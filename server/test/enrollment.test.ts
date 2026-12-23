@@ -60,11 +60,11 @@ function setup(deliver?: (message: EmailMessage, idempotencyKey?: string) => Pro
     expect(code).toBeDefined();
     return code!;
   }
-  function enroll(code: string, macName = MAC_NAME, kind?: string) {
+  function enroll(code: string, macName = MAC_NAME, kind?: string, existingApps?: unknown) {
     return request("/v1/enroll", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ code, macName, kind }),
+      body: JSON.stringify({ code, macName, kind, existingApps }),
     });
   }
   async function checkIn(macId: string, key: string, payload: object = { ...heartbeat, macName: MAC_NAME }, path = "/v1/heartbeat") {
@@ -94,7 +94,7 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   await env.DB.batch([
-    ...["enrollment_codes", "heartbeats", "sessions", "login_tokens", "sent_emails", "mac_monitor_states",
+    ...["enrollment_codes", "heartbeats", "sessions", "login_tokens", "sent_emails", "mac_monitor_states", "app_changes",
       "mac_gap_state", "mac_coverage_rollups", "episodes", "mac_departures", "account_departures", "partners", "account_report_state"]
       .map((table) => env.DB.prepare(`DELETE FROM ${table}`)),
     env.DB.prepare("DELETE FROM macs WHERE id <> 'legacy'"),
@@ -121,7 +121,9 @@ it("enrolls a Mac whose key checks in only for the Account that issued the code"
   expect(signingKey).not.toBe(code);
   expect(sent[0].subject).toBe(ENROLLMENT_NOTICE);
   expect(sent.map(({ to, cc }) => ({ to, cc }))).toEqual([{ to: [PARTNER, OTHER_PARTNER], cc: [MONITORED] }]);
-  expect(sent[0].text).toContain(MAC_NAME);
+  expect(sent[0].text).toBe(
+    "A request was made to add a Mac named Workshop Mac to this Nightloch Account. The Mac will appear on the Dashboard once enrollment finishes."
+  );
   expect(sent[0].text).not.toContain(signingKey);
   expect(sent[0].text).not.toContain(code);
 
@@ -167,6 +169,119 @@ it("tells only the enrolling Account's Partners about the Phone before returning
   expect((await checkIn(macId, env.HMAC_SECRET, phoneHeartbeat)).status).toBe(401);
   expect(await (await dashboard(owner)).text()).toContain(phoneHeartbeat.macName);
   expect(await (await dashboard(otherAccount, "/dashboard")).text()).not.toContain(phoneHeartbeat.macName);
+});
+
+const existingApps = [
+  ...phoneEnrollment.existingApps,
+  { packageName: "com.example.bank", displayName: "Sample Bank", opensWebLinks: false },
+  { packageName: "com.example.steps", displayName: "Sample Fitness", opensWebLinks: false },
+];
+
+it("names only the existing Watched Apps in one Phone enrollment email", async () => {
+  const { enroll, generateCode, sent, signIn } = setup();
+  const owner = await signIn(MONITORED);
+  const response = await enroll(await generateCode(owner), phoneEnrollment.macName, phoneEnrollment.kind, existingApps);
+
+  expect(response.status).toBe(201);
+  expect(sent).toHaveLength(1);
+  expect(sent[0].subject).toBe("Nightloch: Phone enrollment");
+  expect(sent[0].text).toContain("Harbor Browser");
+  expect(sent[0].text).toContain("Lookout Browser");
+  for (const app of existingApps.filter((app) => !app.opensWebLinks)) {
+    expect(sent[0].text).not.toContain(app.displayName);
+    expect(sent[0].text).not.toContain(app.packageName);
+  }
+});
+
+it("shows the Watched Apps once with the Phone and treats a later removal as an App Change", async () => {
+  const { advance, checkIn, dashboard, enroll, generateCode, sent, signIn, timestamp } = setup();
+  const owner = await signIn(MONITORED);
+  const partner = await signIn(PARTNER);
+  const outsideAccount = await signIn(FIRST_PARTNER);
+  const response = await enroll(await generateCode(owner), phoneEnrollment.macName, phoneEnrollment.kind, existingApps);
+  expect(response.status).toBe(201);
+  const { macId, signingKey } = await response.json<{ macId: string; signingKey: string }>();
+
+  const page = await (await dashboard(partner)).text();
+  const phoneRow = [...page.matchAll(/<tr>[\s\S]*?<\/tr>/g)].find(([row]) => row.includes(phoneEnrollment.macName))?.[0];
+  expect(phoneRow).toContain("Watched Apps at enrollment");
+  expect(phoneRow).toContain("Harbor Browser");
+  expect(phoneRow).toContain("Lookout Browser");
+  expect(page.match(/Harbor Browser/g)).toHaveLength(1);
+  expect(page.match(/Lookout Browser/g)).toHaveLength(1);
+  expect(page).not.toContain("Watched App installed");
+  expect(page).not.toContain(">App Changes</h2>");
+
+  const history = await (await dashboard(partner, `${DASHBOARD}/emails`)).text();
+  expect(history).toContain("Harbor Browser");
+  expect(history).toContain("Lookout Browser");
+  for (const app of existingApps.filter((app) => !app.opensWebLinks)) {
+    expect(page + history).not.toContain(app.displayName);
+    expect(page + history).not.toContain(app.packageName);
+  }
+  const unrelatedPage = await (await dashboard(outsideAccount, "/dashboard")).text();
+  expect(unrelatedPage).not.toContain("Harbor Browser");
+  expect(unrelatedPage).not.toContain("Lookout Browser");
+
+  advance(60);
+  const removed = await checkIn(macId, signingKey, {
+    kind: "app-change", changeId: "browser-removed", action: "remove",
+    app: { packageName: "com.example.harbor" }, seenAt: timestamp(), timeExact: false,
+  }, "/v1/app-change");
+  expect(removed.status).toBe(200);
+  const after = await (await dashboard(partner)).text();
+  expect(after).toMatch(/>App Changes<\/h2>[\s\S]*com\.example\.harbor<\/bdi><\/strong> · Removed/);
+  expect(after).not.toContain("Watched App installed");
+  expect(sent).toHaveLength(1);
+});
+
+it("does not store ordinary apps from Phone enrollment", async () => {
+  const { enroll, generateCode, signIn } = setup();
+  const owner = await signIn(MONITORED);
+  const response = await enroll(await generateCode(owner), phoneEnrollment.macName, phoneEnrollment.kind, existingApps);
+  expect(response.status).toBe(201);
+  const { macId } = await response.json<{ macId: string }>();
+
+  const [devices, changes, episodes, emails] = await env.DB.batch([
+    env.DB.prepare("SELECT * FROM macs WHERE id = ?").bind(macId),
+    env.DB.prepare("SELECT * FROM app_changes WHERE phone_id = ?").bind(macId),
+    env.DB.prepare("SELECT * FROM episodes WHERE mac_id = ?").bind(macId),
+    env.DB.prepare("SELECT * FROM sent_emails WHERE account_id = 2"),
+  ]);
+  expect(devices.results).toHaveLength(1);
+  expect(changes.results).toEqual([]);
+  expect(episodes.results).toEqual([]);
+  const stored = JSON.stringify([devices.results, emails.results]);
+  for (const app of existingApps.filter((app) => !app.opensWebLinks)) {
+    expect(stored).not.toContain(app.packageName);
+    expect(stored).not.toContain(app.displayName);
+  }
+});
+
+it("says when no Watched Apps were reported at Phone enrollment", async () => {
+  const { enroll, generateCode, sent, signIn } = setup();
+  const owner = await signIn(MONITORED);
+
+  const response = await enroll(
+    await generateCode(owner), phoneEnrollment.macName, phoneEnrollment.kind, existingApps.filter((app) => !app.opensWebLinks),
+  );
+  expect(response.status).toBe(201);
+  expect(sent).toHaveLength(1);
+  expect(sent[0].text).toContain("No Watched Apps were reported as already on this Phone.");
+});
+
+it("includes an existing configured Watched App even without link handling or a display name", async () => {
+  const packageName = "com.example.configured";
+  const { dashboard, enroll, generateCode, sent, signIn } = setup(undefined, { WATCHED_APP_PACKAGES: packageName });
+  const owner = await signIn(MONITORED);
+  const response = await enroll(
+    await generateCode(owner), phoneEnrollment.macName, phoneEnrollment.kind, [{ packageName, opensWebLinks: false }],
+  );
+
+  expect(response.status).toBe(201);
+  expect(sent).toHaveLength(1);
+  expect(sent[0].text).toContain(packageName);
+  expect(await (await dashboard(owner)).text()).toContain(packageName);
 });
 
 it("opens Heartbeat Gaps after 10 minutes for a Mac and after 30 minutes for a Phone", async () => {
