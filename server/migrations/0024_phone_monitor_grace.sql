@@ -4,7 +4,11 @@ ALTER TABLE mac_monitor_states ADD COLUMN pending_since INTEGER;
 -- Keep the Phone's sample time distinct from the receipt used for Coverage.
 ALTER TABLE heartbeats ADD COLUMN phone_monitors_observed_at INTEGER;
 ALTER TABLE heartbeats ADD COLUMN phone_monitors_pending INTEGER NOT NULL DEFAULT 0;
-CREATE INDEX idx_heartbeats_phone_monitors_pending ON heartbeats (mac_id, received_at_ms, id) WHERE phone_monitors_pending = 1;
+CREATE INDEX idx_heartbeats_phone_monitors_pending
+  ON heartbeats (mac_id, phone_monitors_observed_at, received_at_ms, id) WHERE phone_monitors_pending = 1;
+CREATE INDEX idx_heartbeats_phone_monitors_applied
+  ON heartbeats (mac_id, phone_monitors_observed_at, received_at_ms, id)
+  WHERE phone_monitors_pending = 0 AND phone_monitors_observed_at IS NOT NULL;
 
 -- Guard the read/modify/write of a Phone's checks across overlapping requests.
 ALTER TABLE macs ADD COLUMN phone_monitor_revision INTEGER NOT NULL DEFAULT 0;

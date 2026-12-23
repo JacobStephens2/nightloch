@@ -3,7 +3,7 @@ import { accountPath, FIRST_ACCOUNT_ID } from "./accounts";
 import { accountAppChanges } from "./appChanges";
 import { ACCESS_REQUESTS_PATH, authLanding, AuthDeps, currentViewer, DashboardViewer, handleAuth, handleLoginRequest, handleLogout, isOperator, loginForm, OPERATOR_AUTH_PATH, OPERATOR_LOGIN_PATH, OPERATOR_MACS_PATH, SIGN_IN_FORM_PATH, signInPath } from "./auth";
 import { handleOperatorAccessRequests } from "./accessRequests";
-import { Delivery, dashboardOnlySignals, SIGNAL_LABELS } from "./delivery";
+import { Delivery, dashboardOnlySignals, PHONE_ONLY_DELIVERY, SIGNAL_LABELS } from "./delivery";
 import { activeAccountDeparture, cancelAccountDeparture, cancelMacDeparture, deliverAccountDepartureNotices, deliverMacDepartureNotices, departureEndTime, startAccountDeparture, startMacDeparture } from "./departures";
 import { renderEmailHistory } from "./emailHistory";
 import { createEnrollmentCode } from "./enrollment";
@@ -179,8 +179,11 @@ function deliveryNote(env: Env, hasPhone: boolean): string {
   const dashboardOnly = dashboardOnlySignals(env);
   if (dashboardOnly.length === 0 && !hasPhone) return "";
   const stillEmailed = (Object.keys(SIGNAL_LABELS) as EpisodeSignal[])
-    .filter((s) => s !== "separate_space" && (hasPhone || s !== "phone_monitor_down") && !dashboardOnly.includes(s))
-    .map(signalLabel);
+    .filter((signal) => {
+      const phoneOnly = PHONE_ONLY_DELIVERY.get(signal);
+      return phoneOnly ? hasPhone && phoneOnly === "email" : !dashboardOnly.includes(signal);
+    })
+    .map((signal) => PHONE_ONLY_DELIVERY.has(signal) ? `${signalLabel(signal)} on a Phone` : signalLabel(signal));
   const emailed = [...stillEmailed, "uninstalls", "config changes"];
   const tuned = dashboardOnly.length > 0
     ? `<br>Shown only here while being tuned: ${escapeHtml(dashboardOnly.map(signalLabel).join("; "))}.` : "";
@@ -476,7 +479,11 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
     .map((mac) => [mac.mac_id, mac.mac_label]));
   const { results: macs } = await env.DB.prepare(
     `${LATEST_HEARTBEATS_CTE}
-     SELECT mac_id, mac_name, kind, received_at, monitors_json
+     SELECT mac_id, mac_name, kind, received_at, CASE WHEN kind = 'phone' THEN COALESCE((
+       SELECT h.monitors_json FROM heartbeats h
+       WHERE h.mac_id = latest.mac_id AND h.phone_monitors_observed_at IS NOT NULL AND h.phone_monitors_pending = 0
+       ORDER BY h.phone_monitors_observed_at DESC, h.received_at_ms DESC, h.id DESC LIMIT 1
+     ), monitors_json) ELSE monitors_json END AS monitors_json
      FROM latest WHERE account_id = ? ORDER BY mac_name, mac_id`
   ).bind(accountId).all<MacRow>();
 

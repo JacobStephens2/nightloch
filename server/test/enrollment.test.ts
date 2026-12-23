@@ -1503,3 +1503,98 @@ it("gives a Mac no Phone Episode or Alert from Phone-shaped monitors", async () 
   expect(page).not.toContain(`<td>${ACCESSIBILITY_CHECK}</td>`);
   expect(page).not.toContain("Separate space detected");
 });
+
+function setupWithDelayedHeartbeatWrite() {
+  let pause = false;
+  let reached!: () => void;
+  let release!: () => void;
+  const paused = new Promise<void>((resolve) => { reached = resolve; });
+  const resumed = new Promise<void>((resolve) => { release = resolve; });
+  const db = {
+    prepare: env.DB.prepare.bind(env.DB),
+    async batch<T>(statements: D1PreparedStatement[]) {
+      if (pause) {
+        pause = false;
+        reached();
+        await resumed;
+      }
+      return env.DB.batch<T>(statements);
+    },
+  } as D1Database;
+  const s = setup(undefined, { DB: db });
+  return { s, paused, release, pauseNextWrite: () => { pause = true; } };
+}
+
+it("keeps the first healthy Phone reading when its write commits after a failure", async () => {
+  const { s, paused, release, pauseNextWrite } = setupWithDelayedHeartbeatWrite();
+  const phone = await enrollPhone(s);
+  const check = timedAccessibilityCheck(s, phone);
+  s.sent.length = 0;
+  pauseNextWrite();
+  const healthy = check(true, 0, 0);
+  await paused;
+  try {
+    s.advance(60);
+    expect((await check(false, 0.5, 1)).status).toBe(200);
+  } finally {
+    release();
+    expect((await healthy).status).toBe(200);
+  }
+
+  s.advance(11 * 60);
+  expect((await check(false, 0.5, 12)).status).toBe(200);
+  const dashboard = await (await s.dashboard(phone.owner)).text();
+  expect.soft(dashboard.includes(`${ACCESSIBILITY_CHECK} is failing on Pocket`)).toBe(true);
+  s.advance(60);
+  expect((await check(true, 13, 13)).status).toBe(200);
+  expect(s.sent.map(({ text }) => text)).toEqual([
+    expect.stringContaining(`${ACCESSIBILITY_CHECK} stopped`),
+    expect.stringContaining(`${ACCESSIBILITY_CHECK} recovered`),
+  ]);
+});
+
+it("keeps Phone Dashboard-Only Episodes if a newer healthy Heartbeat writes first", async () => {
+  const { s, paused, release, pauseNextWrite } = setupWithDelayedHeartbeatWrite();
+  const { owner, beatMonitors } = await enrollPhone(s);
+  const healthy = { nightlochBatteryExempt: true, separateSpacePresent: false };
+  expect((await beatMonitors(healthy)).status).toBe(200);
+  s.sent.length = 0;
+  s.advance(60);
+  pauseNextWrite();
+  const older = beatMonitors({ nightlochBatteryExempt: false, separateSpacePresent: true });
+  await paused;
+  try {
+    s.advance(60);
+    expect((await beatMonitors(healthy)).status).toBe(200);
+  } finally {
+    release();
+    expect((await older).status).toBe(200);
+  }
+
+  const page = await (await s.dashboard(owner)).text();
+  for (const label of ["Nightloch battery exemption", "Separate space detected"]) {
+    expect.soft(page).toMatch(new RegExp(
+      `<td>${label}</td>\\s*<td><span class="tag">Dashboard only</span>`,
+    ));
+  }
+  expect(s.sent).toHaveLength(0);
+});
+
+it("honors recovery before a delayed Phone failure sample arrives", async () => {
+  const s = setup();
+  const phone = await enrollPhone(s);
+  const check = timedAccessibilityCheck(s, phone);
+  expect((await check(true, 0, 0)).status).toBe(200);
+  s.sent.length = 0;
+  s.advance(13 * 60);
+  expect((await check(true, 12, 13)).status).toBe(200);
+  s.advance(60);
+  expect((await check(false, 1, 11.5)).status).toBe(200);
+
+  const page = await (await s.dashboard(phone.owner)).text();
+  expect.soft(page.includes(`${ACCESSIBILITY_CHECK} is failing on Pocket`)).toBe(false);
+  expect(s.sent.map(({ text }) => text)).toEqual([
+    expect.stringContaining(`${ACCESSIBILITY_CHECK} stopped`),
+    expect.stringContaining(`${ACCESSIBILITY_CHECK} recovered`),
+  ]);
+});

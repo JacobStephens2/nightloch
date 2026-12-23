@@ -1,3 +1,4 @@
+import { PHONE_CHECK_POLICY } from "./delivery";
 import { EMAIL_DELIVERY_LEASE_SECONDS, MailSenderForAccount, sendAlertEmail } from "./email";
 import { Device } from "./macs";
 import { PhoneMonitorSnapshot } from "./types";
@@ -10,12 +11,6 @@ export const PHONE_CHECKS = [
 ] as const;
 
 type PhoneCheck = typeof PHONE_CHECKS[number];
-
-const PHONE_CHECK_POLICY = {
-  everAccountable: { signal: "phone_monitor_down", delivery: "email" },
-  nightloch: { signal: "nightloch_health", delivery: "dashboard" },
-  separateSpace: { signal: "separate_space", delivery: "dashboard" },
-} as const;
 
 export const PHONE_DASHBOARD_ONLY_CHECKS = PHONE_CHECKS.filter(
   (check) => PHONE_CHECK_POLICY[check.kind].delivery === "dashboard"
@@ -56,7 +51,7 @@ function preparePhoneEpisodeChange(
         `INSERT INTO episodes (mac_id, account_id, mac_name, signal, subject, detail, started_at, last_seen_at, delivery)
          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE changes() > 0`
       ).bind(phone.mac_id, phone.account_id, phone.mac_name, signal, check.label,
-        check.kind === "separateSpace" ? null : "Stopped or became unhealthy", at, nowSec, delivery);
+        check.kind === "separateSpace" ? null : "Stopped or became unhealthy", at, Math.max(at, nowSec), delivery);
   if (delivery === "dashboard") return [episode];
   return [episode, db.prepare(
     `INSERT INTO phone_monitor_alerts (mac_id, mac_name, check_label, is_recovery, occurred_at, retry_at)
@@ -72,6 +67,7 @@ interface PendingHeartbeat {
   phone_monitors_observed_at: number;
   monitors_json: string;
   phone_monitor_revision: number;
+  next_received_at: number | null;
   next_observed_at: number | null;
   next_monitors_json: string | null;
 }
@@ -80,16 +76,19 @@ export async function recordPhoneMonitorReadings(db: D1Database, phone: Device):
   const nextHeartbeat = db.prepare(
     `WITH pending AS (
        SELECT id, mac_id, mac_name, received_at, received_at_ms, phone_monitors_observed_at, monitors_json
-       FROM heartbeats WHERE mac_id = ? AND phone_monitors_pending = 1 ORDER BY received_at_ms, id LIMIT 1
+       FROM heartbeats WHERE mac_id = ? AND phone_monitors_pending = 1
+       ORDER BY phone_monitors_observed_at, received_at_ms, id LIMIT 1
      )
      SELECT pending.*, macs.phone_monitor_revision,
+            newer.received_at AS next_received_at,
             newer.phone_monitors_observed_at AS next_observed_at, newer.monitors_json AS next_monitors_json
      FROM pending JOIN macs ON macs.id = pending.mac_id
      LEFT JOIN heartbeats newer ON newer.id = (
-       SELECT h.id FROM heartbeats h WHERE h.mac_id = pending.mac_id AND h.received_at >= pending.received_at
-         AND (h.received_at_ms, h.id) > (pending.received_at_ms, pending.id)
-         AND h.phone_monitors_pending = 0 AND h.phone_monitors_observed_at IS NOT NULL
-       ORDER BY h.received_at, h.received_at_ms, h.id LIMIT 1
+       SELECT h.id FROM heartbeats h
+       WHERE h.mac_id = pending.mac_id AND h.phone_monitors_pending = 0 AND h.phone_monitors_observed_at IS NOT NULL
+         AND (h.phone_monitors_observed_at, h.received_at_ms, h.id) >
+             (pending.phone_monitors_observed_at, pending.received_at_ms, pending.id)
+       ORDER BY h.phone_monitors_observed_at, h.received_at_ms, h.id LIMIT 1
      )`
   ).bind(phone.mac_id);
   // Limit how much of a backlog one request can take from the D1 call budget.
@@ -102,10 +101,13 @@ export async function recordPhoneMonitorReadings(db: D1Database, phone: Device):
 
 async function applyPhoneMonitorReadings(db: D1Database, phone: Device, heartbeat: PendingHeartbeat): Promise<void> {
   const nowSec = heartbeat.received_at;
-  const observedAt = heartbeat.phone_monitors_observed_at;
   const monitors: Partial<PhoneMonitorSnapshot> = JSON.parse(heartbeat.monitors_json);
-  const newerMonitors: Partial<PhoneMonitorSnapshot> | null =
-    heartbeat.next_monitors_json === null ? null : JSON.parse(heartbeat.next_monitors_json);
+  const newer = heartbeat.next_observed_at === null || heartbeat.next_received_at === null ||
+    heartbeat.next_monitors_json === null ? null : {
+      receivedAt: heartbeat.next_received_at,
+      observedAt: heartbeat.next_observed_at,
+      monitors: JSON.parse(heartbeat.next_monitors_json) as Partial<PhoneMonitorSnapshot>,
+    };
   const { results } = await db.prepare(
     "SELECT monitor_key, is_healthy, changed_at, pending_since FROM mac_monitor_states WHERE mac_id = ?"
   ).bind(phone.mac_id).all<CheckState & { monitor_key: string }>();
@@ -115,42 +117,60 @@ async function applyPhoneMonitorReadings(db: D1Database, phone: Device, heartbea
        AND EXISTS (SELECT 1 FROM macs WHERE id = ?2 AND phone_monitor_revision = ?3)
        AND NOT EXISTS (
          SELECT 1 FROM heartbeats WHERE mac_id = ?2 AND phone_monitors_pending = 1
-           AND (received_at_ms, id) < (?4, ?1)
+           AND (phone_monitors_observed_at, received_at_ms, id) < (?4, ?5, ?1)
        )`
-  ).bind(heartbeat.id, phone.mac_id, heartbeat.phone_monitor_revision, heartbeat.received_at_ms)];
+  ).bind(heartbeat.id, phone.mac_id, heartbeat.phone_monitor_revision,
+    heartbeat.phone_monitors_observed_at, heartbeat.received_at_ms)];
 
   for (const check of PHONE_CHECKS) {
-    const previous = states.get(check.key);
-    const reading = phoneReading(check, monitors);
+    let previous: CheckState | undefined = states.get(check.key);
+    let reading = phoneReading(check, monitors);
     if (!previous && (!reading || (check.kind === "everAccountable" && !reading.healthy))) continue;
     // An omitted reading loses visibility into the space. Only an explicit
     // reading can say a space appeared or went away.
     if (!reading && check.kind === "separateSpace") continue;
 
+    let observedAt = heartbeat.phone_monitors_observed_at;
+    let receivedAt = nowSec;
+    let initializeFromOlder = false;
+    let completedOutage: number | null = null;
+    if (newer) {
+      const nextReading = phoneReading(check, newer.monitors);
+      if (!previous && reading?.healthy) {
+        // The later sample could not establish an EverAccountable check on its own.
+        previous = {
+          is_healthy: 1,
+          changed_at: Math.min(observedAt, reading.changedAt ?? observedAt),
+          pending_since: null,
+        };
+        initializeFromOlder = true;
+      } else {
+        if (previous?.is_healthy !== 1 || previous.pending_since !== null ||
+            reading?.healthy !== false || !nextReading?.healthy) continue;
+        // A newer healthy sample was already applied. Record the closed Episode
+        // while keeping the live state at the newer observation.
+        const stoppedAt = Math.max(previous.changed_at, Math.min(observedAt, reading.changedAt ?? observedAt));
+        const endedAt = Math.min(newer.observedAt, nextReading.changedAt ?? newer.observedAt);
+        const grace = check.kind === "everAccountable" ? EVERACCOUNTABLE_GRACE_SECONDS : 1;
+        if (endedAt - stoppedAt < grace) continue;
+        completedOutage = stoppedAt;
+      }
+      reading = nextReading ?? (check.kind === "separateSpace" ? reading : undefined);
+      observedAt = newer.observedAt;
+      receivedAt = newer.receivedAt;
+    }
+
     let pendingSince = null;
     let isHealthy = reading?.healthy === true;
-    const recoveredAt = reading?.healthy && reading.changedAt !== undefined
-      ? Math.max(previous?.changed_at ?? -Infinity, Math.min(observedAt, reading.changedAt)) : nowSec;
+    const recoveredAt = reading?.healthy
+      ? Math.max(previous?.changed_at ?? -Infinity, Math.min(observedAt, reading.changedAt ?? observedAt))
+      : receivedAt;
     let changedAt = recoveredAt;
-    let completedOutage: number | null = null;
-    if (newerMonitors !== null) {
-      const recovery = phoneReading(check, newerMonitors);
-      if (check.kind !== "everAccountable" || previous?.is_healthy !== 1 || previous.pending_since !== null ||
-          reading?.healthy !== false || reading.changedAt === undefined ||
-          !recovery?.healthy || recovery.changedAt === undefined || heartbeat.next_observed_at === null) continue;
-      // The newer recovery was stored first. Keep the check healthy and record the
-      // completed outage using the older failure and the already-observed recovery.
-      changedAt = Math.min(heartbeat.next_observed_at, recovery.changedAt);
-      const stoppedAt = Math.max(previous.changed_at, Math.min(observedAt, reading.changedAt));
-      if (changedAt - stoppedAt < EVERACCOUNTABLE_GRACE_SECONDS) continue;
-      isHealthy = true;
-      completedOutage = stoppedAt;
-    }
     if (!isHealthy && check.kind === "everAccountable" && previous?.is_healthy === 1) {
       // A missing reading has no transition timestamp. Keep the start from the
       // first missing Heartbeat, or from an explicit failure it followed.
-      const failedAt = reading?.changedAt ?? previous.pending_since ?? nowSec;
-      const checkedAt = reading ? observedAt : nowSec;
+      const failedAt = reading?.changedAt ?? previous.pending_since ?? receivedAt;
+      const checkedAt = reading ? observedAt : receivedAt;
       changedAt = Math.max(previous.changed_at, Math.min(checkedAt, failedAt));
       if (checkedAt - changedAt < EVERACCOUNTABLE_GRACE_SECONDS) {
         pendingSince = changedAt;
@@ -159,12 +179,14 @@ async function applyPhoneMonitorReadings(db: D1Database, phone: Device, heartbea
     }
 
     const healthy = isHealthy ? 1 : 0;
-    if (completedOutage === null && previous?.is_healthy === healthy && previous.pending_since === pendingSince) continue;
+    if (!initializeFromOlder && completedOutage === null &&
+        previous?.is_healthy === healthy && previous.pending_since === pendingSince) continue;
     const changed = previous?.is_healthy !== healthy;
     const pendingRecovery = reading?.healthy && reading.changedAt !== undefined ? previous?.pending_since : null;
     const finishedOutage = completedOutage ?? (
       pendingRecovery != null && recoveredAt - pendingRecovery >= EVERACCOUNTABLE_GRACE_SECONDS ? pendingRecovery : null
     );
+    const recordChangeTime = changed || pendingRecovery != null || completedOutage !== null;
     // Only the first batch processing this Heartbeat can apply these changes.
     writes.push(db.prepare(
       `INSERT INTO mac_monitor_states (mac_id, account_id, mac_name, monitor_key, is_healthy, changed_at, pending_since)
@@ -175,7 +197,7 @@ async function applyPhoneMonitorReadings(db: D1Database, phone: Device, heartbea
            changed_at = excluded.changed_at, pending_since = excluded.pending_since`
     ).bind(
       phone.mac_id, phone.account_id, phone.mac_name, check.key, healthy,
-      changed || pendingRecovery != null || completedOutage !== null ? changedAt : previous.changed_at, pendingSince, heartbeat.id
+      recordChangeTime ? changedAt : previous?.changed_at ?? changedAt, pendingSince, heartbeat.id
     ));
     if (changed && (previous || !isHealthy)) {
       writes.push(...preparePhoneEpisodeChange(db, phone, check, isHealthy, changedAt, nowSec));
