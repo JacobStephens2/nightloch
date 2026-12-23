@@ -1,10 +1,11 @@
 import { accountPath } from "./accounts";
+import { prepareOtherAppChangeCount } from "./appChanges";
 import { DASHBOARD_URL, Delivery } from "./delivery";
 import { AccountMailSender, MailSenderForAccount } from "./email";
 import { Interval } from "./intervals";
 import { DEVICE_KIND_LABEL, Device, DeviceKind, deviceSupportDetails } from "./macs";
-import { PHONE_DASHBOARD_ONLY_CHECKS } from "./phoneMonitors";
-import { BLIND_SPOTS } from "./types";
+import { PHONE_CHECKS, PHONE_DASHBOARD_ONLY_CHECKS } from "./phoneMonitors";
+import { WATCHED_APP_INSTALL } from "./types";
 
 export type CoverageBucket =
   | "awake_minutes"
@@ -242,35 +243,50 @@ async function sendWeeklyReport(
 ): Promise<void> {
   const weekEndSec = nowSec;
   const weekStartSec = weekEndSec - 7 * 86_400;
+  const dashboardUrl = new URL(accountPath(accountId, "/dashboard"), DASHBOARD_URL).href;
 
-  const { results: episodes } = await db
-    .prepare(
+  const [episodeRows, appChangeCountRows, monitorRows] = await db.batch([
+    db.prepare(
       `SELECT mac_id, mac_name, signal, subject, started_at, last_seen_at, ended_at, delivery
        FROM episodes
-       WHERE account_id = ? AND started_at <= ? AND (ended_at IS NULL OR ended_at >= ?)
+       WHERE account_id = ?1 AND started_at <= ?2 AND (ended_at IS NULL OR ended_at >= ?3)
+         AND (app_change_id IS NULL OR (started_at >= ?3 AND started_at < ?2))
        ORDER BY started_at ASC`
     )
-    .bind(accountId, weekEndSec, weekStartSec)
-    .all<{
-      mac_id: string;
-      mac_name: string;
-      signal: string;
-      subject: string;
-      started_at: number;
-      last_seen_at: number;
-      ended_at: number | null;
-      delivery: Delivery;
-    }>();
+      .bind(accountId, weekEndSec, weekStartSec),
+    prepareOtherAppChangeCount(db, accountId, weekStartSec, weekEndSec),
+    db.prepare(`SELECT mac_id, mac_name, monitor_key, is_healthy, pending_since FROM mac_monitor_states
+      WHERE account_id = ? AND monitor_key NOT IN (${PHONE_DASHBOARD_ONLY_CHECKS.map(() => "?").join(", ")})
+      ORDER BY mac_name, monitor_key`).bind(accountId, ...PHONE_DASHBOARD_ONLY_CHECKS.map(({ key }) => key)),
+  ]);
+  const episodes = episodeRows.results as (Pick<Device, "mac_id" | "mac_name"> & {
+    signal: string;
+    subject: string;
+    started_at: number;
+    last_seen_at: number;
+    ended_at: number | null;
+    delivery: Delivery;
+  })[];
+  const [{ other_app_changes: otherAppChanges }] = appChangeCountRows.results as { other_app_changes: number }[];
+  const monitors = monitorRows.results as (Pick<Device, "mac_id" | "mac_name"> & {
+    monitor_key: string;
+    is_healthy: number;
+    pending_since: number | null;
+  })[];
 
   // Dashboard-only episodes are counted, not itemised, so false alarms from
   // sensors under tuning don't reach the Partner (ADR 0004).
   const emailedEpisodes = episodes.filter((ep) => ep.delivery !== "dashboard");
   const dashboardOnlyCount = episodes.length - emailedEpisodes.length;
+  const hasWatchedInstall = emailedEpisodes.some((episode) => episode.signal === WATCHED_APP_INSTALL);
 
   const coverageRows = await coverageBetween(db, accountId, weekStartSec, weekEndSec);
 
-  const macs = await deviceSupportDetails(db, accountId);
-  const registered = new Map(macs.map((mac) => [mac.mac_id, mac]));
+  const devices = await deviceSupportDetails(db, accountId);
+  const phones = devices.filter((device) => device.kind === "phone");
+  const hasMac = devices.some((device) => device.kind === "mac");
+  const hasPhone = phones.length > 0;
+  const registered = new Map(devices.map((device) => [device.mac_id, device]));
   const coverageKinds = new Map(coverageRows.map((row) => [row.mac_id, row.device_kind]));
   const label = ({ mac_id, mac_name }: Pick<Device, "mac_id" | "mac_name">) => {
     const mac = registered.get(mac_id);
@@ -278,13 +294,15 @@ async function sendWeeklyReport(
     const kind = mac?.kind ?? coverageKinds.get(mac_id);
     return kind === "phone" ? `${DEVICE_KIND_LABEL[kind]} ${name}` : name;
   };
-
-  const { results: monitors } = await db
-    .prepare(`SELECT mac_id, mac_name, monitor_key, is_healthy FROM mac_monitor_states
-      WHERE account_id = ? AND monitor_key NOT IN (${PHONE_DASHBOARD_ONLY_CHECKS.map(() => "?").join(", ")})
-      ORDER BY mac_name, monitor_key`)
-    .bind(accountId, ...PHONE_DASHBOARD_ONLY_CHECKS.map(({ key }) => key))
-    .all<Pick<Device, "mac_id" | "mac_name"> & { monitor_key: string; is_healthy: number }>();
+  if (hasPhone) {
+    for (const device of devices) {
+      if (coverageKinds.has(device.mac_id)) continue;
+      coverageRows.push({
+        mac_id: device.mac_id, mac_name: device.mac_label, device_kind: device.kind,
+        awake_m: 0, sleep_m: 0, offline_m: 0, gap_m: 0,
+      });
+    }
+  }
 
   const episodeLines =
     emailedEpisodes.length === 0
@@ -294,7 +312,8 @@ async function sendWeeklyReport(
           const clippedStart = Math.max(ep.started_at, weekStartSec);
           const clippedEnd = Math.min(effectiveEnd, weekEndSec);
           const durationSec = Math.max(0, clippedEnd - clippedStart);
-          return `  - [${label(ep)}] ${ep.signal} (${ep.subject}): ${formatDurationMinutes(durationSec)} in-week`;
+          const signal = ep.signal === WATCHED_APP_INSTALL ? "Watched App installed" : ep.signal;
+          return `  - [${label(ep)}] ${signal} (${ep.subject}): ${formatDurationMinutes(durationSec)} in-week`;
         });
 
   const coverageLines =
@@ -305,14 +324,32 @@ async function sendWeeklyReport(
             `  - ${label(c)}: Awake & reporting ${(c.awake_m / 60).toFixed(1)}h | Explained sleep/shutdown ${(c.sleep_m / 60).toFixed(1)}h | Offline ${(c.offline_m / 60).toFixed(1)}h | Unexplained gaps ${(c.gap_m / 60).toFixed(1)}h`
         );
 
-  const monitorLines =
-    monitors.length === 0
-      ? ["  No monitors recorded yet"]
-      : monitors.map(
-          (m) => `  - [${label(m)}] ${m.monitor_key}: ${m.is_healthy === 1 ? "healthy" : "UNHEALTHY"}`
-        );
+  const monitorLines = monitors
+    .filter((monitor) => registered.get(monitor.mac_id)?.kind !== "phone")
+    .map((monitor) => `  - [${label(monitor)}] ${monitor.monitor_key}: ${monitor.is_healthy === 1 ? "healthy" : "UNHEALTHY"}`);
+  const emailedPhoneChecks = PHONE_CHECKS.filter((check) => !PHONE_DASHBOARD_ONLY_CHECKS.includes(check));
+  for (const phone of phones) {
+    const phoneLabel = label({ mac_id: phone.mac_id, mac_name: phone.mac_label });
+    for (const check of emailedPhoneChecks) {
+      const state = monitors.find((monitor) => monitor.mac_id === phone.mac_id && monitor.monitor_key === check.key);
+      const status = !state ? "not checked" : state.pending_since !== null ? "checking" : state.is_healthy === 1 ? "healthy" : "UNHEALTHY";
+      monitorLines.push(`  - [${phoneLabel}] ${check.label}: ${status}`);
+    }
+  }
 
-  const blindSpotLines = BLIND_SPOTS.map((spot) => `  - ${spot}`);
+  const blindSpots = [
+    ...(hasMac ? ["bridged Tor (obfs4, webtunnel, Snowflake)"] : []),
+    hasPhone ? "other devices (hotspot, another computer)" : "other devices (phone, hotspot, another computer)",
+    ...(hasMac ? ["VPN, proxy, and DNS-over-HTTPS (DoH)", "TechLockdown tampering"] : []),
+    "a deliberately forged agent",
+    ...(hasMac ? ["windows hidden without the capture-exclusion flag"] : []),
+    ...(hasPhone ? [
+      "apps in separate spaces on the Phone",
+      "whether an app was opened",
+      "Tor, VPNs and proxies used by an app that isn't watched",
+    ] : []),
+  ];
+  const hasAppChanges = otherAppChanges > 0 || hasWatchedInstall;
 
   const body = [
     `Nightloch Weekly Report (${weekKey})`,
@@ -320,17 +357,24 @@ async function sendWeeklyReport(
     "Alert Episodes:",
     ...episodeLines,
     ...(dashboardOnlyCount > 0
-      ? [`  Dashboard-only episodes: ${dashboardOnlyCount} (details at ${new URL(accountPath(accountId, "/dashboard"), DASHBOARD_URL).href})`]
+      ? [`  Dashboard-only episodes: ${dashboardOnlyCount} (details at ${dashboardUrl})`]
       : []),
+    ...(hasPhone || hasAppChanges ? [
+      "",
+      "App Changes:",
+      hasAppChanges
+        ? `  ${otherAppChanges} other App Change${otherAppChanges === 1 ? "" : "s"} (details at ${dashboardUrl})`
+        : "  No App Changes this week.",
+    ] : []),
     "",
     "Coverage:",
     ...coverageLines,
     "",
     "Monitor States:",
-    ...monitorLines,
+    ...(monitorLines.length === 0 ? ["  No monitors recorded yet"] : monitorLines),
     "",
     "Blind Spots (a clean report is never proof against these):",
-    ...blindSpotLines,
+    ...blindSpots.map((spot) => `  - ${spot}`),
   ].join("\n");
 
   await mailSender.notifyPartners(`Weekly Accountability Report (${weekKey})`, body);

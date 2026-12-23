@@ -103,6 +103,20 @@ export async function accountAppChanges(db: D1Database, accountId: number, nowSe
   return results;
 }
 
+/** An install is watched if it opened an Episode when reported. Removals are counted separately. */
+export function prepareOtherAppChangeCount(
+  db: D1Database, accountId: number, startSec: number, endSec: number
+): D1PreparedStatement {
+  return db.prepare(
+    `SELECT COUNT(*) AS other_app_changes FROM app_changes AS change
+     WHERE change.account_id = ? AND change.seen_at_ms >= ? AND change.seen_at_ms < ?
+       AND NOT EXISTS (
+         SELECT 1 FROM episodes AS install
+         WHERE install.mac_id = change.phone_id AND install.app_change_id = change.change_id
+       )`
+  ).bind(accountId, startSec * 1000, endSec * 1000);
+}
+
 export async function pruneAppChanges(db: D1Database, nowSec: number): Promise<void> {
   await db.prepare("DELETE FROM app_changes WHERE seen_at_ms < ?").bind(appChangeCutoffMs(nowSec)).run();
 }
