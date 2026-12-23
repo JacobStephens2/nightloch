@@ -627,6 +627,49 @@ it.each(PHONE_EVERACCOUNTABLE_CHECKS)("emails once when $label is off for 11 min
   expect(recovered).toContain("1 entry from the last 14 days may need a conversation");
 });
 
+it("emails when EverAccountable stays off even if the Phone dates that change in the future", async () => {
+  const label = "EverAccountable accessibility service";
+  async function outage(changedAt: string) {
+    const s = setup();
+    const { owner, macId, signingKey } = await enrollPhone(s);
+    const beatMonitors = (monitors: object) => s.checkIn(macId, signingKey, {
+      ...phoneHeartbeat, deviceAdminEnabled: undefined, monitors, timestamp: s.timestamp(),
+    });
+    s.sent.length = 0;
+    const reading = (healthy: boolean, at: string) => ({
+      everAccountableAccessibilityEnabled: { healthy, changedAt: at },
+    });
+    expect((await beatMonitors(reading(true, new Date(NOW).toISOString()))).status).toBe(200);
+    s.advance(60);
+    const off = reading(false, changedAt);
+    expect((await beatMonitors(off)).status).toBe(200);
+    expect(s.sent).toHaveLength(0);
+    s.advance(11 * 60);
+    expect((await beatMonitors(off)).status).toBe(200);
+    const page = await (await s.dashboard(owner)).text();
+    return {
+      emailed: s.sent.some(({ text }) => text.includes(`${label} stopped or became unhealthy on Pocket`)),
+      failing: page.includes(`${label} is failing on Pocket`),
+      reported: page.includes(label),
+    };
+  }
+
+  const honest = await outage(new Date(NOW + 60_000).toISOString());
+  await env.DB.batch([
+    "heartbeats", "episodes", "mac_monitor_states", "mac_gap_state",
+  ].map((table) => env.DB.prepare(`DELETE FROM ${table}`)));
+  await env.DB.prepare("DELETE FROM macs WHERE id <> 'legacy'").run();
+  const future = await outage(new Date(NOW + 24 * 60 * 60 * 1000).toISOString());
+
+  // Where this check is reported, a future change time must not hide an outage an honest time reports.
+  expect(future.emailed).toBe(honest.emailed);
+  if (honest.reported) {
+    expect(honest.emailed).toBe(true);
+    expect(future.emailed).toBe(true);
+    expect(future.failing).toBe(true);
+  }
+});
+
 it.each(PHONE_EVERACCOUNTABLE_CHECKS)("leaves no Episode when $label is off for five minutes", async ({ key, label }) => {
   const s = setup();
   const { owner, beatMonitors } = await enrollPhone(s);

@@ -172,6 +172,11 @@ async function applyPhoneMonitorReadings(db: D1Database, phone: Device, heartbea
       const failedAt = reading?.changedAt ?? previous.pending_since ?? receivedAt;
       const checkedAt = reading ? observedAt : receivedAt;
       changedAt = Math.max(previous.changed_at, Math.min(checkedAt, failedAt));
+      // The Phone's clock can date the change after this sample. That must not
+      // restart the grace period, or Partners are never told it stayed off.
+      if (previous.pending_since != null && (reading?.changedAt ?? 0) > checkedAt) {
+        changedAt = Math.min(changedAt, previous.pending_since);
+      }
       if (checkedAt - changedAt < EVERACCOUNTABLE_GRACE_SECONDS) {
         pendingSince = changedAt;
         isHealthy = true;
