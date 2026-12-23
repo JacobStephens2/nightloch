@@ -98,6 +98,142 @@ function watchedRows(page: string): string[] {
     .filter((row) => row.includes("Watched App installed"));
 }
 
+it("covers App Changes between consecutive Sunday reports across the fall clock change", async () => {
+  const { advance, checkIn, scheduled, sent } = setup();
+  const previousReport = Date.parse("2026-10-26T00:00:00Z") / 1000;
+  const nextReport = Date.parse("2026-11-02T01:00:00Z") / 1000;
+  const changeTime = "2026-10-26T00:30:00Z";
+
+  advance(previousReport - NOW);
+  await scheduled();
+  advance(30 * 60);
+  expect((await checkIn({
+    ...browserInstall("dst-browser", "15:10:00"),
+    seenAt: changeTime,
+  })).status).toBe(200);
+  expect((await checkIn({
+    ...install,
+    changeId: "dst-other",
+    seenAt: changeTime,
+  })).status).toBe(200);
+
+  advance(nextReport - previousReport - 30 * 60);
+  await scheduled();
+
+  const reports = sent.filter(({ subject }) => subject.startsWith("Weekly Accountability Report"));
+  expect(reports).toHaveLength(2);
+  expect(reports[0].text).toContain("No App Changes this week.");
+  expect(reports[1].text).toMatch(/Example Browser[\s\S]*1 other App Change/);
+});
+
+it("accounts for both types of App Changes when Eastern time falls back", async () => {
+  const { advance, checkIn, scheduled, sent } = setup();
+  const firstReportAt = Date.parse("2026-10-26T00:00:00Z") / 1000;
+  const changeAt = Date.parse("2026-10-26T00:30:00Z") / 1000;
+  const secondReportAt = Date.parse("2026-11-02T01:00:00Z") / 1000;
+  const seenAt = new Date(changeAt * 1000).toISOString();
+
+  advance(firstReportAt - NOW);
+  await scheduled();
+  expect(sent.find(({ subject }) => subject === "Weekly Accountability Report (2026-10-25)")?.text)
+    .toContain("No App Changes this week.");
+
+  advance(changeAt - firstReportAt);
+  expect((await checkIn({ ...browserInstall("fall-browser", "00:30:00"), seenAt })).status).toBe(200);
+  expect((await checkIn({ ...install, changeId: "fall-notes", seenAt })).status).toBe(200);
+
+  advance(secondReportAt - changeAt);
+  await scheduled();
+  const report = sent.find(({ subject }) => subject === "Weekly Accountability Report (2026-11-01)");
+  expect.soft(report?.text).toContain("Watched App installed (Example Browser)");
+  expect.soft(report?.text).toContain("1 other App Change (details at https://app.nightloch.com/accounts/2/dashboard)");
+});
+
+it("counts an App Change that arrives after the Report for the week it was seen", async () => {
+  const { advance, checkIn, dashboard, scheduled, sent, signIn } = setup();
+  const reportAt = Date.parse("2026-12-21T01:00:00Z") / 1000;
+  const seenAt = "2026-12-21T00:30:00Z";
+
+  advance(reportAt - NOW);
+  await scheduled();
+  expect((await checkIn({ ...install, changeId: "late-notes", seenAt })).status).toBe(200);
+  expect((await checkIn({ ...browserInstall("late-browser", "00:30:00"), seenAt })).status).toBe(200);
+  const partner = await signIn(PARTNER);
+  expect(appChanges(await (await dashboard(partner)).text())).toContain("Paper Notes");
+
+  advance(Date.parse("2026-12-28T01:00:00Z") / 1000 - reportAt);
+  await scheduled();
+  const reports = () => sent.filter(({ subject }) => subject.startsWith("Weekly Accountability Report"));
+  const text = reports().at(-1)?.text ?? "";
+  expect(text).toContain("Watched App installed (Example Browser)");
+  expect(text).toContain("1 other App Change");
+  expect(text).not.toContain("No App Changes this week.");
+  expect(text).not.toContain("Paper Notes");
+
+  advance(7 * 86_400);
+  await scheduled();
+  const following = reports().at(-1)?.text ?? "";
+  expect(following).toContain("No App Changes this week.");
+  expect(following).not.toContain("Example Browser");
+  expect(following).not.toContain("1 other App Change");
+});
+
+it("names only this week's Watched App installs and counts the other App Changes", async () => {
+  const { advance, checkIn, scheduled, sent } = setup({ WATCHED_APP_PACKAGES: "com.example.reader" });
+  expect((await checkIn({
+    ...browserInstall("prior-week", "15:10:00"),
+    seenAt: "2026-12-14T00:55:00Z",
+    app: { ...install.app, opensWebLinks: true, displayName: "Previous Browser" },
+  })).status).toBe(200);
+  expect((await checkIn(browserInstall("browser", "15:10:00"))).status).toBe(200);
+  expect((await checkIn({
+    ...install, changeId: "reader", seenAt: "2026-12-15T15:10:00Z",
+    app: { ...install.app, packageName: "com.example.reader", displayName: "Example Reader" },
+  })).status).toBe(200);
+  expect((await checkIn(appRemoval("browser-removed", "2026-12-15T15:10:00Z"))).status).toBe(200);
+  const otherNames = ["Paper Notes", "Example Weather", "Example Calendar", "Example Photos"];
+  for (const [index, displayName] of otherNames.entries()) {
+    expect((await checkIn({
+      ...install, changeId: `other-${index}`, seenAt: "2026-12-15T15:10:00Z",
+      app: { ...install.app, packageName: `com.example.app${index}`, displayName },
+    })).status).toBe(200);
+  }
+
+  advance(Date.parse("2026-12-21T01:00:00Z") / 1000 - NOW);
+  await scheduled();
+  const report = sent.find(({ subject }) => subject.startsWith("Weekly Accountability Report"));
+  expect(report).toMatchObject({ to: [PARTNER], cc: [OWNER] });
+  expect(report!.text).toContain("Example Browser");
+  expect(report!.text).toContain("Example Reader");
+  expect(report!.text).toContain("5 other App Changes (details at https://app.nightloch.com/accounts/2/dashboard)");
+  expect(report!.text).not.toContain("Previous Browser");
+  for (const name of otherNames) expect(report!.text).not.toContain(name);
+});
+
+it("reports a quiet Phone week and includes Phone Blind Spots in the email", async () => {
+  const { advance, dashboard, scheduled, sent, signIn } = setup();
+  advance(Date.parse("2026-12-21T01:00:00Z") / 1000 - NOW);
+  await scheduled();
+  const report = sent.find(({ subject }) => subject.startsWith("Weekly Accountability Report"));
+  expect(report?.text).toContain("App Changes:\n  No App Changes this week.");
+  expect(report?.text).toContain("Phone Pocket: Awake & reporting 0.0h");
+  expect(report?.text).toContain("[Phone Pocket] EverAccountable installation: not checked");
+  expect(report?.text).toContain("other devices (hotspot, another computer)");
+  expect(report?.text).not.toContain("other devices (phone");
+  expect(report?.text).not.toContain("windows hidden without the capture-exclusion flag");
+  const phoneBlindSpots = [
+    "apps in separate spaces on the Phone",
+    "whether an app was opened",
+    "Tor, VPNs and proxies used by an app that isn't watched",
+  ];
+  const page = await (await dashboard(await signIn(PARTNER))).text();
+  expect(page).not.toContain("Blind Spots");
+  for (const spot of phoneBlindSpots) {
+    expect(report?.text).toContain(spot);
+    expect(page).not.toContain(spot);
+  }
+});
+
 it("immediately emails Partners with the app, Phone and install time when an app opens web links", async () => {
   const { checkIn, dashboard, sent, signIn } = setup({ DASHBOARD_ONLY_SIGNALS: "watched_app_install" });
   const partner = await signIn(PARTNER);

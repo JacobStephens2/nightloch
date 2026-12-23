@@ -1,5 +1,6 @@
 import { applyD1Migrations, env } from "cloudflare:test";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import appChangeContract from "../../contracts/app-change-install.json";
 import detectionCaptureHidden from "../../contracts/detection-capture-hidden.json";
 import detectionProtectedVideo from "../../contracts/detection-protected-video.json";
 import detectionRelayStale from "../../contracts/detection-relay-stale.json";
@@ -8,10 +9,11 @@ import detectionTorRelay from "../../contracts/detection-tor-relay.json";
 import heartbeatContract from "../../contracts/heartbeat.json";
 import hmacVector from "../../contracts/hmac-test-vector.json";
 import noticeSleepContract from "../../contracts/notice-sleep.json";
+import phoneHeartbeatContract from "../../contracts/heartbeat-phone.json";
 import uninstallingContract from "../../contracts/uninstalling.json";
 import wakeContract from "../../contracts/wake.json";
 import { signPayload } from "../src/hmac";
-import { BLIND_SPOTS, Clock, EmailMessage, Env, MailSender } from "../src/types";
+import { Clock, EmailMessage, Env, MailSender } from "../src/types";
 import { createWorker } from "../src/worker";
 import { meterD1 } from "./meter-d1";
 
@@ -790,7 +792,15 @@ describe("Seam A: Nightloch Worker + D1", () => {
     expect(mail.sent[0].subject).toContain("2026-12-13");
     expect(mail.sent[0].text).toContain("30m in-week");
     expect(mail.sent[0].text).toContain("Coverage:");
-    expect(mail.sent[0].text).toContain("Blind Spots");
+    expect(mail.sent[0].text).not.toContain("App Changes:");
+    expect(mail.sent[0].text.split("Blind Spots (a clean report is never proof against these):\n")[1]).toBe([
+      "  - bridged Tor (obfs4, webtunnel, Snowflake)",
+      "  - other devices (phone, hotspot, another computer)",
+      "  - VPN, proxy, and DNS-over-HTTPS (DoH)",
+      "  - TechLockdown tampering",
+      "  - a deliberately forged agent",
+      "  - windows hidden without the capture-exclusion flag",
+    ].join("\n"));
 
     // 1 minute later -> does not duplicate
     clock.advanceSeconds(60);
@@ -814,11 +824,26 @@ describe("Seam A: Nightloch Worker + D1", () => {
     const sunday = Date.parse("2026-12-14T01:00:00Z") / 1000;
     const mail = new FakeMailSender();
     const worker = createWorker({ clock: new FakeClock(sunday), mailSender: mail, onionooFetcher: async () => '{"relays":[]}' });
+    const phoneKey = "synthetic-phone-key";
     await env.DB.batch([
       env.DB.prepare("INSERT INTO accounts (id, monitored_user_email, created_at) VALUES (2, 'other-user@example.com', 0)"),
       env.DB.prepare("INSERT INTO partners (account_id, name, email) VALUES (2, 'Other Partner', 'other-partner@example.com')"),
-      env.DB.prepare("INSERT INTO macs (id, account_id, signing_key) VALUES ('other-mac', 2, 'synthetic-other-key')"),
+      env.DB.prepare("INSERT INTO macs (id, account_id, signing_key, name) VALUES ('other-mac', 2, 'synthetic-other-key', 'Mac 2')"),
+      env.DB.prepare("INSERT INTO macs (id, account_id, signing_key, kind, name) VALUES ('pocket', 2, ?, 'phone', 'Pocket')")
+        .bind(phoneKey),
     ]);
+    const changedAt = new Date((sunday - 60) * 1000).toISOString();
+    const phoneHeartbeat = {
+      ...phoneHeartbeatContract, timestamp: new Date(sunday * 1000).toISOString(),
+      monitors: {
+        ...phoneHeartbeatContract.monitors,
+        everAccountableInstalled: { healthy: true, changedAt },
+        everAccountableAccessibilityEnabled: { healthy: true, changedAt },
+      },
+    };
+    expect((await signedPost(worker, "/v1/heartbeat", phoneHeartbeat, sunday, phoneKey, makeWorkerEnv(), "pocket")).status).toBe(200);
+    expect((await signedPost(worker, "/v1/app-change", { ...appChangeContract, seenAt: changedAt },
+      sunday, phoneKey, makeWorkerEnv(), "pocket")).status).toBe(200);
     for (const [macId, accountId] of [["legacy", 1], ["other-mac", 2]] as const) {
       await env.DB.prepare(
         `WITH RECURSIVE hours(i) AS (VALUES (0) UNION ALL SELECT i + 1 FROM hours WHERE i < 23)
@@ -847,10 +872,18 @@ describe("Seam A: Nightloch Worker + D1", () => {
     expect(budget.calls).toBeLessThanOrEqual(50);
     expect((await signedPost(worker, "/v1/heartbeat", heartbeatContract, sunday)).status).toBe(401);
     expect((await signedPost(worker, "/v1/heartbeat", heartbeatContract, sunday, "synthetic-other-key", makeWorkerEnv(), "other-mac")).status).toBe(401);
-    expect(mail.sent.filter((message) => message.subject.startsWith("Weekly Accountability Report")).map(({ to, cc }) => [to, cc])).toEqual([
+    const reports = mail.sent.filter((message) => message.subject.startsWith("Weekly Accountability Report"));
+    expect(reports.map(({ to, cc }) => [to, cc])).toEqual([
       [["partner@example.com"], [env.MONITORED_USER_EMAIL]],
       [["other-partner@example.com"], ["other-user@example.com"]],
     ]);
+    expect(reports[0].text).not.toContain("App Changes:");
+    expect(reports[1].text).toMatch(/  - Mac 2: Awake & reporting 0\.4h/);
+    expect(reports[1].text).toMatch(/  - Phone Pocket: Awake & reporting 0\.1h/);
+    expect(reports[1].text).toContain("[Phone Pocket] EverAccountable installation: healthy");
+    expect(reports[1].text).toContain("[Phone Pocket] EverAccountable accessibility service: healthy");
+    expect(reports[1].text).not.toContain("Nightloch battery exemption:");
+    expect(reports[1].text).toContain("1 other App Change (details at https://app.nightloch.com/accounts/2/dashboard)");
   });
 
   it("keeps a wake-explained gap from becoming an unexplained Episode during Departure completion", async () => {
@@ -984,10 +1017,5 @@ describe("Seam A: Nightloch Worker + D1", () => {
       await first;
     }
     expect(sent.map((message) => message.subject)).toEqual(["Weekly Accountability Report (2026-12-13)"]);
-  });
-
-  it("documents bridged Tor and non-flag hidden windows in BLIND_SPOTS", () => {
-    expect(BLIND_SPOTS.some((s) => s.toLowerCase().includes("bridged tor"))).toBe(true);
-    expect(BLIND_SPOTS.some((s) => s.toLowerCase().includes("capture-exclusion flag"))).toBe(true);
   });
 });

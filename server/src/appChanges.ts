@@ -55,14 +55,18 @@ export async function recordAppChange(
   const insert = db.prepare(
     `INSERT INTO app_changes (account_id, phone_id, phone_name, change_id, action, package_name, display_name,
                               opens_web_links, install_source, signing_certificate_fingerprint, seen_at_ms,
-                              submillisecond_ns, time_exact, reported_late)
-     SELECT account_id, id, COALESCE(last_heartbeat_mac_name, name, 'Unnamed Phone'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                              submillisecond_ns, time_exact, reported_late, missed_report)
+     SELECT account_id, id, COALESCE(last_heartbeat_mac_name, name, 'Unnamed Phone'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            EXISTS (
+              SELECT 1 FROM account_report_state
+              WHERE account_id = ? AND app_window_end_ms > ?
+            )
      FROM macs WHERE id = ? AND account_id = ? AND kind = 'phone'
      ON CONFLICT (phone_id, change_id) DO NOTHING`
   ).bind(
     changeId, action, packageName, appText(displayName, APP_DISPLAY_NAME_LIMIT), opensWebLinks == null ? null : Number(opensWebLinks),
     appText(installSource, 255), appText(signingCertificateFingerprint, 255), seenMs, submillisecondNs,
-    Number(timeExact), Number(reportedLate), phoneId, accountId,
+    Number(timeExact), Number(reportedLate), accountId, seenMs, phoneId, accountId,
   );
   const watchedInstall = action === "install" && isWatchedApp(app, watchedAppPackages(env));
   const [, opened] = await db.batch<{ id: number }>([
@@ -82,6 +86,40 @@ export async function accountAppChanges(db: D1Database, accountId: number, nowSe
      ORDER BY seen_at_ms DESC, phone_id, change_id`
   ).bind(accountId, appChangeCutoffMs(nowSec)).all<AppChange>();
   return results;
+}
+
+/**
+ * Seen in [start, end), or stored after the Report that covered seen_at.
+ * endMs, startMs, and weekKey are SQL expressions such as "?2", never caller text.
+ */
+export function reportableAppChangeSql(change: string, endMs: string, startMs: string, weekKey: string): string {
+  return `${change}.seen_at_ms < ${endMs}
+       AND (${change}.seen_at_ms >= ${startMs} OR ${change}.missed_report = 1)
+       AND (${change}.report_week_key IS NULL OR ${change}.report_week_key = ${weekKey})`;
+}
+
+/** An install is watched if it opened an Episode when reported. Removals are counted separately. */
+export function prepareOtherAppChangeCount(
+  db: D1Database, accountId: number, startSec: number, endSec: number, weekKey: string
+): D1PreparedStatement {
+  return db.prepare(
+    `SELECT COUNT(*) AS other_app_changes FROM app_changes AS change
+     WHERE change.account_id = ?1 AND ${reportableAppChangeSql("change", "?2", "?3", "?4")}
+       AND NOT EXISTS (
+         SELECT 1 FROM episodes AS install
+         WHERE install.mac_id = change.phone_id AND install.app_change_id = change.change_id
+       )`
+  ).bind(accountId, endSec * 1000, startSec * 1000, weekKey);
+}
+
+/** Remember which changes this Report included, so a retry of the same week still sees them. */
+export function prepareMarkReportedAppChanges(
+  db: D1Database, accountId: number, startSec: number, endSec: number, weekKey: string
+): D1PreparedStatement {
+  return db.prepare(
+    `UPDATE app_changes SET report_week_key = ?4, missed_report = 0
+     WHERE account_id = ?1 AND ${reportableAppChangeSql("app_changes", "?2", "?3", "?4")}`
+  ).bind(accountId, endSec * 1000, startSec * 1000, weekKey);
 }
 
 export async function pruneAppChanges(db: D1Database, nowSec: number): Promise<void> {

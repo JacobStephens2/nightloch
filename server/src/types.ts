@@ -165,15 +165,6 @@ export interface Clock {
 
 export type OnionooFetcher = () => Promise<string>;
 
-export const BLIND_SPOTS: readonly string[] = [
-  "bridged Tor (obfs4, webtunnel, Snowflake)",
-  "other devices (phone, hotspot, another computer)",
-  "VPN, proxy, and DNS-over-HTTPS (DoH)",
-  "TechLockdown tampering",
-  "a deliberately forged agent",
-  "windows hidden without the capture-exclusion flag",
-];
-
 export const HEARTBEAT_GAP_THRESHOLD_SECONDS = 600;
 export const PHONE_HEARTBEAT_GAP_THRESHOLD_SECONDS = 1800;
 export const EPISODE_CLOSE_THRESHOLD_SECONDS = 1800;
