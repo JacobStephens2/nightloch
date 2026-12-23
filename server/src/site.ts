@@ -2,13 +2,14 @@ import { normalizeEmail, operatorEmail } from "./accounts";
 import { ACCESS_REQUEST_DAYS } from "./accessRequests";
 import { APP_CHANGE_RETENTION_DAYS } from "./appChanges";
 import { ACCESS_REQUESTS_PATH, isValidEmail } from "./auth";
+import { dashboardOnlySignals, deliveryFor } from "./delivery";
 import { DEFAULT_FROM_EMAIL } from "./email";
 import { EMAIL_HISTORY_DAYS } from "./emailHistory";
 import { escapeHtml, htmlResponse } from "./html";
-import { MAX_NAME_LENGTH } from "./invitations";
+import { MAX_NAME_LENGTH, WATCHDOG_GUIDE_URL } from "./invitations";
 import { latestReleaseVersions, macInstallerUrl } from "./releases";
 import { HEARTBEAT_RETENTION_DAYS, REPORT_HISTORY_DAYS } from "./report";
-import { Env, MailSender } from "./types";
+import { Env, EpisodeSignal, MailSender } from "./types";
 
 /** The public site at nightloch.com: what Nightloch is, and a way to ask for access. */
 
@@ -184,7 +185,12 @@ function requestForm(values: { name?: string; email?: string; note?: string } = 
 </form>`;
 }
 
-function homePage(latestVersion: string | null): Response {
+function homePage(env: Env, latestVersion: string | null): Response {
+  // From the live setting, so the page can't promise an email that isn't sent (ADR 0004).
+  const told = (signal: EpisodeSignal) => (deliveryFor(env, signal) === "email" ? "is emailed" : "shows on the dashboard");
+  const tuning = dashboardOnlySignals(env).length > 0
+    ? `\n  <p class="fine">Some checks only show on the dashboard while false alarms are worked out. Partners are emailed when that changes.</p>`
+    : "";
   const download = latestVersion
     ? {
         button: `\n    <a class="button ghost" href="${macInstallerUrl(latestVersion)}">Download Nightloch ${escapeHtml(latestVersion)} for Mac</a>`,
@@ -230,7 +236,7 @@ function homePage(latestVersion: string | null): Response {
       <div>Subject: <strong>Accountability check-in needed (Pat's MacBook)</strong></div>
     </div>
     <div class="mail-body">
-      <p>Process <strong>tor</strong> opened a connection to a public Tor relay at 11:42 PM on Pat's MacBook.</p>
+      <p>Tor/Arti process <strong>tor</strong> was detected running at 11:42 PM EST on Pat's MacBook.</p>
       <ul class="facts"><li>What</li><li>When</li><li>Which app</li></ul>
       <p class="no-screen">No screenshot. Partners never see the screen.</p>
     </div>
@@ -241,7 +247,7 @@ function homePage(latestVersion: string | null): Response {
   <h2>The gap it closes</h2>
   <p class="lead">Screenshot-based accountability apps and filters work well until the person they protect, who usually keeps admin rights on their own Mac, steps around them. Nightloch doesn't try to block that. Anything it blocked, an admin could unblock. It makes stepping around visible, so the conversation happens.</p>
   <figure class="diagram">
-    <svg class="dg" viewBox="0 0 960 300" role="img" aria-label="The usual path runs through the screenshot accountability app to your Partners. A way around skips that app, and that is the path Nightloch watches: it sends your Partners an Alert.">
+    <svg class="dg" viewBox="0 0 960 300" role="img" aria-label="The usual path runs through the screenshot accountability app to your Partners. A way around skips that app, and that is the path Nightloch watches: it tells your Partners the facts.">
       <rect class="box" x="20" y="40" width="200" height="220" rx="12"/>
       <text class="title" x="120" y="144" text-anchor="middle">What you do</text>
       <text class="title" x="120" y="166" text-anchor="middle">on your Mac</text>
@@ -261,26 +267,26 @@ function homePage(latestVersion: string | null): Response {
       <line class="ln hot" x1="220" y1="205" x2="321" y2="205"/><polygon class="head hot" points="330,205 321,200 321,210"/>
       <text class="muted" x="275" y="195" text-anchor="middle">a way around</text>
       <line class="ln hot" x1="590" y1="205" x2="731" y2="205"/><polygon class="head hot" points="740,205 731,200 731,210"/>
-      <text class="hot" x="665" y="195" text-anchor="middle">Alert</text>
+      <text class="hot" x="665" y="195" text-anchor="middle">what happened</text>
       <text class="muted" x="665" y="226" text-anchor="middle">the facts only</text>
     </svg>
     <figcaption>Your other accountability tools cover the usual path. Nightloch covers the way around them.</figcaption>
   </figure>
   <div class="grid">
-    <div class="card"><h3>Tor</h3><p>Tor running on the Mac, or connections to Tor relays.</p></div>
-    <div class="card"><h3>Hidden from screen capture</h3><p>Windows that opt out of screenshots, and copy-protected video such as a streaming film. Video shows on the dashboard rather than in an email.</p></div>
-    <div class="card"><h3>Monitors that stop</h3><p>EverAccountable stopping or losing its Screen Recording permission, and the Mac's System Integrity Protection being turned off.</p></div>
-    <div class="card"><h3>Silence</h3><p>Nightloch going quiet, told apart from the Mac being asleep, shut down or without Wi-Fi.</p></div>
-    <div class="card"><h3>Nightloch being removed</h3><p>Uninstalling it from the Mac, or turning off its device admin permission on a phone. Changes to its settings are reported too.</p></div>
-    <div class="card"><h3>Apps on an Android phone</h3><p>Every app installed or removed, by name. A new browser is also an email. The Android app is in early testing.</p></div>
-  </div>
+    <div class="card"><h3>Tor</h3><p>Tor running on the Mac ${told("tor_process")}. A connection to a Tor relay ${told("tor_relay_connection")}.</p></div>
+    <div class="card"><h3>Hidden from screen capture</h3><p>A window that opts out of screenshots ${told("capture_hidden_window")}. Copy-protected video, such as a streaming film, ${told("protected_video")}.</p></div>
+    <div class="card"><h3>Monitors that stop</h3><p>EverAccountable stopping or losing its Screen Recording permission ${told("monitor_down")}. The same goes for the Mac's System Integrity Protection being turned off.</p></div>
+    <div class="card"><h3>Silence</h3><p>Nightloch going quiet ${told("heartbeat_gap")}, told apart from the Mac being asleep, shut down or without Wi-Fi.</p></div>
+    <div class="card"><h3>Nightloch being removed</h3><p>Uninstalling it from the Mac is emailed. So is turning off its device admin permission on a phone, and any change to the server's settings.</p></div>
+    <div class="card"><h3>Apps on an Android phone</h3><p>Every app installed or removed shows on the dashboard, by name. A new browser is emailed too. The Android app is in early testing.</p></div>
+  </div>${tuning}
 </div></section>
 
 <section><div class="wrap steps">
   <h2>How it works</h2>
-  <p class="lead">Three parts, so that no one of them can be switched off quietly.</p>
+  <p class="lead">The server notices if your Mac goes quiet. An optional watchdog notices if the server does.</p>
   <figure class="diagram">
-    <svg class="dg" viewBox="0 0 960 320" role="img" aria-label="The Nightloch agent on your Mac sends a signed check-in to the Nightloch server about once a minute, and the server sends your Partners Alerts and Reports. The Mac also pings a watchdog in your Partner's own account, which emails them if the pings stop, without going through the server.">
+    <svg class="dg" viewBox="0 0 960 320" role="img" aria-label="The Nightloch agent on your Mac sends a signed check-in to the Nightloch server about once a minute, and the server sends your Partners Alerts and Reports. The Mac can also ping an optional watchdog in your Partner's own account, which emails them if the pings stop, without going through the server.">
       <rect class="box" x="20" y="40" width="200" height="150" rx="12"/>
       <text class="title" x="120" y="82" text-anchor="middle">Your Mac</text>
       <text class="muted" x="120" y="108" text-anchor="middle">Nightloch agent</text>
@@ -302,25 +308,25 @@ function homePage(latestVersion: string | null): Response {
       <text class="muted" x="660" y="126" text-anchor="middle">Reports</text>
       <rect class="box hot" x="740" y="230" width="200" height="70" rx="12"/>
       <text class="title hot" x="840" y="259" text-anchor="middle">Watchdog</text>
-      <text class="muted" x="840" y="282" text-anchor="middle">in your Partner's own account</text>
+      <text class="muted" x="840" y="282" text-anchor="middle">optional, your Partner's own</text>
       <polyline class="ln hot" points="120,190 120,265 731,265"/><polygon class="head hot" points="740,265 731,260 731,270"/>
       <text class="muted" x="430" y="255" text-anchor="middle">ping, without going through the server</text>
       <line class="ln hot" x1="840" y1="230" x2="840" y2="199"/><polygon class="head hot" points="840,190 835,199 845,199"/>
       <text class="muted" x="828" y="216" text-anchor="end">emails if the pings stop</text>
     </svg>
-    <figcaption>If the Mac goes silent, or the server does, your Partners still hear about it.</figcaption>
+    <figcaption>With a watchdog, your Partners still hear about it if the server is switched off.</figcaption>
   </figure>
   <div class="grid">
     <div class="card"><h3>On the Mac</h3><p>A small agent checks every few seconds and sends a signed check-in about once a minute.</p></div>
     <div class="card"><h3>To your partners</h3><p>An email the moment something serious happens, a weekly report that covers the quiet weeks too, and a dashboard of what needs a conversation.</p></div>
-    <div class="card"><h3>In their hands</h3><p>A free watchdog in your partner's own account emails them if the Mac stops checking in, even if Nightloch's server is turned off.</p></div>
+    <div class="card"><h3>In their hands</h3><p>Your partner can add a free <a href="${WATCHDOG_GUIDE_URL}">watchdog</a> in an account of their own. It emails them if the Mac stops checking in, even if Nightloch's server is turned off. It's optional and takes extra setup.</p></div>
   </div>
 </div></section>
 
 <section><div class="wrap">
   <h2>What it will never do</h2>
   <div class="grid">
-    <div class="card"><h3>Never sees your screen</h3><p>Partners get the facts of an event: what, when, and which app. Never a screenshot.</p></div>
+    <div class="card"><h3>Never shows anyone your screen</h3><p>Partners get the facts of an event: what, when, and which app. Never a screenshot. No picture of your screen is saved or leaves your Mac.</p></div>
     <div class="card"><h3>Never blocks</h3><p>It only observes and reports, so there's nothing to defeat and no false sense of safety.</p></div>
     <div class="card"><h3>Nothing hidden</h3><p>The code is public, each installer is signed and built from it, and your partners see every update. They can check exactly what Nightloch does and doesn't do.</p></div>
   </div>
@@ -338,9 +344,11 @@ function homePage(latestVersion: string | null): Response {
 <section id="questions"><div class="wrap questions">
   <h2>Common questions</h2>
   <h3>Does Nightloch replace EverAccountable or Covenant Eyes?</h3>
-  <p>No. It doesn't filter, block or take screenshots. Use it alongside a tool that does. It checks that EverAccountable is still running. The other checks work whichever tool you use.</p>
+  <p>No. It doesn't filter or block anything, or send screenshots. Use it alongside a tool that does. It checks that EverAccountable is still running. The other checks work whichever tool you use.</p>
   <h3>Can other accountability apps detect Tor or hidden windows on a Mac?</h3>
   <p>A December 2026 comparison covered Ever Accountable, Covenant Eyes, Accountable2You, Canopy, Best Accountability and BlockerX. None of them says it can, on the pages that could be read. That doesn't prove they can't. <a href="${COMPARISON_URL}">Read the comparison and its sources</a>.</p>
+  <h3>Does Nightloch look at my screen?</h3>
+  <p>Only on your Mac, and only to spot copy-protected video. When a window is playing sound, Nightloch checks a gray sample 64 dots wide for a large black area, then discards it. That's too small to show what's on the screen. The sample is never saved or sent.</p>
   <h3>What do my partners see?</h3>
   <p>What happened, when, and which app. On a phone they see every app you install or remove by name, including health, banking and dating apps. They never see your screen or the sites you visit.</p>
   <h3>Can I turn it off?</h3>
@@ -366,11 +374,16 @@ function privacyPage(): Response {
     `<section class="first privacy"><div class="wrap">
   <h1>Privacy</h1>
   <h2>What Nightloch collects</h2>
-  <p>Your Mac sends Heartbeats and event facts, such as what happened, when it happened, and which app was involved. The server never receives screen contents. Your Partners receive Alerts and Reports and can see Episodes on your Dashboard.</p>
-  <p>Your Phone sends Heartbeats and a signed App Change whenever it sees an app installed or removed. Each App Change includes a unique ID, the app name and package name, whether it opens web links, its install source and signing certificate fingerprint, and when it was seen and whether that time is exact. Sometimes only the package name is available.</p>
+  <p>Your Account holds your email address, and your Partners' names and email addresses.</p>
+  <p>Your Mac sends a Heartbeat about once a minute, with its name, serial number, how long it has been on, its Nightloch version, and whether its checks are passing. It also sends when it slept, shut down or had no network, and event facts: what happened, when, and which app or process was involved. For a connection to a Tor relay, that includes the relay's address.</p>
+  <p>The server never receives screen contents. To spot copy-protected video, Nightloch checks tiny gray samples of windows that are playing sound. It does this on the Mac and discards each sample at once, without saving or sending it.</p>
+  <p>Your Partners receive Alerts and Reports and can see Episodes on your Dashboard.</p>
+  <p>When you add a Phone, it sends the name of every app already on it. The server names any browsers or Tor apps to your Partners and doesn't keep the rest.</p>
+  <p>Your Phone sends a Heartbeat every 5 minutes, with its name, how long it has been on, its Nightloch version, and whether device admin and the battery exemption are on. It sends a signed App Change whenever it sees an app installed or removed. Each App Change includes a unique ID, the app name and package name, whether it opens web links, its install source and signing certificate fingerprint, and when it was seen and whether that time is exact. Sometimes only the package name is available.</p>
   <h2>Who can see it</h2>
   <p>You and your Partners see every app by name on your Dashboard when it is installed or removed, including health, banking, and dating apps. The Dashboard shows the package name if the app name is unavailable. You cannot hide an App Change.</p>
   <p>The Operator runs the hosted Nightloch server on Cloudflare and receives Access Requests by email. For other Accounts, the Operator's support view shows each Device's last Heartbeat and Nightloch version. The Operator could read the database directly and has chosen not to build a way to view other Accounts' Episodes, Reports, Email History, or App Changes through Nightloch.</p>
+  <p>Emails are sent through Resend. If your Partner sets up a Watchdog, your Mac also pings Healthchecks.io, which records the time and your Mac's IP address in your Partner's account there.</p>
   <h2>Retention and deletion</h2>
   <p>The server keeps Access Requests for ${ACCESS_REQUEST_DAYS} days, Email History for ${EMAIL_HISTORY_DAYS} days, raw Heartbeats for ${HEARTBEAT_RETENTION_DAYS} days, and hourly Coverage and finished Episodes for ${REPORT_HISTORY_DAYS} days.</p>
   <p>The server keeps App Changes for ${APP_CHANGE_RETENTION_DAYS} days from when the Phone saw them, even if the Phone leaves the Account before then.</p>
@@ -500,7 +513,7 @@ export async function handleSiteRequest(request: Request, env: Env, deps: SiteDe
       headers: { "Content-Type": file.type, "Cache-Control": "public, max-age=3600", "X-Content-Type-Options": "nosniff" },
     });
   }
-  if (url.pathname === "/" && request.method === "GET") return homePage((await latestReleaseVersions(env.DB)).mac);
+  if (url.pathname === "/" && request.method === "GET") return homePage(env, (await latestReleaseVersions(env.DB)).mac);
   if (url.pathname === PRIVACY_PATH && request.method === "GET") return privacyPage();
   if (url.pathname === "/request-access" && request.method === "POST") return handleAccessRequest(request, env, deps);
   return sitePage("Not found · Nightloch", `<div class="message"><div class="wrap"><h1>Page not found</h1><p class="lead"><a href="/">Back to Nightloch</a></p></div></div>`, { status: 404 });
