@@ -112,15 +112,16 @@ describe("nightloch.com", () => {
 
   it("links to the newest published Mac installer even when Android Releases occupy the first page", async () => {
     const macReleasePage = "https://api.github.com/repositories/123/releases?per_page=100&page=2";
+    const android = { tag_name: "android-v2.1.0", draft: false, prerelease: false, published_at: "2026-12-01T00:00:00Z" };
     const { get, refreshReleases } = setup(async (input) => {
+      if (String(input).endsWith("/latest")) return Response.json(android);
       if (String(input) === macReleasePage) return Response.json([
-        { tag_name: "v1.1.0", draft: false, prerelease: false, published_at: "2026-10-01T00:00:00Z" },
+        { tag_name: "v1.1.0", draft: false, prerelease: false, published_at: "2026-10-01T00:00:00Z", assets: [{ name: "Nightloch.pkg", state: "uploaded" }] },
         { tag_name: "v2.0.0", draft: false, prerelease: true, published_at: "2026-12-15T00:00:00Z" },
-        { tag_name: "v1.2.0", draft: false, prerelease: false, published_at: "2026-11-01T00:00:00Z" },
+        { tag_name: "v1.2.0", draft: false, prerelease: false, published_at: "2026-11-01T00:00:00Z", assets: [{ name: "Nightloch.pkg", state: "uploaded" }] },
+        { tag_name: "v9.0.0", draft: false, prerelease: false, published_at: "2026-12-15T12:00:00Z", assets: [] },
       ]);
-      return Response.json([
-        { tag_name: "android-v2.1.0", draft: false, prerelease: false, published_at: "2026-12-01T00:00:00Z" },
-      ], { headers: { Link: `<${macReleasePage}>; rel="next", <${macReleasePage}>; rel="last"` } });
+      return Response.json([android], { headers: { Link: `<${macReleasePage}>; rel="next", <${macReleasePage}>; rel="last"` } });
     });
     expect(await (await get("https://nightloch.com/")).text()).not.toContain("/releases/");
 

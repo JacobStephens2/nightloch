@@ -19,7 +19,8 @@ const START = Date.parse("2026-12-15T18:00:00Z") / 1000;
 const testEnv: Env = { ...env, OPERATOR_EMAIL: OPERATOR };
 
 function release(tag_name: string, overrides: { draft?: boolean; prerelease?: boolean; published_at?: string } = {}) {
-  return { tag_name, draft: false, prerelease: false, published_at: "2026-12-15T12:00:00Z", ...overrides };
+  const assets = tag_name.startsWith("v") ? [{ name: "Nightloch.pkg", state: "uploaded" }] : [];
+  return { tag_name, draft: false, prerelease: false, published_at: "2026-12-15T12:00:00Z", assets, ...overrides };
 }
 
 let now = START;
@@ -31,7 +32,9 @@ const overrides = {
   clock: { now: () => new Date(now * 1000 + milliseconds) },
   mailSender: { async send(message: EmailMessage) { sent.push(message); } },
   onionooFetcher: async () => '{"relays":[]}',
-  releaseFetcher: async () => Response.json(releases, { status: releaseStatus }),
+  releaseFetcher: async (input: RequestInfo | URL) => String(input).endsWith("/latest")
+    ? new Response(null, { status: 404 })
+    : Response.json(releases, { status: releaseStatus }),
 };
 const worker = createWorker(overrides);
 
@@ -485,6 +488,28 @@ it("ignores drafts and prereleases for both kinds and clears missing Releases", 
   ];
   await worker.scheduled(cron, testEnv);
   expect(await dashboard()).not.toContain("Update available");
+});
+
+it("follows GitHub's designated Mac Release when a newer publication exists", async () => {
+  const stable = release("v1.0.0", { published_at: "2026-12-10T12:00:00Z" });
+  const newer = release("v2.0.0", { published_at: "2026-12-11T12:00:00Z" });
+  const android = release("android-v3.0.0", { published_at: "2026-12-12T12:00:00Z" });
+  const candidate = createWorker({
+    ...overrides,
+    releaseFetcher: async (input) => Response.json(
+      new URL(String(input)).pathname.endsWith("/releases/latest") ? stable : [android, newer, stable],
+    ),
+  });
+  const cookie = await signIn(env.MONITORED_USER_EMAIL);
+  await heartbeat("legacy", "Alex Mac", "1.0.0");
+  await candidate.scheduled({ cron: "0 * * * *" } as ScheduledController, testEnv);
+  const home = await candidate.fetch(new Request("https://nightloch.com/"), testEnv);
+  const html = await home.text();
+  const dashboard = await candidate.fetch(new Request(ORIGIN + "/dashboard", {
+    headers: { Cookie: cookie },
+  }), testEnv);
+  expect.soft(html.match(/Download Nightloch [^<]+ for Mac/)?.[0]).toBe("Download Nightloch 1.0.0 for Mac");
+  expect.soft(await dashboard.text()).not.toContain("Alex Mac: Update available");
 });
 
 it("uses the Phone vocabulary for a recorded Offline Gap", async () => {
