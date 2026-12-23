@@ -8,6 +8,12 @@ export function watchedAppPackages(env: Env): string[] {
   return [...new Set(packages)].sort();
 }
 
+export function isWatchedApp(
+  app: { packageName: string; opensWebLinks?: boolean | null }, packages: readonly string[],
+): boolean {
+  return app.opensWebLinks === true || packages.includes(app.packageName);
+}
+
 /** Runs immediately after inserting an App Change, in the same transaction. */
 export function prepareWatchedAppInstall(
   db: D1Database, phoneId: string, changeId: string, nowSec: number
