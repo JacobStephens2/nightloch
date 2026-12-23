@@ -6,7 +6,7 @@ import { DEFAULT_FROM_EMAIL } from "./email";
 import { EMAIL_HISTORY_DAYS } from "./emailHistory";
 import { escapeHtml, htmlResponse } from "./html";
 import { MAX_NAME_LENGTH } from "./invitations";
-import { LATEST_INSTALLER_URL, latestReleaseVersion } from "./releases";
+import { latestReleaseVersions, macInstallerUrl } from "./releases";
 import { HEARTBEAT_RETENTION_DAYS, REPORT_HISTORY_DAYS } from "./report";
 import { Env, MailSender } from "./types";
 
@@ -150,7 +150,7 @@ function requestForm(values: { name?: string; email?: string; note?: string } = 
 function homePage(latestVersion: string | null): Response {
   const download = latestVersion
     ? {
-        button: `\n    <a class="button ghost" href="${LATEST_INSTALLER_URL}">Download Nightloch ${escapeHtml(latestVersion)} for Mac</a>`,
+        button: `\n    <a class="button ghost" href="${macInstallerUrl(latestVersion)}">Download Nightloch ${escapeHtml(latestVersion)} for Mac</a>`,
         note: `\n  <p class="fine">The installer asks for an Enrollment Code from your Nightloch Dashboard.</p>`,
       }
     : { button: "", note: "" };
@@ -388,7 +388,7 @@ async function handleAccessRequest(request: Request, env: Env, deps: SiteDeps): 
 /** Every request to nightloch.com. The app's pages and API are never served here. */
 export async function handleSiteRequest(request: Request, env: Env, deps: SiteDeps): Promise<Response> {
   const url = new URL(request.url);
-  if (url.pathname === "/" && request.method === "GET") return homePage(await latestReleaseVersion(env.DB));
+  if (url.pathname === "/" && request.method === "GET") return homePage((await latestReleaseVersions(env.DB)).mac);
   if (url.pathname === PRIVACY_PATH && request.method === "GET") return privacyPage();
   if (url.pathname === "/request-access" && request.method === "POST") return handleAccessRequest(request, env, deps);
   return sitePage("Not found · Nightloch", `<div class="message"><div class="wrap"><h1>Page not found</h1><p class="lead"><a href="/">Back to Nightloch</a></p></div></div>`, 404);

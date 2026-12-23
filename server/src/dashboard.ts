@@ -6,14 +6,14 @@ import { handleOperatorAccessRequests } from "./accessRequests";
 import { Delivery, dashboardOnlySignals, PHONE_ONLY_DELIVERY, SIGNAL_LABELS } from "./delivery";
 import { activeAccountDeparture, cancelAccountDeparture, cancelMacDeparture, deliverAccountDepartureNotices, deliverMacDepartureNotices, departureEndTime, startAccountDeparture, startMacDeparture } from "./departures";
 import { renderEmailHistory } from "./emailHistory";
-import { createEnrollmentCode } from "./enrollment";
+import { accountEnrollmentWatchedApps, createEnrollmentCode } from "./enrollment";
 import { endsOnRecovery, MONITOR_LABELS } from "./episodes";
 import { LATEST_HEARTBEATS_CTE, MacVersionChange, macVersionChanges } from "./heartbeats";
 import { escapeHtml, htmlPage, redirect } from "./html";
 import { handleAcceptInvitation, handleInvite, invitationLanding, renderPartners } from "./invitations";
 import { DEVICE_KIND_LABEL, DeviceKind, DeviceSupportDetails, deviceSupportDetails } from "./macs";
 import { PHONE_CHECKS, PHONE_DASHBOARD_ONLY_CHECKS, phoneReading } from "./phoneMonitors";
-import { latestReleaseVersion } from "./releases";
+import { latestReleaseVersions, ReleaseVersions } from "./releases";
 import { Coverage, coverageBetween, formatDurationMinutes } from "./report";
 import { formatAppChangeTime, formatEastern } from "./time";
 import { DEVICE_ADMIN_DISABLED, Env, EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, HeartbeatMonitors, MonitorSnapshot, WATCHED_APP_INSTALL } from "./types";
@@ -112,12 +112,12 @@ async function renderOperatorDeviceSupport(request: Request, env: Env, nowSec: n
 ${rows || '<tr><td colspan="5" class="muted">No registered Devices.</td></tr>'}</table>`);
 }
 
-function renderMacUpdateNotices(macs: DeviceSupportDetails[], latest: string | null): string {
-  if (!latest) return "";
-  return macs
-    .filter((mac) => mac.kind === "mac" && mac.agent_version !== null && lt(mac.agent_version, latest))
-    .map((mac) => `<p class="note">${escapeHtml(mac.mac_label)}: Update available (Nightloch ${escapeHtml(latest)}).</p>`)
-    .join("\n");
+function renderUpdateNotices(devices: DeviceSupportDetails[], versions: ReleaseVersions): string {
+  return devices.map((device) => {
+    const latest = versions[device.kind];
+    if (!latest || !device.agent_version || !lt(device.agent_version, latest)) return "";
+    return `<p class="note">${escapeHtml(device.mac_label)}: Update available (Nightloch ${escapeHtml(latest)}).</p>`;
+  }).filter(Boolean).join("\n");
 }
 
 function renderVersionChanges(changes: MacVersionChange[], macLabels: Map<string, string>): string {
@@ -446,7 +446,10 @@ ${departureForm(accountId, "start", { mac })}${back}`);
   return redirect(dashboardPath);
 }
 
-function renderDevices(viewer: DashboardViewer, macs: DeviceSupportDetails[], nowSec: number, code?: string): string {
+function renderDevices(
+  viewer: DashboardViewer, macs: DeviceSupportDetails[], enrollmentApps: ReadonlyMap<string, string[]>,
+  nowSec: number, code?: string,
+): string {
   const { accountId } = viewer;
   const byAddedDate = [...macs].sort((left, right) =>
     (left.added_at ?? 0) - (right.added_at ?? 0) || left.mac_id.localeCompare(right.mac_id)
@@ -459,12 +462,16 @@ function renderDevices(viewer: DashboardViewer, macs: DeviceSupportDetails[], no
     const { departure } = mac;
     const presentation = departure ? departurePresentation(departure.endsAt, nowSec, "Departure") : null;
     const status = presentation ? `<br>${presentation.status}` : "";
+    const apps = enrollmentApps.get(mac.mac_id);
+    const watched = apps?.length
+      ? `<br><span class="muted">Watched Apps at enrollment</span><ul class="enrollment-apps">${apps.map((name) => `<li><bdi>${escapeHtml(name)}</bdi></li>`).join("")}</ul>`
+      : "";
     let action = "";
     if (viewer.isMonitoredUser) {
       if (departure === null) action = departureForm(accountId, "confirm", { mac });
       else if (presentation?.canCancel) action = departureForm(accountId, "cancel", { mac, departureId: departure.id });
     }
-    return `<tr><td>${escapeHtml(mac.mac_label)}${status}</td><td>${DEVICE_KIND_LABEL[mac.kind]}</td><td>${added}</td><td>${escapeHtml(mac.agent_version ?? "Unknown")}</td>${viewer.isMonitoredUser ? `<td>${action}</td>` : ""}</tr>`;
+    return `<tr><td>${escapeHtml(mac.mac_label)}${status}${watched}</td><td>${DEVICE_KIND_LABEL[mac.kind]}</td><td>${added}</td><td>${escapeHtml(mac.agent_version ?? "Unknown")}</td>${viewer.isMonitoredUser ? `<td>${action}</td>` : ""}</tr>`;
   }).join("");
   const form = viewer.isMonitoredUser
     ? `<form method="post" action="${accountPath(accountId, "/dashboard/enrollment-code")}"><button type="submit">Generate Enrollment Code</button></form>`
@@ -614,7 +621,7 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
 <p>Monitored User: ${escapeHtml(viewer.monitoredUserEmail || "Address unavailable")}</p>
 <form method="post" action="${accountPath(accountId, "/logout")}" class="muted">Signed in as ${escapeHtml(viewer.email)} · <a href="${accountPath(accountId, "/dashboard/emails")}">Emails sent</a> · <a href="${SIGN_IN_FORM_PATH}">Request another sign-in link</a> · <button type="submit">Sign out</button></form>
 <div class="note">${headline}</div>
-${renderMacUpdateNotices(registeredDevices, await latestReleaseVersion(env.DB))}
+${renderUpdateNotices(registeredDevices, await latestReleaseVersions(env.DB))}
 <h2>Needs a conversation (last ${EPISODE_WINDOW_DAYS} days)</h2>
 ${conversation.length > 0 ? renderEpisodes(conversation, episodeMacLabel, nowSec, lastCell) : `<p class="muted">${talked.length > 0 ? "Nothing waiting." : "Nothing recorded."}</p>`}
 ${talked.length > 0 ? `<details><summary>Talked about <span class="tag">${talked.length}</span></summary>${renderEpisodes(talked, episodeMacLabel, nowSec, lastCell)}</details>` : ""}
@@ -622,7 +629,7 @@ ${await renderAppChanges(env.DB, accountId, nowSec, registeredDevices)}
 ${other.length > 0 ? `<h2>Other detections</h2>\n${renderEpisodes(other, episodeMacLabel, nowSec)}` : ""}
 <h2>Coverage</h2>
 <table class="device-table"><tr><th>Device</th><th>Kind</th><th>Last Heartbeat</th><th>Last ${COVERAGE_WINDOW_DAYS} days</th><th>Checks</th></tr>${macRows || `<tr><td colspan="5" class="muted">No Heartbeats yet.</td></tr>`}</table>
-${renderDevices(viewer, registeredDevices, nowSec, enrollmentCode)}
+${renderDevices(viewer, registeredDevices, await accountEnrollmentWatchedApps(env.DB, accountId), nowSec, enrollmentCode)}
 ${renderVersionChanges(await macVersionChanges(env.DB, accountId), macLabels)}
 ${await renderPartners(env, viewer, nowSec)}
 ${await renderAccountDeparture(env.DB, viewer, nowSec)}
