@@ -455,6 +455,7 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
     ...uninstalls.map((u) => `Nightloch was uninstalled from ${u.mac_name} on ${formatEasternDateTime(u.uninstalled_at)}`),
     ...gaps.map((g) => `No Heartbeats from ${macLabel(g)} since ${formatEasternDateTime(g.gap_started_at ?? g.alert_sent_at)}`),
     ...macs.flatMap((m) => {
+      if (m.kind === "phone") return [];
       const monitors = parseMonitors(m.monitors_json);
       const lost = lostFor(m.mac_id);
       return CHECKS.flatMap((key) =>
