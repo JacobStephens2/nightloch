@@ -71,6 +71,27 @@
                 android:layout_marginTop="10dp" android:accessibilityLiveRegion="polite" android:visibility="gone" />
         </LinearLayout>
 
+        <LinearLayout android:id="@+id/device_admin_options"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="20dp" android:orientation="vertical">
+            <TextView style="@style/Nightloch.Body"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="@string/device_admin_explainer" />
+            <Button android:id="@+id/enable_device_admin" style="?android:attr/borderlessButtonStyle"
+                android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="@string/enable_device_admin" android:textAllCaps="false" android:textColor="#136453" />
+            <LinearLayout android:id="@+id/restricted_settings_help"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:orientation="vertical">
+                <TextView style="@style/Nightloch.Body"
+                    android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:text="@string/restricted_settings_explainer" />
+                <Button android:id="@+id/restricted_settings" style="?android:attr/borderlessButtonStyle"
+                    android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:text="@string/open_app_info" android:textAllCaps="false" android:textColor="#136453" />
+            </LinearLayout>
+        </LinearLayout>
+
         <LinearLayout android:id="@+id/battery_options"
             android:layout_width="match_parent" android:layout_height="wrap_content"
             android:layout_marginTop="20dp" android:orientation="vertical">

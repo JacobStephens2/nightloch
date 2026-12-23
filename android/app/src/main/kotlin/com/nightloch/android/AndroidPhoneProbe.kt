@@ -1,5 +1,6 @@
 package com.nightloch.android
 
+import android.app.admin.DevicePolicyManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInfo
@@ -21,6 +22,7 @@ import java.time.Instant
 @Suppress("DEPRECATION") // The int flag overloads also work on Android 11 and 12.
 internal class AndroidPhoneProbe(private val context: Context) : PhoneProbe {
     private val packages = context.packageManager
+    @Volatile private var deactivationConfirmed = false
 
     override fun existingApps(): List<ExistingApp> =
         packages.getInstalledPackages(PackageManager.GET_SIGNING_CERTIFICATES).mapNotNull { info ->
@@ -98,7 +100,16 @@ internal class AndroidPhoneProbe(private val context: Context) : PhoneProbe {
         uptimeSeconds = elapsedRealtimeMillis() / 1_000,
         agentVersion = BuildConfig.VERSION_NAME,
         nightlochBatteryExempt = isBatteryExempt(),
+        deviceAdminEnabled = isDeviceAdminEnabled(),
     )
+
+    fun onDeviceAdminChanged(enabled: Boolean) {
+        deactivationConfirmed = !enabled
+    }
+
+    // The platform can retain the admin entry until the disable broadcast finishes.
+    fun isDeviceAdminEnabled(): Boolean = !deactivationConfirmed &&
+        context.getSystemService(DevicePolicyManager::class.java).isAdminActive(NightlochDeviceAdmin.component(context))
 
     fun isBatteryExempt(): Boolean =
         context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName)

@@ -13,6 +13,11 @@
     <string name="enrollment_connection_error">Couldn’t reach Nightloch. Check your connection and try again.</string>
     <string name="enrollment_setup_error">Couldn’t finish setup on this Phone. Try again, or contact your Operator for help.</string>
     <string name="enrollment_unavailable">Couldn’t read this Phone’s enrollment. Contact your Operator for help.</string>
+    <string name="device_admin_explainer">Nightloch uses device admin to email your Partners if you turn it off. Nightloch requests no device admin powers. You can turn it off at any time.</string>
+    <string name="enable_device_admin">Turn on device admin</string>
+    <string name="restricted_settings_explainer">If Android blocks device admin, open Nightloch App info. Tap More options, choose “Allow restricted settings,” then return here and try again.</string>
+    <string name="open_app_info">Open Nightloch App info</string>
+    <string name="device_admin_disable_warning">Your Nightloch Partners will be emailed if you turn off device admin.</string>
     <string name="battery_explainer">Allow Nightloch to check in while the screen is off. This may use more battery.</string>
     <string name="allow_battery">Allow background check-ins</string>
     <string name="notification_explainer">Allow Nightloch to show its own notification while it’s running.</string>

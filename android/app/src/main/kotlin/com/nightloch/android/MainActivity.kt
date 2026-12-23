@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.NotificationManager
+import android.app.admin.DevicePolicyManager
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
@@ -42,6 +43,10 @@ internal class MainActivity : Activity() {
         code = findViewById(R.id.enrollment_code)
         join = findViewById(R.id.join)
         join.setOnClickListener { joinAccount() }
+        findViewById<Button>(R.id.enable_device_admin).setOnClickListener { askForDeviceAdmin() }
+        findViewById<Button>(R.id.restricted_settings).setOnClickListener {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+        }
         findViewById<Button>(R.id.battery).setOnClickListener { askForBatteryExemption() }
         findViewById<Button>(R.id.notifications).setOnClickListener { askForNotificationPermission() }
     }
@@ -64,16 +69,19 @@ internal class MainActivity : Activity() {
 
     private fun render() {
         val enrolled = app.enrollment.exists()
+        val deviceAdminEnabled = app.probe.isDeviceAdminEnabled()
         val batteryExempt = app.probe.isBatteryExempt()
         val notificationsEnabled = notificationsEnabled()
         findViewById<View>(R.id.setup).shown(!enrolled)
         findViewById<View>(R.id.status).shown(enrolled)
         join.shown(!enrolled)
+        findViewById<View>(R.id.device_admin_options).shown(!deviceAdminEnabled)
+        findViewById<View>(R.id.restricted_settings_help).shown(Build.VERSION.SDK_INT >= 33)
         findViewById<View>(R.id.battery_options).shown(!batteryExempt)
         findViewById<View>(R.id.notification_options).shown(!notificationsEnabled)
         if (enrolled) code.text.clear()
         join.setText(if (app.enrolling) R.string.joining else R.string.join)
-        join.isEnabled = !app.enrolling && batteryExempt && notificationsEnabled
+        join.isEnabled = !app.enrolling && deviceAdminEnabled && batteryExempt && notificationsEnabled
         phoneName.isEnabled = !app.enrolling
         code.isEnabled = !app.enrolling
         findViewById<TextView>(R.id.enrollment_error).message(app.enrollmentError)
@@ -82,6 +90,12 @@ internal class MainActivity : Activity() {
         findViewById<TextView>(R.id.running).setText(if (app.running) R.string.running else R.string.stopped)
         val last = app.lastCheckIn?.atZone(ZoneId.systemDefault())?.let(CHECK_IN_FORMAT::format)
         findViewById<TextView>(R.id.last_check_in).text = last ?: getString(R.string.waiting_for_check_in)
+    }
+
+    private fun askForDeviceAdmin() {
+        startActivity(Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN)
+            .putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, NightlochDeviceAdmin.component(this))
+            .putExtra(DevicePolicyManager.EXTRA_ADD_EXPLANATION, getString(R.string.device_admin_explainer)))
     }
 
     private fun joinAccount() {
