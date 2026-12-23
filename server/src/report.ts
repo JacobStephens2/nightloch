@@ -1,6 +1,6 @@
 import { accountPath } from "./accounts";
 import { prepareOtherAppChangeCount } from "./appChanges";
-import { DASHBOARD_URL, Delivery } from "./delivery";
+import { DASHBOARD_URL, Delivery, SIGNAL_LABELS } from "./delivery";
 import { AccountMailSender, MailSenderForAccount } from "./email";
 import { Interval } from "./intervals";
 import { DEVICE_KIND_LABEL, Device, DeviceKind, deviceSupportDetails } from "./macs";
@@ -91,6 +91,7 @@ export async function coverageBetween(db: D1Database, accountId: number, startSe
 const ROLLUP_WINDOW_SECONDS = 48 * 3600;
 /** Longer than a Cron Trigger can run, so an interrupted delivery can be retried. */
 const REPORT_CLAIM_SECONDS = 20 * 60;
+const REPORT_HOUR_ET = 20;
 export const HEARTBEAT_RETENTION_DAYS = 14;
 export const REPORT_HISTORY_DAYS = 365;
 const PHONE_HEARTBEAT_SLOT_MINUTES = 5;
@@ -160,6 +161,17 @@ export function getNewYorkTimeParts(date: Date): {
   };
 }
 
+function appChangeWeek(weekKey: string): { start: number; end: number } {
+  // Start from 20:00 UTC on each Sunday, then shift to 20:00 in New York.
+  // Each boundary needs its own offset because the clocks can change between them.
+  const sunday = Date.parse(`${weekKey}T${REPORT_HOUR_ET}:00:00Z`) / 1000;
+  const easternEvening = (utc: number) => {
+    const { hour } = getNewYorkTimeParts(new Date(utc * 1000));
+    return utc + (REPORT_HOUR_ET - hour) * 3600;
+  };
+  return { start: easternEvening(sunday - 7 * 86_400), end: easternEvening(sunday) };
+}
+
 export function formatDurationMinutes(seconds: number): string {
   const mins = Math.max(0, Math.round(seconds / 60));
   if (mins < 60) {
@@ -177,7 +189,7 @@ export async function sendWeeklyReports(
 ): Promise<void> {
   const nowSec = Math.floor(nowDate.getTime() / 1000);
   const ny = getNewYorkTimeParts(nowDate);
-  if (ny.weekday !== "Sun" || ny.hour < 20) {
+  if (ny.weekday !== "Sun" || ny.hour < REPORT_HOUR_ET) {
     return;
   }
 
@@ -243,18 +255,21 @@ async function sendWeeklyReport(
 ): Promise<void> {
   const weekEndSec = nowSec;
   const weekStartSec = weekEndSec - 7 * 86_400;
+  const appWeek = appChangeWeek(weekKey);
   const dashboardUrl = new URL(accountPath(accountId, "/dashboard"), DASHBOARD_URL).href;
 
   const [episodeRows, appChangeCountRows, monitorRows] = await db.batch([
     db.prepare(
       `SELECT mac_id, mac_name, signal, subject, started_at, last_seen_at, ended_at, delivery
        FROM episodes
-       WHERE account_id = ?1 AND started_at <= ?2 AND (ended_at IS NULL OR ended_at >= ?3)
-         AND (app_change_id IS NULL OR (started_at >= ?3 AND started_at < ?2))
+       WHERE account_id = ?1 AND started_at <= ?2 AND (
+         (app_change_id IS NULL AND (ended_at IS NULL OR ended_at >= ?3))
+         OR (app_change_id IS NOT NULL AND started_at >= ?4 AND started_at < ?5)
+       )
        ORDER BY started_at ASC`
     )
-      .bind(accountId, weekEndSec, weekStartSec),
-    prepareOtherAppChangeCount(db, accountId, weekStartSec, weekEndSec),
+      .bind(accountId, weekEndSec, weekStartSec, appWeek.start, appWeek.end),
+    prepareOtherAppChangeCount(db, accountId, appWeek.start, appWeek.end),
     db.prepare(`SELECT mac_id, mac_name, monitor_key, is_healthy, pending_since FROM mac_monitor_states
       WHERE account_id = ? AND monitor_key NOT IN (${PHONE_DASHBOARD_ONLY_CHECKS.map(() => "?").join(", ")})
       ORDER BY mac_name, monitor_key`).bind(accountId, ...PHONE_DASHBOARD_ONLY_CHECKS.map(({ key }) => key)),
@@ -309,10 +324,11 @@ async function sendWeeklyReport(
       ? ["  None (quiet week)"]
       : emailedEpisodes.map((ep) => {
           const effectiveEnd = ep.ended_at ?? ep.last_seen_at;
-          const clippedStart = Math.max(ep.started_at, weekStartSec);
-          const clippedEnd = Math.min(effectiveEnd, weekEndSec);
+          const watchedInstall = ep.signal === WATCHED_APP_INSTALL;
+          const clippedStart = Math.max(ep.started_at, watchedInstall ? appWeek.start : weekStartSec);
+          const clippedEnd = Math.min(effectiveEnd, watchedInstall ? appWeek.end : weekEndSec);
           const durationSec = Math.max(0, clippedEnd - clippedStart);
-          const signal = ep.signal === WATCHED_APP_INSTALL ? "Watched App installed" : ep.signal;
+          const signal = watchedInstall ? SIGNAL_LABELS[WATCHED_APP_INSTALL] : ep.signal;
           return `  - [${label(ep)}] ${signal} (${ep.subject}): ${formatDurationMinutes(durationSec)} in-week`;
         });
 

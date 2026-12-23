@@ -98,6 +98,57 @@ function watchedRows(page: string): string[] {
     .filter((row) => row.includes("Watched App installed"));
 }
 
+it("covers App Changes between consecutive Sunday reports across the fall clock change", async () => {
+  const { advance, checkIn, scheduled, sent } = setup();
+  const previousReport = Date.parse("2026-10-26T00:00:00Z") / 1000;
+  const nextReport = Date.parse("2026-11-02T01:00:00Z") / 1000;
+  const changeTime = "2026-10-26T00:30:00Z";
+
+  advance(previousReport - NOW);
+  await scheduled();
+  advance(30 * 60);
+  expect((await checkIn({
+    ...browserInstall("dst-browser", "15:10:00"),
+    seenAt: changeTime,
+  })).status).toBe(200);
+  expect((await checkIn({
+    ...install,
+    changeId: "dst-other",
+    seenAt: changeTime,
+  })).status).toBe(200);
+
+  advance(nextReport - previousReport - 30 * 60);
+  await scheduled();
+
+  const reports = sent.filter(({ subject }) => subject.startsWith("Weekly Accountability Report"));
+  expect(reports).toHaveLength(2);
+  expect(reports[0].text).toContain("No App Changes this week.");
+  expect(reports[1].text).toMatch(/Example Browser[\s\S]*1 other App Change/);
+});
+
+it("accounts for both types of App Changes when Eastern time falls back", async () => {
+  const { advance, checkIn, scheduled, sent } = setup();
+  const firstReportAt = Date.parse("2026-10-26T00:00:00Z") / 1000;
+  const changeAt = Date.parse("2026-10-26T00:30:00Z") / 1000;
+  const secondReportAt = Date.parse("2026-11-02T01:00:00Z") / 1000;
+  const seenAt = new Date(changeAt * 1000).toISOString();
+
+  advance(firstReportAt - NOW);
+  await scheduled();
+  expect(sent.find(({ subject }) => subject === "Weekly Accountability Report (2026-10-25)")?.text)
+    .toContain("No App Changes this week.");
+
+  advance(changeAt - firstReportAt);
+  expect((await checkIn({ ...browserInstall("fall-browser", "00:30:00"), seenAt })).status).toBe(200);
+  expect((await checkIn({ ...install, changeId: "fall-notes", seenAt })).status).toBe(200);
+
+  advance(secondReportAt - changeAt);
+  await scheduled();
+  const report = sent.find(({ subject }) => subject === "Weekly Accountability Report (2026-11-01)");
+  expect.soft(report?.text).toContain("Watched App installed (Example Browser)");
+  expect.soft(report?.text).toContain("1 other App Change (details at https://app.nightloch.com/accounts/2/dashboard)");
+});
+
 it("names only this week's Watched App installs and counts the other App Changes", async () => {
   const { advance, checkIn, scheduled, sent } = setup({ WATCHED_APP_PACKAGES: "com.example.reader" });
   expect((await checkIn({
