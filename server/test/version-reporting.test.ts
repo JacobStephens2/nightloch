@@ -200,8 +200,8 @@ it("distinguishes last Heartbeats a year apart on the Operator support page", as
   await heartbeat("legacy", "Alex Mac", "1.1.0");
   const cookie = await signIn(OPERATOR, "/operator");
   const page = await request(SUPPORT, undefined, cookie).then(res => res.text());
-  const older = page.match(/Jamie Mac<\/td><td>(.*?)<\/td>/)?.[1];
-  const newer = page.match(/Alex Mac<\/td><td>(.*?)<\/td>/)?.[1];
+  const older = page.match(/Jamie Mac<\/td><td>Mac<\/td><td>(.*?)<\/td>/)?.[1];
+  const newer = page.match(/Alex Mac<\/td><td>Mac<\/td><td>(.*?)<\/td>/)?.[1];
   expect(older).toBeDefined();
   expect(newer).toBeDefined();
   expect(older).not.toEqual(newer);
@@ -362,7 +362,7 @@ it("retains version notices after a Mac Departure completes", async () => {
   now += 8 * 86_400;
   await worker.scheduled({ cron: "* * * * *" } as ScheduledController, testEnv);
   const html = await (await request("/dashboard", undefined, partnerCookie)).text();
-  expect(html).toContain("No Macs yet.");
+  expect(html).toContain("No Devices yet.");
   expect(html).toContain("Nightloch updated from 0.1.0 to 0.2.0");
 });
 

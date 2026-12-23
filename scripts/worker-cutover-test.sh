@@ -121,7 +121,11 @@ it("preserves a sleep notice and the existing session after the switch and clean
   expect(page).toContain("Asleep since");
   expect(page).not.toContain("No Heartbeats from");
   expect((await signedPost(current, "/v1/heartbeat", heartbeat)).status).toBe(200);
-  expect(sent).toEqual([]);
+  expect(sent).toEqual([expect.objectContaining({
+    to: [partner],
+    subject: "Accountability check-in needed (server config)",
+    text: "Nightloch server configuration changed:\n\nPhone Heartbeat Gap threshold added: 30 minutes.",
+  })]);
 });
 EOF
 

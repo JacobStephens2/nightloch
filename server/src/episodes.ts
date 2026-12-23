@@ -170,7 +170,7 @@ export async function processMonitorTransitions(
   db: D1Database,
   nowSec: number,
   mac: Mac,
-  monitors: MonitorSnapshot
+  monitors: Partial<MonitorSnapshot>
 ): Promise<MonitorTransition[]> {
   const keys = Object.keys(MONITOR_LABELS) as (keyof MonitorSnapshot)[];
   const transitions: MonitorTransition[] = [];

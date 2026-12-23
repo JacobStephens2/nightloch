@@ -1,0 +1,10 @@
+{
+  "kind": "heartbeat",
+  "macName": "Pocket",
+  "agentVersion": "1.0.0",
+  "timestamp": "2026-12-15T15:00:00Z",
+  "uptimeSeconds": 3600,
+  "monitors": {},
+  "relayListVersion": null,
+  "activeDetections": []
+}

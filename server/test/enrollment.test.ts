@@ -1,6 +1,8 @@
 import { applyD1Migrations, env } from "cloudflare:test";
 import { beforeAll, beforeEach, expect, it } from "vitest";
+import phoneEnrollment from "../../contracts/enrollment-phone.json";
 import heartbeat from "../../contracts/heartbeat.json";
+import phoneHeartbeat from "../../contracts/heartbeat-phone.json";
 import { signPayload } from "../src/hmac";
 import { EmailMessage } from "../src/types";
 import { createWorker } from "../src/worker";
@@ -39,10 +41,10 @@ function setup(deliver?: (message: EmailMessage, idempotencyKey?: string) => Pro
       body: new URLSearchParams(form),
     });
   }
-  async function signIn(email: string) {
-    expect((await post("/login", { email })).status).toBe(200);
+  async function signIn(email: string, prefix = "") {
+    expect((await post(`${prefix}/login`, { email })).status).toBe(200);
     const token = sent.pop()!.text.match(/\/auth\?token=([a-f0-9]{64})/)![1];
-    const response = await post("/auth", { token });
+    const response = await post(`${prefix}/auth`, { token });
     expect(response.status).toBe(303);
     return response.headers.get("Set-Cookie")!.split(";")[0];
   }
@@ -54,16 +56,16 @@ function setup(deliver?: (message: EmailMessage, idempotencyKey?: string) => Pro
     expect(code).toBeDefined();
     return code!;
   }
-  function enroll(code: string, macName = MAC_NAME) {
+  function enroll(code: string, macName = MAC_NAME, kind?: string) {
     return request("/v1/enroll", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ code, macName }),
+      body: JSON.stringify({ code, macName, kind }),
     });
   }
-  async function checkIn(macId: string, key: string) {
+  async function checkIn(macId: string, key: string, payload: object = { ...heartbeat, macName: MAC_NAME }) {
     const sec = Math.floor(now / 1000);
-    const body = JSON.stringify({ ...heartbeat, macName: MAC_NAME });
+    const body = JSON.stringify(payload);
     return request("/v1/heartbeat", {
       method: "POST",
       headers: {
@@ -88,7 +90,9 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   await env.DB.batch([
-    ...["enrollment_codes", "heartbeats", "sessions", "login_tokens", "sent_emails"].map((table) => env.DB.prepare(`DELETE FROM ${table}`)),
+    ...["enrollment_codes", "heartbeats", "sessions", "login_tokens", "sent_emails",
+      "mac_gap_state", "mac_coverage_rollups", "episodes", "mac_departures"]
+      .map((table) => env.DB.prepare(`DELETE FROM ${table}`)),
     env.DB.prepare("DELETE FROM macs WHERE id <> 'legacy'"),
     env.DB.prepare("UPDATE macs SET first_reported_at = NULL WHERE id = 'legacy'"),
     env.DB.prepare("INSERT OR IGNORE INTO accounts (id, monitored_user_email, created_at) VALUES (2, ?, ?)").bind(MONITORED, NOW / 1000),
@@ -110,6 +114,7 @@ it("enrolls a Mac whose key checks in only for the Account that issued the code"
   const { macId, signingKey } = await response.json<{ macId: string; signingKey: string }>();
   expect(signingKey).toMatch(/^[a-f0-9]{64}$/);
   expect(signingKey).not.toBe(code);
+  expect(sent[0].subject).toBe(ENROLLMENT_NOTICE);
   expect(sent.map(({ to, cc }) => ({ to, cc }))).toEqual([{ to: [PARTNER, OTHER_PARTNER], cc: [MONITORED] }]);
   expect(sent[0].text).toContain(MAC_NAME);
   expect(sent[0].text).not.toContain(signingKey);
@@ -124,6 +129,127 @@ it("enrolls a Mac whose key checks in only for the Account that issued the code"
   expect(await (await dashboard(firstPartner, "/dashboard")).text()).not.toContain(MAC_NAME);
 });
 
+it("tells only the enrolling Account's Partners about the Phone before returning its key", async () => {
+  let releaseMail!: () => void;
+  let noticeStarted!: (message: EmailMessage) => void;
+  const started = new Promise<EmailMessage>((resolve) => { noticeStarted = resolve; });
+  const sending = new Promise<void>((resolve) => { releaseMail = resolve; });
+  const { checkIn, dashboard, enroll, generateCode, signIn } = setup(async (message) => {
+    if (message.subject.endsWith("enrollment")) {
+      noticeStarted(message);
+      await sending;
+    }
+  });
+  const owner = await signIn(MONITORED);
+  const otherAccount = await signIn(FIRST_PARTNER);
+  const code = await generateCode(owner);
+  const enrollment = enroll(code, phoneEnrollment.macName, phoneEnrollment.kind);
+  try {
+    const notice = await Promise.race([started, enrollment]);
+    expect(notice).toMatchObject({
+      subject: "Nightloch: Phone enrollment", to: [PARTNER, OTHER_PARTNER], cc: [MONITORED],
+    });
+    expect((notice as EmailMessage).text).toContain("add a Phone named Pocket");
+    expect(await (await dashboard(owner)).text()).not.toContain(phoneEnrollment.macName);
+  } finally {
+    releaseMail();
+  }
+  const response = await enrollment;
+  expect(response.status).toBe(201);
+  const { macId, signingKey } = await response.json<{ macId: string; signingKey: string }>();
+  expect((await checkIn(macId, signingKey, phoneHeartbeat)).status).toBe(200);
+  expect((await checkIn("legacy", signingKey, phoneHeartbeat)).status).toBe(401);
+  expect((await checkIn(macId, env.HMAC_SECRET, phoneHeartbeat)).status).toBe(401);
+  expect(await (await dashboard(owner)).text()).toContain(phoneHeartbeat.macName);
+  expect(await (await dashboard(otherAccount, "/dashboard")).text()).not.toContain(phoneHeartbeat.macName);
+});
+
+it("opens Heartbeat Gaps after 10 minutes for a Mac and after 30 minutes for a Phone", async () => {
+  const { advance, checkIn, dashboard, enroll, generateCode, scheduled, signIn } = setup();
+  const owner = await signIn(MONITORED);
+  const phone = await (await enroll(await generateCode(owner), phoneEnrollment.macName, phoneEnrollment.kind))
+    .json<{ macId: string; signingKey: string }>();
+  const mac = await (await enroll(await generateCode(owner))).json<{ macId: string; signingKey: string }>();
+  expect((await checkIn(phone.macId, phone.signingKey, phoneHeartbeat)).status).toBe(200);
+  expect((await checkIn(mac.macId, mac.signingKey)).status).toBe(200);
+  const page = async () => {
+    await scheduled();
+    return (await dashboard(owner)).text();
+  };
+
+  advance(10 * 60);
+  expect(await page()).not.toContain(`No Heartbeats from ${MAC_NAME}`);
+  advance(60);
+  expect(await page()).toContain(`No Heartbeats from ${MAC_NAME}`);
+  advance(18 * 60);
+  expect(await page()).not.toContain("No Heartbeats from Pocket");
+  advance(60);
+  expect(await page()).not.toContain("No Heartbeats from Pocket");
+  advance(60);
+  expect(await page()).toContain("No Heartbeats from Pocket");
+});
+
+it("credits five minutes of Phone Coverage per slot despite extra Heartbeats", async () => {
+  const { advance, checkIn, dashboard, enroll, generateCode, scheduled, signIn } = setup();
+  const owner = await signIn(MONITORED);
+  const phone = await (await enroll(await generateCode(owner), phoneEnrollment.macName, phoneEnrollment.kind))
+    .json<{ macId: string; signingKey: string }>();
+  const beat = async () => expect((await checkIn(phone.macId, phone.signingKey, phoneHeartbeat)).status).toBe(200);
+
+  for (let second = 0; second < 4; second++) {
+    await beat();
+    advance(1);
+  }
+  await scheduled();
+  expect(await (await dashboard(owner)).text()).toContain("Awake about 0.1h");
+
+  advance(5 * 60 - 4);
+  for (let slot = 1; slot < 12; slot++) {
+    await beat();
+    advance(5 * 60);
+  }
+  await scheduled();
+  expect(await (await dashboard(owner)).text()).toContain("Awake about 1.0h");
+});
+
+it("shows the Phone and Mac kinds in the Dashboard, support and Departure notices", async () => {
+  const { advance, checkIn, dashboard, enroll, generateCode, post, scheduled, sent, signIn } = setup();
+  const owner = await signIn(MONITORED);
+  const operator = await signIn(env.MONITORED_USER_EMAIL, "/operator");
+  const phone = await (await enroll(await generateCode(owner), phoneEnrollment.macName, phoneEnrollment.kind))
+    .json<{ macId: string; signingKey: string }>();
+  const mac = await (await enroll(await generateCode(owner))).json<{ macId: string; signingKey: string }>();
+  expect((await checkIn(phone.macId, phone.signingKey, phoneHeartbeat)).status).toBe(200);
+  expect((await checkIn(mac.macId, mac.signingKey)).status).toBe(200);
+
+  const departure = (action: string, macId = phone.macId, departureId?: string) =>
+    post(`${DASHBOARD}/departure`, { action, macId, ...(departureId ? { departureId } : {}) }, owner);
+  expect(await (await departure("confirm")).text()).toContain("The Phone keeps reporting");
+  expect(await (await departure("confirm", mac.macId)).text()).toContain("The Mac keeps reporting");
+
+  const page = await (await dashboard(owner)).text();
+  expect(page).toContain("Remove Phone");
+  expect(page).toContain("Remove Mac");
+  const support = await (await dashboard(operator, "/operator/macs")).text();
+  expect(support).toMatch(/<tr>[^\n]*Pocket[^\n]*Phone/);
+  expect(support).toMatch(/<tr>[^\n]*Workshop Mac[^\n]*<td>Mac<\/td>/);
+
+  expect((await departure("start")).status).toBe(303);
+  expect(sent.at(-1)?.subject).toBe("Nightloch: Phone Departure");
+  const active = await (await dashboard(owner)).text();
+  const id = active.match(/name="departureId" value="([^"]+)"/)?.[1];
+  expect(id).toBeDefined();
+  expect((await departure("cancel", phone.macId, id)).status).toBe(303);
+  expect(sent.at(-1)?.text).toContain("The Phone remains on the Account.");
+
+  expect((await departure("start")).status).toBe(303);
+  advance(7 * 86_400);
+  await scheduled();
+  expect(sent.at(-1)?.subject).toBe("Nightloch: Phone Departure");
+  expect(sent.at(-1)?.text).toContain("The Phone was removed from the Account");
+  expect((await checkIn(phone.macId, phone.signingKey, phoneHeartbeat)).status).toBe(401);
+});
+
 it("refuses a Mac name that would break the partner enrollment notice", async () => {
   const { dashboard, enroll, generateCode, sent, signIn } = setup();
   const owner = await signIn(MONITORED);
@@ -133,7 +259,7 @@ it("refuses a Mac name that would break the partner enrollment notice", async ()
   expect(response.status).toBe(400);
   expect(await response.json()).not.toHaveProperty("signingKey");
   expect(sent.filter((message) => message.subject === ENROLLMENT_NOTICE)).toHaveLength(0);
-  expect(await (await dashboard(owner)).text()).toContain("No Macs yet.");
+  expect(await (await dashboard(owner)).text()).toContain("No Devices yet.");
   expect((await enroll(code)).status).toBe(201);
 });
 
@@ -163,7 +289,7 @@ it("refuses to issue or exchange a code while that Account has no active Partner
   expect(await issue.text()).toContain("An active Partner is required");
   expect((await enroll(code)).status).toBe(400);
   expect(sent).toHaveLength(0);
-  expect(await (await dashboard(owner)).text()).toContain("No Macs yet.");
+  expect(await (await dashboard(owner)).text()).toContain("No Devices yet.");
 });
 
 it("creates no Mac when Partner email fails and lets the installer retry the code", async () => {
@@ -178,7 +304,7 @@ it("creates no Mac when Partner email fails and lets the installer retry the cod
   const refused = await enroll(code);
   expect(refused.status).toBe(503);
   expect(await refused.json()).not.toHaveProperty("signingKey");
-  expect(await (await dashboard(owner)).text()).toContain("No Macs yet.");
+  expect(await (await dashboard(owner)).text()).toContain("No Devices yet.");
   expect(await (await dashboard(owner, `${DASHBOARD}/emails`)).text()).toContain("Simulated mail failure");
 
   fail = false;
@@ -203,7 +329,7 @@ it("waits for Partner email and sends one notice even when the first request is 
   const first = enroll(code);
   try {
     expect(await Promise.race([started.then(() => "sending"), first.then(() => "responded")])).toBe("sending");
-    expect(await (await dashboard(owner)).text()).toContain("No Macs yet.");
+    expect(await (await dashboard(owner)).text()).toContain("No Devices yet.");
     expect((await enroll(code, "Second Mac")).status).toBe(400);
     advance(5 * 60 + 1);
     expect((await enroll(code, "Another Mac")).status).toBe(400);
@@ -350,7 +476,7 @@ it("reuses the notice on retry when the mail provider accepted it before the con
   const owner = await signIn(MONITORED);
   const code = await generateCode(owner);
   expect((await enroll(code)).status).toBe(503);
-  expect(await (await dashboard(owner)).text()).toContain("No Macs yet.");
+  expect(await (await dashboard(owner)).text()).toContain("No Devices yet.");
   expect((await enroll(code)).status).toBe(201);
   expect(delivered.size).toBe(1);
 });

@@ -136,7 +136,7 @@ describe("Accounts: the single-user server becomes Account #1", () => {
     expect(mail.sent).toEqual([]);
   });
 
-  it("keeps accepting Heartbeats and sends nothing: no Alert, no config-change Alert, no Heartbeat Gap", async () => {
+  it("keeps accepting Mac Heartbeats and emails the new Phone limit once for a saved config baseline", async () => {
     const clock = new FakeClock(T0);
     const mail = new FakeMailSender();
     const worker = createWorker({ clock, mailSender: mail, onionooFetcher: async () => '{"relays":[]}' });
@@ -149,7 +149,11 @@ describe("Accounts: the single-user server becomes Account #1", () => {
     expect((await heartbeatAt(worker, T0 + 60, workerEnv())).status).toBe(200);
     await worker.scheduled({} as ScheduledController, workerEnv());
 
-    expect(mail.sent).toEqual([]);
+    expect(mail.sent).toEqual([expect.objectContaining({
+      to: [PARTNER],
+      subject: "Accountability check-in needed (server config)",
+      text: "Nightloch server configuration changed:\n\nPhone Heartbeat Gap threshold added: 30 minutes.",
+    })]);
   });
 
   it("keeps a Partner signed in across the move", async () => {

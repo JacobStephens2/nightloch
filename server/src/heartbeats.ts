@@ -7,7 +7,7 @@ import { HeartbeatPayload } from "./types";
  * index instead of reading every Heartbeat, since D1 bills each row read.
  */
 export const LATEST_HEARTBEATS_CTE = `WITH latest AS (
-  SELECT m.id AS mac_id, m.account_id, h.mac_name, h.received_at, h.monitors_json
+  SELECT m.id AS mac_id, m.account_id, m.kind, h.mac_name, h.received_at, h.monitors_json
   FROM macs m JOIN heartbeats h ON h.id = (
     SELECT id FROM heartbeats WHERE mac_id = m.id ORDER BY received_at DESC, id DESC LIMIT 1
   )
@@ -37,20 +37,21 @@ export async function recordHeartbeat(db: D1Database, mac: Mac, payload: Heartbe
   await db.batch([
     db.prepare(
       `INSERT INTO heartbeats
-       (mac_id, account_id, mac_name, serial, uptime_seconds, received_at, received_at_ms, monitors_json, relay_list_version, active_detections_json, agent_version)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       (mac_id, account_id, mac_name, serial, uptime_seconds, received_at, received_at_ms, monitors_json, relay_list_version, active_detections_json, agent_version, device_kind)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).bind(
       mac.mac_id,
       mac.account_id,
       mac.mac_name,
-      payload.serial,
+      mac.kind === "phone" ? mac.mac_id : payload.serial,
       payload.uptimeSeconds,
       nowSec,
       receivedAtMs,
       JSON.stringify(payload.monitors),
       payload.relayListVersion ?? null,
       JSON.stringify(payload.activeDetections ?? []),
-      version
+      version,
+      mac.kind
     ),
     db.prepare(
       `WITH incoming AS (

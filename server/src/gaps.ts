@@ -2,9 +2,13 @@ import { deliveryFor } from "./delivery";
 import { AccountMailSender, EMAIL_DELIVERY_LEASE_SECONDS, MailSenderForAccount, partnerAudienceColumns, sendAlertEmail } from "./email";
 import { LATEST_HEARTBEATS_CTE } from "./heartbeats";
 import { clip, Interval, subtract, totalSeconds } from "./intervals";
-import { Mac } from "./macs";
+import { DEVICE_KIND_LABEL, DeviceKind, Mac } from "./macs";
 import { prepareCoverage } from "./report";
-import { Env, HEARTBEAT_GAP_THRESHOLD_SECONDS, OfflinePayload, PowerEvent } from "./types";
+import { Env, HEARTBEAT_GAP_THRESHOLD_SECONDS, OfflinePayload, PHONE_HEARTBEAT_GAP_THRESHOLD_SECONDS, PowerEvent } from "./types";
+
+export function heartbeatGapThreshold(kind: DeviceKind): number {
+  return kind === "phone" ? PHONE_HEARTBEAT_GAP_THRESHOLD_SECONDS : HEARTBEAT_GAP_THRESHOLD_SECONDS;
+}
 
 export type GapExplanation =
   | { kind: "sleep" }
@@ -62,28 +66,30 @@ async function offlineIntervals(
 /** Sleep alone explains a gap first. Offline time is used only when sleep isn't enough. */
 export async function explainGap(
   db: D1Database,
-  macId: string,
+  mac: Mac,
   gap: Interval,
   powerEvents: PowerEvent[]
 ): Promise<GapExplanation> {
+  const threshold = heartbeatGapThreshold(mac.kind);
   const covers = (intervals: Interval[]) =>
-    intervals.length > 0 && gap[1] - gap[0] - totalSeconds(intervals) <= HEARTBEAT_GAP_THRESHOLD_SECONDS;
+    intervals.length > 0 && gap[1] - gap[0] - totalSeconds(intervals) <= threshold;
 
   const asleep = clip(sleepIntervals(powerEvents), gap);
-  if (gap[1] - gap[0] <= HEARTBEAT_GAP_THRESHOLD_SECONDS || covers(asleep)) {
+  if (gap[1] - gap[0] <= threshold || covers(asleep)) {
     return { kind: "sleep" };
   }
-  const offline = clip(await offlineIntervals(db, macId, gap, lastBoot(powerEvents, gap)), gap);
+  const offline = clip(await offlineIntervals(db, mac.mac_id, gap, lastBoot(powerEvents, gap)), gap);
   if (!covers(clip([...asleep, ...offline], gap))) {
     return { kind: "unexplained" };
   }
+  const device = DEVICE_KIND_LABEL[mac.kind];
   if (asleep.length === 0) {
-    return { kind: "offline", detail: "The Mac was offline and Nightloch kept running", offline: [gap], asleep: [] };
+    return { kind: "offline", detail: `The ${device} was offline and Nightloch kept running`, offline: [gap], asleep: [] };
   }
   const awakeOffline = subtract(offline, asleep);
   return {
     kind: "offline",
-    detail: "The Mac was asleep or offline, and Nightloch kept running",
+    detail: `The ${device} was asleep or offline, and Nightloch kept running`,
     offline: awakeOffline,
     asleep: subtract([gap], awakeOffline),
   };
@@ -198,14 +204,14 @@ export function prepareOpenHeartbeatGaps(env: Env, nowSec: number): D1PreparedSt
   const emailGaps = deliveryFor(env, "heartbeat_gap") === "email";
   return db.prepare(
     `${LATEST_HEARTBEATS_CTE}
-     INSERT INTO mac_gap_state (mac_id, account_id, mac_name, alert_sent_at, gap_started_at, email_retry_at)
-     SELECT latest.mac_id, latest.account_id, latest.mac_name, ?, COALESCE(notice.received_at, latest.received_at), ?
+     INSERT INTO mac_gap_state (mac_id, account_id, mac_name, alert_sent_at, gap_started_at, email_retry_at, device_kind)
+     SELECT latest.mac_id, latest.account_id, latest.mac_name, ?, COALESCE(notice.received_at, latest.received_at), ?, latest.kind
      FROM latest
      LEFT JOIN mac_power_notices notice
        ON notice.mac_id = latest.mac_id
        AND notice.received_at >= latest.received_at
      WHERE (notice.kind IS NULL OR notice.kind = 'wake')
-       AND COALESCE(notice.received_at, latest.received_at) < ?
+       AND COALESCE(notice.received_at, latest.received_at) < CASE latest.kind WHEN 'phone' THEN ? ELSE ? END
        AND NOT EXISTS (
          SELECT 1 FROM mac_uninstall_state uninstalled
          WHERE uninstalled.mac_id = latest.mac_id
@@ -213,9 +219,9 @@ export function prepareOpenHeartbeatGaps(env: Env, nowSec: number): D1PreparedSt
        )
      ON CONFLICT(mac_id) DO UPDATE SET
        mac_name = excluded.mac_name, alert_sent_at = excluded.alert_sent_at, gap_started_at = excluded.gap_started_at,
-       email_retry_at = excluded.email_retry_at
+       email_retry_at = excluded.email_retry_at, device_kind = excluded.device_kind
      WHERE mac_gap_state.alert_sent_at IS NULL AND mac_gap_state.departure_ended_at IS NULL`
-  ).bind(nowSec, emailGaps ? nowSec : null, nowSec - HEARTBEAT_GAP_THRESHOLD_SECONDS);
+  ).bind(nowSec, emailGaps ? nowSec : null, nowSec - heartbeatGapThreshold("phone"), nowSec - heartbeatGapThreshold("mac"));
 }
 
 export async function deliverHeartbeatGapAlerts(
@@ -233,12 +239,13 @@ export async function deliverHeartbeatGapAlerts(
        SELECT rowid FROM mac_gap_state WHERE email_retry_at <= ? AND departure_ended_at IS ${current ? "NULL" : "NOT NULL"}
        ORDER BY email_retry_at, mac_id LIMIT ${current ? 20 : 1}
      )
-     RETURNING mac_id, account_id, mac_name, gap_started_at, departure_ended_at,
+     RETURNING mac_id, account_id, mac_name, gap_started_at, departure_ended_at, device_kind,
        ${partnerAudienceColumns("mac_gap_state.account_id")}`
   ).bind(leasedUntil, nowSec).all<{
     mac_id: string;
     account_id: number;
     mac_name: string;
+    device_kind: DeviceKind;
     gap_started_at: number;
     departure_ended_at: number | null;
     monitored_user_email: string | null;
@@ -252,7 +259,7 @@ export async function deliverHeartbeatGapAlerts(
     try {
       const text = gap.departure_ended_at === null
         ? `Nightloch has not received a Heartbeat from ${gap.mac_name} for ${minutesSilent} minutes.`
-        : `Nightloch has not received a Heartbeat from ${gap.mac_name}. The Heartbeat Gap lasted ${minutesSilent} minutes before the Mac completed its Departure.`;
+        : `Nightloch has not received a Heartbeat from ${gap.mac_name}. The Heartbeat Gap lasted ${minutesSilent} minutes before the ${DEVICE_KIND_LABEL[gap.device_kind]} completed its Departure.`;
       await mailSenderFor(gap.account_id).notifyPartners(`Accountability check-in needed (${gap.mac_name})`, text, { audience: gap });
     } catch (err) {
       console.error("could not send Heartbeat Gap Alert", err);

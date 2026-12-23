@@ -177,7 +177,7 @@ it("keeps check-ins and Alerts working until the scheduled job completes the Dep
   expect(notices()).toHaveLength(2);
   expect(notices()[1]).toMatchObject({ to: [PARTNER, OTHER_PARTNER], text: expect.stringContaining(`The Departure for ${MAC_NAME} completed`) });
   const html = await (await dashboard(monitoredUserCookie)).text();
-  expect(html).toContain("No Macs yet.");
+  expect(html).toContain("No Devices yet.");
   expect(html).toContain("EverAccountable"); // The historical Episode is still visible.
   await scheduled();
   expect(notices()).toHaveLength(2);

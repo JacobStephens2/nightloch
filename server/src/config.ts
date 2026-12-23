@@ -6,6 +6,7 @@ import {
   EPISODE_CLOSE_THRESHOLD_SECONDS,
   Env,
   HEARTBEAT_GAP_THRESHOLD_SECONDS,
+  PHONE_HEARTBEAT_GAP_THRESHOLD_SECONDS,
 } from "./types";
 
 interface SecretSummary {
@@ -17,6 +18,8 @@ interface ConfigSnapshot {
   partnerEmails: string[];
   monitoredUserEmail: string;
   heartbeatGapThresholdSeconds: number;
+  /** Absent in baselines from before Phone enrollment. */
+  phoneHeartbeatGapThresholdSeconds?: number;
   episodeCloseThresholdSeconds: number;
   /** Absent in baselines written before dashboard-only delivery existed. */
   dashboardOnlySignals?: string[];
@@ -40,7 +43,7 @@ function diffDeliveryPolicy(prev: ConfigSnapshot, next: ConfigSnapshot): string 
   return `Signals recorded on the dashboard but no longer emailed changed:\n  old: ${before.join(", ") || "(none)"}\n  new: ${after.join(", ") || "(none)"}`;
 }
 
-function diffConfigs(prev: ConfigSnapshot, next: ConfigSnapshot): string[] {
+function diffConfigs(prev: ConfigSnapshot, next: ConfigSnapshot & { phoneHeartbeatGapThresholdSeconds: number }): string[] {
   const changes: string[] = [];
 
   if (JSON.stringify(prev.partnerEmails) !== JSON.stringify(next.partnerEmails)) {
@@ -58,6 +61,13 @@ function diffConfigs(prev: ConfigSnapshot, next: ConfigSnapshot): string[] {
     changes.push(
       `Heartbeat Gap threshold changed: old=${prev.heartbeatGapThresholdSeconds}s -> new=${next.heartbeatGapThresholdSeconds}s`
     );
+  }
+  const oldPhoneLimit = prev.phoneHeartbeatGapThresholdSeconds;
+  const newPhoneLimit = next.phoneHeartbeatGapThresholdSeconds;
+  if (oldPhoneLimit === undefined) {
+    changes.push(`Phone Heartbeat Gap threshold added: ${newPhoneLimit / 60} minutes.`);
+  } else if (oldPhoneLimit !== newPhoneLimit) {
+    changes.push(`Phone Heartbeat Gap threshold changed from ${oldPhoneLimit / 60} to ${newPhoneLimit / 60} minutes.`);
   }
   if (prev.episodeCloseThresholdSeconds !== next.episodeCloseThresholdSeconds) {
     changes.push(
@@ -106,14 +116,15 @@ export async function checkConfigChanges(
   for (const account of accounts) {
     const id = account.id;
     const monitored = normalizeEmail(account.monitored_user_email);
-    const snapshot: ConfigSnapshot = {
+    const snapshot = {
       partnerEmails: (JSON.parse(account.partner_emails) as string[]).sort(),
       monitoredUserEmail: monitored || (id === FIRST_ACCOUNT_ID ? await monitoredUserEmail(env, id) : ""),
       heartbeatGapThresholdSeconds: HEARTBEAT_GAP_THRESHOLD_SECONDS,
+      phoneHeartbeatGapThresholdSeconds: PHONE_HEARTBEAT_GAP_THRESHOLD_SECONDS,
       episodeCloseThresholdSeconds: EPISODE_CLOSE_THRESHOLD_SECONDS,
       dashboardOnlySignals: dashboardOnly,
       secrets: { RESEND_API_KEY: resend },
-    };
+    } satisfies ConfigSnapshot;
     const snapshotJson = JSON.stringify(snapshot);
     const configHash = await sha256Hex(snapshotJson);
     if (account.config_hash === configHash) continue;

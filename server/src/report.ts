@@ -2,7 +2,7 @@ import { accountPath } from "./accounts";
 import { DASHBOARD_URL, Delivery } from "./delivery";
 import { AccountMailSender, MailSenderForAccount } from "./email";
 import { Interval } from "./intervals";
-import { Mac, macSupportDetails } from "./macs";
+import { DEVICE_KIND_LABEL, DeviceKind, Mac, macSupportDetails } from "./macs";
 import { BLIND_SPOTS } from "./types";
 
 export type CoverageBucket =
@@ -33,43 +33,44 @@ export function prepareCoverage(
   if (secondsByHour.size === 0) return [];
   const hours = Array.from(secondsByHour, ([hourStart, seconds]) => [hourStart, Math.max(1, Math.round(seconds / 60))]);
   return [db.prepare(
-    `INSERT INTO mac_coverage_rollups (mac_id, account_id, mac_name, hour_start, ${bucket})
-     SELECT ?1, ?2, ?3, json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?4)
+    `INSERT INTO mac_coverage_rollups (mac_id, account_id, mac_name, hour_start, ${bucket}, device_kind)
+     SELECT ?1, ?2, ?3, json_extract(value, '$[0]'), json_extract(value, '$[1]'), ?5 FROM json_each(?4)
      WHERE EXISTS (SELECT 1 FROM macs WHERE id = ?1)${extraPredicate}
      ON CONFLICT(mac_id, hour_start) DO UPDATE SET
        ${bucket} = MIN(60, mac_coverage_rollups.${bucket} + excluded.${bucket})`
-  ).bind(mac.mac_id, mac.account_id, mac.mac_name, JSON.stringify(hours))];
+  ).bind(mac.mac_id, mac.account_id, mac.mac_name, JSON.stringify(hours), mac.kind)];
 }
 
 export interface Coverage {
   mac_id: string;
   mac_name: string;
+  device_kind: DeviceKind;
   awake_m: number;
   sleep_m: number;
   offline_m: number;
   gap_m: number;
 }
 
-/** Coverage per Mac, including Heartbeat Gaps outside the rollups. */
+/** Coverage per Device, including Heartbeat Gaps outside the rollups. */
 export async function coverageBetween(db: D1Database, accountId: number, startSec: number, endSec: number): Promise<Coverage[]> {
   const { results: rows } = await db
     .prepare(
-      `SELECT mac_id, MAX(mac_name) AS mac_name,
+      `SELECT mac_id, MAX(mac_name) AS mac_name, device_kind,
               COALESCE(SUM(awake_minutes), 0) AS awake_m,
               COALESCE(SUM(explained_sleep_minutes), 0) AS sleep_m,
               COALESCE(SUM(offline_minutes), 0) AS offline_m,
               COALESCE(SUM(unexplained_gap_minutes), 0) AS gap_m
        FROM mac_coverage_rollups
        WHERE account_id = ? AND hour_start >= ? AND hour_start <= ?
-       GROUP BY mac_id`
+       GROUP BY mac_id, device_kind`
     )
     .bind(accountId, Math.floor(startSec / 3600) * 3600, endSec)
     .all<Coverage>();
   const { results: gaps } = await db.prepare(
-    `SELECT mac_id, mac_name, gap_started_at, departure_ended_at FROM mac_gap_state
+    `SELECT mac_id, mac_name, device_kind, gap_started_at, departure_ended_at FROM mac_gap_state
      WHERE account_id = ? AND gap_started_at IS NOT NULL AND (departure_ended_at IS NULL OR departure_ended_at > ?)`
   ).bind(accountId, startSec)
-    .all<{ mac_id: string; mac_name: string; gap_started_at: number; departure_ended_at: number | null }>();
+    .all<Pick<Coverage, "mac_id" | "mac_name" | "device_kind"> & { gap_started_at: number; departure_ended_at: number | null }>();
 
   for (const gap of gaps) {
     const end = Math.min(endSec, gap.departure_ended_at ?? endSec);
@@ -78,7 +79,7 @@ export async function coverageBetween(db: D1Database, accountId: number, startSe
     if (row) {
       row.gap_m += minutes;
     } else {
-      rows.push({ mac_id: gap.mac_id, mac_name: gap.mac_name, awake_m: 0, sleep_m: 0, offline_m: 0, gap_m: minutes });
+      rows.push({ mac_id: gap.mac_id, mac_name: gap.mac_name, device_kind: gap.device_kind, awake_m: 0, sleep_m: 0, offline_m: 0, gap_m: minutes });
     }
   }
   return rows;
@@ -90,17 +91,21 @@ const ROLLUP_WINDOW_SECONDS = 48 * 3600;
 const REPORT_CLAIM_SECONDS = 20 * 60;
 export const HEARTBEAT_RETENTION_DAYS = 14;
 export const REPORT_HISTORY_DAYS = 365;
+const PHONE_HEARTBEAT_SLOT_MINUTES = 5;
 
 /** Roll up Heartbeats selected by a fixed SQL predicate from the caller. */
 export function prepareAwakeCoverageRollup(db: D1Database, predicate: string, ...params: number[]): D1PreparedStatement {
   return db.prepare(
-    `INSERT INTO mac_coverage_rollups (mac_id, account_id, mac_name, hour_start, awake_minutes)
+    `INSERT INTO mac_coverage_rollups (mac_id, account_id, mac_name, hour_start, awake_minutes, device_kind)
      SELECT mac_id, account_id, MAX(mac_name),
             CAST(received_at / 3600 AS INTEGER) * 3600 AS hour_start,
-            MIN(60, COUNT(*))
+            CASE device_kind WHEN 'phone'
+              THEN ${PHONE_HEARTBEAT_SLOT_MINUTES} * COUNT(DISTINCT received_at / ${PHONE_HEARTBEAT_SLOT_MINUTES * 60})
+              ELSE MIN(60, COUNT(*))
+            END, device_kind
      FROM heartbeats
      WHERE ${predicate}
-     GROUP BY +mac_id, account_id, hour_start
+     GROUP BY +mac_id, account_id, hour_start, device_kind
      ON CONFLICT(mac_id, hour_start) DO UPDATE SET awake_minutes = excluded.awake_minutes
      WHERE excluded.awake_minutes > mac_coverage_rollups.awake_minutes` // The + keeps SQLite from walking the whole Mac index.
   ).bind(...params);
@@ -262,8 +267,14 @@ async function sendWeeklyReport(
   const coverageRows = await coverageBetween(db, accountId, weekStartSec, weekEndSec);
 
   const macs = await macSupportDetails(db, accountId);
-  const labels = new Map(macs.map((mac) => [mac.mac_id, mac.mac_label]));
-  const label = (mac: Pick<Mac, "mac_id" | "mac_name">) => labels.get(mac.mac_id) ?? mac.mac_name;
+  const registered = new Map(macs.map((mac) => [mac.mac_id, mac]));
+  const coverageKinds = new Map(coverageRows.map((row) => [row.mac_id, row.device_kind]));
+  const label = ({ mac_id, mac_name }: Pick<Mac, "mac_id" | "mac_name">) => {
+    const mac = registered.get(mac_id);
+    const name = mac?.mac_label ?? mac_name;
+    const kind = mac?.kind ?? coverageKinds.get(mac_id);
+    return kind === "phone" ? `${DEVICE_KIND_LABEL[kind]} ${name}` : name;
+  };
 
   const { results: monitors } = await db
     .prepare("SELECT mac_id, mac_name, monitor_key, is_healthy FROM mac_monitor_states WHERE account_id = ? ORDER BY mac_name, monitor_key")

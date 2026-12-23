@@ -16,10 +16,10 @@ import {
   recordLateSighting,
   recordSighting,
 } from "./episodes";
-import { deliverClosedGapAlert, deliverHeartbeatGapAlerts, explainGap, prepareGapRecord, prepareOpenHeartbeatGaps, recordClosedGap, recordGap, sendGapAlert, storeOfflinePeriods } from "./gaps";
+import { deliverClosedGapAlert, deliverHeartbeatGapAlerts, explainGap, heartbeatGapThreshold, prepareGapRecord, prepareOpenHeartbeatGaps, recordClosedGap, recordGap, sendGapAlert, storeOfflinePeriods } from "./gaps";
 import { recordHeartbeat } from "./heartbeats";
 import { Interval } from "./intervals";
-import { authenticateMac, Mac } from "./macs";
+import { authenticateMac, DEVICE_KIND_LABEL, Mac } from "./macs";
 import { defaultOnionooFetcher, getRelayStateForAgent, refreshTorRelays } from "./onionoo";
 import { refreshLatestRelease, RELEASE_REFRESH_CRON } from "./releases";
 import { prepareCoverage, REPORT_HISTORY_DAYS, rollupAndPrune, sendWeeklyReports } from "./report";
@@ -27,7 +27,6 @@ import {
   Clock,
   DetectionPayload,
   Env,
-  HEARTBEAT_GAP_THRESHOLD_SECONDS,
   HeartbeatPayload,
   LATE_DETECTION_MAX_AGE_SECONDS,
   LATE_DETECTION_SECONDS,
@@ -94,22 +93,22 @@ async function uninstalledSince(db: D1Database, macId: string, sinceSec: number)
  * The wake report settles it. If a Heartbeat comes first, nothing ever confirmed the notice.
  * Returns when the silence began, or null if there's nothing to record.
  */
-async function unconfirmedSilence(db: D1Database, macId: string, nowSec: number): Promise<number | null> {
+async function unconfirmedSilence(db: D1Database, mac: Mac, nowSec: number): Promise<number | null> {
   const notice = await db
     .prepare("SELECT kind FROM mac_power_notices WHERE mac_id = ? AND kind != 'wake'")
-    .bind(macId)
+    .bind(mac.mac_id)
     .first();
   if (!notice) {
     return null;
   }
   const last = await db
     .prepare("SELECT MAX(received_at) AS at FROM heartbeats WHERE mac_id = ?")
-    .bind(macId)
+    .bind(mac.mac_id)
     .first<{ at: number | null }>();
-  if (!last?.at || nowSec - last.at <= HEARTBEAT_GAP_THRESHOLD_SECONDS) {
+  if (!last?.at || nowSec - last.at <= heartbeatGapThreshold(mac.kind)) {
     return null;
   }
-  return (await uninstalledSince(db, macId, last.at)) ? null : last.at;
+  return (await uninstalledSince(db, mac.mac_id, last.at)) ? null : last.at;
 }
 
 export function createWorker(overrides: WorkerOverrides = {}) {
@@ -174,13 +173,13 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         return jsonResponse({ error: "Invalid JSON" }, 400);
       }
       if (typeof payload?.macName !== "string" || !payload.macName) {
-        return jsonResponse({ error: "Missing Mac name" }, 400);
+        return jsonResponse({ error: `Missing ${DEVICE_KIND_LABEL[auth.kind]} name` }, 400);
       }
-      const mac: Mac = { mac_id: auth.mac_id, account_id: auth.account_id, mac_name: payload.macName };
+      const mac: Mac = { mac_id: auth.mac_id, account_id: auth.account_id, mac_name: payload.macName, kind: auth.kind };
       const mailSender = getMailSender(env, mac.account_id);
 
       if (url.pathname === "/v1/heartbeat") {
-        if (payload.kind !== "heartbeat" || !payload.serial) {
+        if (payload.kind !== "heartbeat" || (mac.kind === "mac" && !payload.serial)) {
           return jsonResponse({ error: "Invalid heartbeat payload" }, 400);
         }
 
@@ -191,7 +190,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           .first<{ alert_sent_at: number | null; gap_started_at: number | null }>();
         const unconfirmedSince = existingGap?.alert_sent_at
           ? null
-          : await unconfirmedSilence(env.DB, mac.mac_id, nowSec);
+          : await unconfirmedSilence(env.DB, mac, nowSec);
 
         await recordHeartbeat(env.DB, mac, payload, receivedAtMs);
 
@@ -205,12 +204,12 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         if (existingGap?.alert_sent_at) {
           const gapStart = existingGap.gap_started_at ?? existingGap.alert_sent_at;
           const durationSec = Math.max(0, nowSec - gapStart);
-          const explanation = await explainGap(env.DB, mac.mac_id, [gapStart, nowSec], []);
+          const explanation = await explainGap(env.DB, mac, [gapStart, nowSec], []);
           const recorded = await recordClosedGap(
             env,
             mac,
             [gapStart, nowSec],
-            "Heartbeats stopped without a sleep notice",
+            mac.kind === "phone" ? "Heartbeats stopped" : "Heartbeats stopped without a sleep notice",
             explanation,
             "alerted"
           );
@@ -226,7 +225,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         }
 
         if (unconfirmedSince !== null) {
-          const detail = "The Mac said it was going to sleep or shutting down, but its power log never confirmed it";
+          const detail = `The ${DEVICE_KIND_LABEL[mac.kind]} said it was going to sleep or shutting down, but its power log never confirmed it`;
           await recordGap(env, mac, [unconfirmedSince, nowSec], detail);
           await sendGapAlert(
             env,
@@ -236,7 +235,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           );
         }
 
-        const transitions = await processMonitorTransitions(
+        const transitions = mac.kind === "phone" ? [] : await processMonitorTransitions(
           env.DB,
           nowSec,
           mac,
@@ -353,16 +352,16 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         ];
         let covered = true;
         if (
-          gapDuration > HEARTBEAT_GAP_THRESHOLD_SECONDS &&
+          gapDuration > heartbeatGapThreshold(mac.kind) &&
           !(await uninstalledSince(env.DB, mac.mac_id, gapStart))
         ) {
           const gap: Interval = [gapStart, nowSec];
-          const explanation = await explainGap(env.DB, mac.mac_id, gap, payload.powerEvents);
+          const explanation = await explainGap(env.DB, mac, gap, payload.powerEvents);
           covered = explanation.kind !== "unexplained";
           if (explanation.kind === "sleep") {
             settled.push(...prepareCoverage(env.DB, mac, [gap], "explained_sleep_minutes"));
           } else {
-            settled.push(...prepareGapRecord(env, mac, gap, "Not covered by the Mac's power log", explanation));
+            settled.push(...prepareGapRecord(env, mac, gap, `Not covered by the ${DEVICE_KIND_LABEL[mac.kind]}'s power log`, explanation));
           }
         }
 
@@ -372,7 +371,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
             env,
             mailSender,
             mac.mac_name,
-            `Nightloch detected an unexplained Heartbeat Gap on ${payload.macName} (${formatGapDuration(gapDuration)}) not covered by the Mac's power log.`
+            `Nightloch detected an unexplained Heartbeat Gap on ${payload.macName} (${formatGapDuration(gapDuration)}) not covered by the ${DEVICE_KIND_LABEL[mac.kind]}'s power log.`
           );
         }
 

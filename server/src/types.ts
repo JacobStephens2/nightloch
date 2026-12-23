@@ -40,10 +40,11 @@ export interface HeartbeatPayload {
   /** Older agents send Heartbeats without a version. */
   agentVersion?: string;
   macName: string;
-  serial: string;
+  /** Required from Macs. Phones use their enrollment ID in storage instead. */
+  serial?: string;
   uptimeSeconds: number;
   timestamp: string;
-  monitors: MonitorSnapshot;
+  monitors: Partial<MonitorSnapshot>;
   relayListVersion: string | null;
   activeDetections: ActiveDetectionSummary[];
 }
@@ -130,6 +131,7 @@ export const BLIND_SPOTS: readonly string[] = [
 ];
 
 export const HEARTBEAT_GAP_THRESHOLD_SECONDS = 600;
+export const PHONE_HEARTBEAT_GAP_THRESHOLD_SECONDS = 1800;
 export const EPISODE_CLOSE_THRESHOLD_SECONDS = 1800;
 export const ONIONOO_REFRESH_INTERVAL_SECONDS = 3600;
 export const HMAC_MAX_SKEW_SECONDS = 300;
