@@ -5,7 +5,7 @@ import { ACCESS_REQUEST_EMAIL_HISTORY_SCOPE, pruneEmailHistory, RecordingMailSen
 import { handleSiteRequest, SITE_HOST, SITE_WWW_HOST } from "./site";
 import { handleDashboardRequest } from "./dashboard";
 import { deliveryFor } from "./delivery";
-import { deliverPendingDeviceAdminAlert, deviceAdminObservedAt, recordDeviceAdminDisabled, recordDeviceAdminEnabled } from "./deviceAdmin";
+import { deliverPendingDeviceAdminAlert, deviceAdminObservedAt, pruneDeviceAdminObservations, recordDeviceAdminDisabled, recordDeviceAdminEnabled } from "./deviceAdmin";
 import { ACCOUNT_DEPARTURE_NOTICE_DUE, completeMacDepartures, deliverAccountDepartureNotices, deliverMacDepartureNotices } from "./departures";
 import { accountMailSender, AccountMailSender, formatDetectionBody, lateNote, ResendMailSender, sendAlertEmail } from "./email";
 import { handleEnrollment, pruneEnrollmentCodes } from "./enrollment";
@@ -187,7 +187,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         if (mac.kind !== "phone" || payload.kind !== "device-admin-disabled" || observedAt === null) {
           return jsonResponse({ error: "Invalid device admin payload" }, 400);
         }
-        await recordDeviceAdminDisabled(env.DB, mac, observedAt, nowSec, "message", mailSender);
+        await recordDeviceAdminDisabled(env.DB, mac, observedAt, nowSec, "notice", mailSender);
         return jsonResponse({ ok: true });
       }
 
@@ -210,7 +210,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           ? null
           : await unconfirmedSilence(env.DB, mac, nowSec);
 
-        const writes = prepareHeartbeat(env.DB, mac, payload, receivedAtMs, payload.deviceAdminEnabled ? observedAt : null);
+        const writes = prepareHeartbeat(env.DB, mac, payload, receivedAtMs);
         if (mac.kind === "phone" && !existingGap?.alert_sent_at) {
           // A Phone can resume between cron runs. Check the previous receipt and
           // write the new Heartbeat in one batch, so neither cron nor another
@@ -234,7 +234,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           if (payload.deviceAdminEnabled) {
             await recordDeviceAdminEnabled(env.DB, mac, observedAt, nowSec, mailSender);
           } else {
-            await recordDeviceAdminDisabled(env.DB, mac, observedAt, nowSec, "heartbeat", mailSender);
+            await recordDeviceAdminDisabled(env.DB, mac, observedAt, nowSec, "disabled", mailSender);
           }
         }
 
@@ -522,6 +522,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       // 5. Hourly: roll up Heartbeats and prune. Every minute would read too many D1 rows.
       if (hourly) {
         await rollupAndPrune(env.DB, nowSec);
+        await pruneDeviceAdminObservations(env.DB, nowSec - REPORT_HISTORY_DAYS * 86_400);
         await pruneAuth(env.DB, nowSec);
         await pruneEmailHistory(env.DB, nowSec);
         await pruneAccessRequests(env.DB, nowSec);
