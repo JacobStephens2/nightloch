@@ -1,5 +1,6 @@
 import { gt, lt } from "semver";
 import { accountPath, FIRST_ACCOUNT_ID } from "./accounts";
+import { accountAppChanges } from "./appChanges";
 import { ACCESS_REQUESTS_PATH, authLanding, AuthDeps, currentViewer, DashboardViewer, handleAuth, handleLoginRequest, handleLogout, isOperator, loginForm, OPERATOR_AUTH_PATH, OPERATOR_LOGIN_PATH, OPERATOR_MACS_PATH, SIGN_IN_FORM_PATH, signInPath } from "./auth";
 import { handleOperatorAccessRequests } from "./accessRequests";
 import { Delivery, dashboardOnlySignals, SIGNAL_LABELS } from "./delivery";
@@ -116,6 +117,33 @@ function renderVersionChanges(changes: MacVersionChange[], macLabels: Map<string
   return `<section aria-labelledby="version-changes-heading">
 <h2 id="version-changes-heading">Nightloch version changes</h2>
 <ul>${items.join("\n")}</ul>
+</section>`;
+}
+
+async function renderAppChanges(
+  db: D1Database, accountId: number, nowSec: number, devices: DeviceSupportDetails[]
+): Promise<string> {
+  const changes = await accountAppChanges(db, accountId, nowSec);
+  if (changes.length === 0) return "";
+
+  const phoneLabels = new Map(devices.filter((device) => device.kind === "phone")
+    .map((device) => [device.mac_id, device.mac_label]));
+  const items = changes.map((change) => {
+    const phone = phoneLabels.get(change.phone_id) ?? `${change.phone_name} (${change.phone_id}, Departed)`;
+    const action = change.action === "install" ? "Installed" : "Removed";
+    const date = new Date(change.seen_at * 1000).toISOString();
+    const time = formatEastern(change.seen_at, { ...DAY_AND_ZONE, year: "numeric", ...TIME });
+    const when = `<time datetime="${date}">${escapeHtml(time)}</time>`;
+    const timing = change.time_exact ? when : `Found ${when} · Exact time unknown`;
+    const late = change.reported_late ? " · Reported late" : "";
+    const app = change.display_name ?? change.package_name;
+    const packageLabel = change.display_name ? ` · <bdi>${escapeHtml(change.package_name)}</bdi>` : "";
+    return `<li><strong><bdi>${escapeHtml(app)}</bdi></strong> · ${action}${packageLabel}
+      <br><span class="muted">${timing}${late} · Phone: <bdi>${escapeHtml(phone)}</bdi> · Install source: <bdi>${escapeHtml(change.install_source ?? "Unknown")}</bdi></span></li>`;
+  }).join("\n");
+  return `<section aria-labelledby="app-changes-heading">
+<h2 id="app-changes-heading">App Changes</h2>
+<ul class="app-changes">${items}</ul>
 </section>`;
 }
 
@@ -507,6 +535,7 @@ ${renderMacUpdateNotices(registeredDevices, await latestReleaseVersion(env.DB))}
 <h2>Needs a conversation (last ${EPISODE_WINDOW_DAYS} days)</h2>
 ${conversation.length > 0 ? renderEpisodes(conversation, episodeMacLabel, nowSec, lastCell) : `<p class="muted">${talked.length > 0 ? "Nothing waiting." : "Nothing recorded."}</p>`}
 ${talked.length > 0 ? `<details><summary>Talked about <span class="tag">${talked.length}</span></summary>${renderEpisodes(talked, episodeMacLabel, nowSec, lastCell)}</details>` : ""}
+${await renderAppChanges(env.DB, accountId, nowSec, registeredDevices)}
 ${other.length > 0 ? `<h2>Other detections</h2>\n${renderEpisodes(other, episodeMacLabel, nowSec)}` : ""}
 <h2>Coverage</h2>
 <table class="device-table"><tr><th>Device</th><th>Kind</th><th>Last Heartbeat</th><th>Last ${COVERAGE_WINDOW_DAYS} days</th><th>Checks</th></tr>${macRows || `<tr><td colspan="5" class="muted">No Heartbeats yet.</td></tr>`}</table>
