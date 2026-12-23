@@ -9,29 +9,30 @@ export interface PhoneGapEvidence {
   stops: { at: number; reason: "user" | "android" }[];
 }
 
-function periods(values: PhoneGapHistory["running"]): Interval[] | null {
+function periods(values: PhoneGapHistory["running"], clockOffsetSeconds: number): Interval[] | null {
   if (!Array.isArray(values)) return null;
   const intervals: Interval[] = [];
   for (const value of values) {
     const start = parseIsoInstantMs(value?.startedAt);
     const end = parseIsoInstantMs(value?.endedAt);
     if (start === null || end === null || end <= start) return null;
-    intervals.push([start / 1000, end / 1000]);
+    intervals.push([start / 1000 + clockOffsetSeconds, end / 1000 + clockOffsetSeconds]);
   }
   return intervals;
 }
 
-export function parsePhoneGapHistory(history: PhoneGapHistory): PhoneGapEvidence | null {
+export function parsePhoneGapHistory(history: PhoneGapHistory, clockOffsetSeconds: number): PhoneGapEvidence | null {
   if (!history || !Array.isArray(history.stops)) return null;
-  const poweredOff = periods(history.poweredOff);
-  const offline = periods(history.offline);
-  const running = periods(history.running);
+  const poweredOff = periods(history.poweredOff, clockOffsetSeconds);
+  const offline = periods(history.offline, clockOffsetSeconds);
+  const running = periods(history.running, clockOffsetSeconds);
   if (!poweredOff || !offline || !running) return null;
   const stops: PhoneGapEvidence["stops"] = [];
   for (const stop of history.stops) {
     const at = parseIsoInstantMs(stop?.timestamp);
     if (at === null || (stop.reason !== "user" && stop.reason !== "android")) return null;
-    stops.push({ at: at / 1000, reason: stop.reason });
+    // Heartbeat Gap bounds are stored in whole seconds.
+    stops.push({ at: Math.floor(at / 1000) + clockOffsetSeconds, reason: stop.reason });
   }
   return { poweredOff, offline, running, stops };
 }

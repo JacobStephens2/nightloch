@@ -1,7 +1,7 @@
 import { deliveryFor } from "./delivery";
 import { AccountMailSender, EMAIL_DELIVERY_LEASE_SECONDS, MailSenderForAccount, partnerAudienceColumns, sendAlertEmail } from "./email";
 import { LATEST_HEARTBEATS_CTE } from "./heartbeats";
-import { clip, Interval, subtract, totalSeconds } from "./intervals";
+import { clip, intersections, Interval, subtract, totalSeconds } from "./intervals";
 import { DEVICE_KIND_LABEL, Device, DeviceKind } from "./macs";
 import { PhoneGapEvidence } from "./phoneGaps";
 import { prepareCoverage } from "./report";
@@ -110,12 +110,12 @@ export function explainPhoneGap(gap: Interval, evidence: PhoneGapEvidence): GapE
   const poweredOff = clip(evidence.poweredOff, gap);
   if (coversGap(gap, poweredOff, "phone")) return { kind: "sleep" };
   const awake = subtract([gap], poweredOff);
-  const runs = awake.map((span) => clip(evidence.running, span));
+  const runs = awake.map((span) => intersections(evidence.running, span));
   const firstRun = runs[0]?.[0];
   // Within each awake stretch, a break in running means Nightloch restarted.
   // The first Heartbeat also establishes that it was running at the start.
   if (runs.some((stretches) => stretches.length > 1)
-    || (awake[0]?.[0] === gap[0] && firstRun && firstRun[0] > gap[0])) {
+    || (awake[0]?.[0] === gap[0] && firstRun && Math.floor(firstRun[0]) > gap[0])) {
     return { kind: "unexplained" };
   }
   const runningOffline = runs.flat().flatMap((run) => clip(evidence.offline, run));

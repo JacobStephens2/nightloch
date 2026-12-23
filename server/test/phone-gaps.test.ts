@@ -44,15 +44,15 @@ function setup() {
   const request = (path: string, init?: RequestInit) =>
     worker.fetch(new Request(new URL(path, ORIGIN), init), settings);
 
-  async function checkIn(payload: object, receivedAt: number, path = "/v1/heartbeat") {
+  async function checkIn(payload: object, receivedAt: number, path = "/v1/heartbeat", signedAt = Math.floor(receivedAt)) {
     now = receivedAt;
     const body = JSON.stringify(payload);
     return request(path, {
       method: "POST", body,
       headers: {
         "X-Nightloch-Mac-Id": PHONE_ID,
-        "X-Nightloch-Timestamp": String(now),
-        "X-Nightloch-Signature": await signPayload(PHONE_KEY, now, body, PHONE_ID),
+        "X-Nightloch-Timestamp": String(signedAt),
+        "X-Nightloch-Signature": await signPayload(PHONE_KEY, signedAt, body, PHONE_ID),
       },
     });
   }
@@ -130,7 +130,7 @@ it.each([
   expect(page).not.toContain("Other detections");
 });
 
-it("keeps a user stop unexplained even when switched-off time alone covers the silence", async () => {
+it("keeps a stop by the Monitored User unexplained even when switched-off time alone covers the silence", async () => {
   const { checkIn, dashboard } = setup();
   const end = START + 8 * HOUR;
   const gapHistory: PhoneGapHistory = {
@@ -184,4 +184,62 @@ it("reserves Mac sleep and wake reports for Macs", async () => {
   const { checkIn } = setup();
   expect((await checkIn(macNotice, START, "/v1/notice")).status).toBe(403);
   expect((await checkIn(macWake, START, "/v1/wake")).status).toBe(403);
+});
+
+it("keeps adjacent running stretches distinct when Nightloch restarted offline", async () => {
+  const { checkIn, dashboard } = setup();
+  const end = START + 3 * HOUR;
+  const restart = START + HOUR;
+  const gapHistory: PhoneGapHistory = {
+    ...offlineHeartbeat.gapHistory,
+    running: [period(START, restart), period(restart, end)],
+  };
+
+  expect((await checkIn(heartbeat, START)).status).toBe(200);
+  expect((await checkIn({ ...offlineHeartbeat, gapHistory }, end)).status).toBe(200);
+
+  const page = await dashboard();
+  expect(page).toContain("Unexplained 3.0h");
+  expect(page).not.toContain("Offline Gap");
+});
+
+it("explains continuous offline running when the Phone clock is 15 seconds ahead", async () => {
+  const { checkIn, dashboard } = setup();
+  const end = START + 3 * HOUR;
+  const offset = 15;
+  const gapHistory = {
+    poweredOff: [],
+    offline: [period(START + offset + 1, end + offset)],
+    running: [period(START + offset, end + offset)],
+    stops: [],
+  };
+  expect((await checkIn(
+    { ...heartbeat, timestamp: iso(START + offset) },
+    START, "/v1/heartbeat", START + offset,
+  )).status).toBe(200);
+  expect((await checkIn(
+    { ...offlineHeartbeat, timestamp: iso(end + offset), gapHistory },
+    end, "/v1/heartbeat", end + offset,
+  )).status).toBe(200);
+  expect(await dashboard()).toContain("Offline Gap<br>");
+});
+
+it.each([
+  ["user", "Nightloch was stopped by the Monitored User"],
+  ["android", "Android stopped Nightloch"],
+] as const)("attributes a %s stop earlier in the recovery second", async (reason, detail) => {
+  const { checkIn, dashboard } = setup();
+  const end = START + 3 * HOUR;
+  const gapHistory: PhoneGapHistory = {
+    poweredOff: [],
+    offline: [],
+    running: [period(START, end + 0.125), period(end + 0.25, end + 0.5)],
+    stops: [{ timestamp: iso(end + 0.125), reason }],
+  };
+  expect((await checkIn(heartbeat, START)).status).toBe(200);
+  expect((await checkIn(
+    { ...offlineHeartbeat, timestamp: iso(end + 0.5), gapHistory },
+    end + 0.75,
+  )).status).toBe(200);
+  expect(await dashboard()).toContain(detail);
 });

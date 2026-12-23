@@ -25,7 +25,7 @@ import { authenticateDevice, DEVICE_KIND_LABEL, Device } from "./macs";
 import { defaultOnionooFetcher, getRelayStateForAgent, refreshTorRelays } from "./onionoo";
 import { parsePhoneGapHistory } from "./phoneGaps";
 import { refreshLatestRelease, RELEASE_REFRESH_CRON } from "./releases";
-import { prepareCoverage, REPORT_HISTORY_DAYS, rollupAndPrune, sendWeeklyReports } from "./report";
+import { REPORT_HISTORY_DAYS, rollupAndPrune, sendWeeklyReports } from "./report";
 import {
   Clock,
   DEVICE_ADMIN_DISABLED,
@@ -212,7 +212,9 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           return jsonResponse({ error: "Invalid device admin state" }, 400);
         }
         const reportedGapHistory = mac.kind === "phone" ? payload.gapHistory : undefined;
-        const gapHistory = reportedGapHistory === undefined ? null : parsePhoneGapHistory(reportedGapHistory);
+        const gapHistory = reportedGapHistory === undefined
+          ? null
+          : parsePhoneGapHistory(reportedGapHistory, nowSec - auth.signedAtSec);
         if (reportedGapHistory !== undefined && !gapHistory) {
           return jsonResponse({ error: "Invalid Phone gap history" }, 400);
         }
@@ -416,11 +418,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           const gap: Interval = [gapStart, nowSec];
           const explanation = await explainGap(env.DB, mac, gap, payload.powerEvents);
           covered = explanation.kind !== "unexplained";
-          if (explanation.kind === "sleep") {
-            settled.push(...prepareCoverage(env.DB, mac, [gap], "explained_sleep_minutes"));
-          } else {
-            settled.push(...prepareGapRecord(env, mac, gap, `Not covered by the ${DEVICE_KIND_LABEL[mac.kind]}'s power log`, explanation));
-          }
+          settled.push(...prepareGapRecord(env, mac, gap, `Not covered by the ${DEVICE_KIND_LABEL[mac.kind]}'s power log`, explanation));
         }
 
         const [notice] = await env.DB.batch(settled);
