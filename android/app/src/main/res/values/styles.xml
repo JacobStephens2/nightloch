@@ -1,0 +1,41 @@
+<resources>
+    <style name="Theme.Nightloch" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#F2F6F4</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:colorAccent">#136453</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
+
+    <style name="Nightloch.Body" parent="">
+        <item name="android:textColor">#314541</item>
+        <item name="android:textSize">16sp</item>
+        <item name="android:lineSpacingExtra">3dp</item>
+    </style>
+
+    <style name="Nightloch.Label" parent="Nightloch.Body">
+        <item name="android:fontFamily">sans-serif-medium</item>
+    </style>
+
+    <style name="Nightloch.Heading" parent="Nightloch.Body">
+        <item name="android:textColor">#172E29</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+        <item name="android:textSize">29sp</item>
+    </style>
+
+    <style name="Nightloch.Error" parent="Nightloch.Body">
+        <item name="android:textColor">#9C2E20</item>
+    </style>
+
+    <style name="Nightloch.Input" parent="">
+        <item name="android:minHeight">48dp</item>
+        <item name="android:textColor">#172E29</item>
+        <item name="android:selectAllOnFocus">true</item>
+    </style>
+
+    <style name="Nightloch.Button" parent="android:style/Widget.Material.Button">
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textColor">#FFFFFF</item>
+        <item name="android:backgroundTint">@color/button_tint</item>
+    </style>
+</resources>

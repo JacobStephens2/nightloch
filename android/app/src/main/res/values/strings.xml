@@ -1,0 +1,27 @@
+<resources>
+    <string name="app_name">Nightloch</string>
+    <string name="setup_title">Add this Phone</string>
+    <string name="app_change_disclosure">Your accountability Partners will see every app you install or remove, by name. This includes health, banking, and dating apps.</string>
+    <string name="code_instructions">Generate an Enrollment Code from your Nightloch Dashboard.</string>
+    <string name="phone_name">Phone name</string>
+    <string name="default_phone_name">My Phone</string>
+    <string name="enrollment_code">Enrollment Code</string>
+    <string name="join">Join Account</string>
+    <string name="joining">Joining Account…</string>
+    <string name="phone_name_required">Enter a name for this Phone.</string>
+    <string name="enrollment_code_required">Enter the Enrollment Code from your Dashboard.</string>
+    <string name="enrollment_connection_error">Couldn’t reach Nightloch. Check your connection and try again.</string>
+    <string name="enrollment_setup_error">Couldn’t finish setup on this Phone. Try again, or contact your Operator for help.</string>
+    <string name="enrollment_unavailable">Couldn’t read this Phone’s enrollment. Contact your Operator for help.</string>
+    <string name="battery_explainer">Allow Nightloch to check in while the screen is off. This may use more battery.</string>
+    <string name="allow_battery">Allow background check-ins</string>
+    <string name="notification_explainer">Allow Nightloch to show its own notification while it’s running.</string>
+    <string name="allow_notifications">Allow Nightloch notifications</string>
+    <string name="check_in_channel">Nightloch check-ins</string>
+    <string name="notification_body">Checking in every 5 minutes</string>
+    <string name="running">Nightloch is running</string>
+    <string name="stopped">Nightloch is stopped</string>
+    <string name="last_check_in">Last successful check-in</string>
+    <string name="waiting_for_check_in">Waiting for the first check-in</string>
+    <string name="check_in_failed">Couldn’t check in. Nightloch will try again at the next check-in.</string>
+</resources>

@@ -2,12 +2,12 @@
 
 ## Scope: detection and reporting only
 
-Nightloch is accountability software for someone who wants to stop looking at pornography and has chosen to put friction and accountability in place to help. It runs on a Mac they keep admin rights on: it **detects** Tor use, capture-hidden content, and tampering with monitoring tools, and **reports** them to accountability partners. It never hides, blocks, or evades anything. See `docs/adr/0001-report-only-silence-is-a-report.md`.
+Nightloch is accountability software for someone who wants to stop looking at pornography and has chosen to put friction and accountability in place to help. On a Mac they keep admin rights on, it **detects** Tor use, capture-hidden content, and tampering with monitoring tools, and **reports** them to accountability Partners. An Android **Phone** joins the same Account and reports Heartbeats and App Changes. Nightloch never hides, blocks, or evades anything. See `docs/adr/0001-report-only-silence-is-a-report.md` and the narrow device admin exception in ADR 0010.
 
 Work on this repo strengthens accountability. That puts it on the permitted side of workstation rules that forbid capture-blocking, Tor routing, or tampering with monitors. Those rules still apply in full here:
 
 - **Never create a window excluded from screen capture**, including as a test fixture, helper, or manual check. Window detection is tested only with synthetic window-list data through the agent's system probe, and verified by hand against third-party apps that already hide windows.
-- **Never install, run, or embed Tor or a proxy.** Tor detection is tested with synthetic connection and process snapshots against the public relay list.
+- **Never install, run, or embed Tor or a proxy, or use a VPN to test the Phone.** Tor detection on the Mac is tested with synthetic connection and process snapshots against the public relay list. Use synthetic app facts for Tor apps on Android and an ordinary browser for real-Phone checks.
 - **Never stop, disable, or alter the monitoring tools** (EverAccountable or others) to test Monitor checks. Use synthetic snapshots.
 
 ### Headless vs interactive
@@ -17,6 +17,14 @@ Tickets labelled only `ready-for-agent` can be completed headless on a Mac: code
 ### Server tests
 
 Server tests go through the Worker: requests in, responses and sent emails out. The one exception is data lifecycle, meaning that a Departure physically deletes rows and that service-wide records survive where promised. Those checks may read D1 directly, because no public route should expose that data (#71).
+
+### Android tests
+
+- From the repo root, run `gradle -p android/core test` with JDK 17 or newer and Gradle 8.14.3. Seam B runs on the JVM with synthetic snapshots through the `PhoneProbe` and checks requests against the shared `contracts/` fixtures. It needs no Android SDK or emulator.
+- Run `./android/build-app :app:assembleDebug :app:lintDebug` to build and check the adapter. The launcher uses `ANDROID_HOME` when set and `~/Android/Sdk` otherwise. Install SDK Platform 36 and its build tools for the app build. Run `./android/test-build-app` to check SDK selection with a stale Android environment variable.
+- Verify setup and the adapter on a headless emulator against an isolated local Worker with faux Accounts and a mail stub. Run one emulator at a time and shut down the one you started. On ARM Linux, use the host emulator via `adb connect host.lima.internal:5581`, remove anything you installed, and leave the emulator running. The debug APK uses `http://127.0.0.1:8787`; use `adb reverse tcp:8787 tcp:<worker-port>` to reach the local Worker and remove the mapping after verification.
+- Run `./android/test-enrollment-browsers` with a clean emulator to check the enrollment request against synthetic default, nondefault, and disabled browsers. Its cleanup failure test runs with `python3 android/test-emulator-cleanup.py`. On Phones with a screen lock, check-ins resume automatically after the first device unlock following reboot.
+- Test Monitor checks with synthetic snapshots. Keep every screen capturable, including the Enrollment Code screen. Send real email and verify on a real Phone only where the ticket calls for human verification.
 
 ### Cloudflare
 
