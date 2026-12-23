@@ -243,3 +243,20 @@ it.each([
   )).status).toBe(200);
   expect(await dashboard()).toContain(detail);
 });
+
+it("explains continuous offline running when recovery takes two seconds to arrive", async () => {
+  const { checkIn, dashboard } = setup();
+  const signedAt = START + 3 * HOUR;
+  const gapHistory = {
+    poweredOff: [],
+    offline: [period(START + 1, signedAt)],
+    running: [period(START, signedAt)],
+    stops: [],
+  };
+  expect((await checkIn(heartbeat, START)).status).toBe(200);
+  expect((await checkIn(
+    { ...offlineHeartbeat, timestamp: iso(signedAt), gapHistory },
+    signedAt + 2, "/v1/heartbeat", signedAt,
+  )).status).toBe(200);
+  expect(await dashboard()).toContain("Offline Gap<br>");
+});

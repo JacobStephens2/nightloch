@@ -51,7 +51,12 @@ export interface WorkerOverrides {
 }
 
 type CheckIn = HeartbeatPayload | DetectionPayload | NoticePayload | OfflinePayload | WakePayload | UninstallingPayload | DeviceAdminDisabledPayload;
-type OpenGap = { alert_sent_at: number | null; gap_started_at: number | null };
+type OpenGap = {
+  alert_sent_at: number | null;
+  gap_started_at: number | null;
+  last_heartbeat_at: number | null;
+  last_phone_heartbeat_sent_at: number | null;
+};
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -212,22 +217,22 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           return jsonResponse({ error: "Invalid device admin state" }, 400);
         }
         const reportedGapHistory = mac.kind === "phone" ? payload.gapHistory : undefined;
-        const gapHistory = reportedGapHistory === undefined
-          ? null
-          : parsePhoneGapHistory(reportedGapHistory, nowSec - auth.signedAtSec);
+        const gapHistory = reportedGapHistory === undefined ? null : parsePhoneGapHistory(reportedGapHistory);
         if (reportedGapHistory !== undefined && !gapHistory) {
           return jsonResponse({ error: "Invalid Phone gap history" }, 400);
         }
 
         const openGap = env.DB.prepare(
-          "SELECT alert_sent_at, gap_started_at FROM mac_gap_state WHERE mac_id = ? AND departure_ended_at IS NULL"
+          `SELECT g.alert_sent_at, g.gap_started_at, m.last_heartbeat_at, m.last_phone_heartbeat_sent_at
+           FROM mac_gap_state g JOIN macs m ON m.id = g.mac_id
+           WHERE g.mac_id = ? AND g.departure_ended_at IS NULL`
         ).bind(mac.mac_id);
         let existingGap = await openGap.first<OpenGap>();
         const unconfirmedSince = existingGap?.alert_sent_at
           ? null
           : await unconfirmedSilence(env.DB, mac, nowSec);
 
-        const writes = prepareHeartbeat(env.DB, mac, payload, receivedAtMs);
+        const writes = prepareHeartbeat(env.DB, mac, payload, receivedAtMs, auth.signedAtSec);
         if (mac.kind === "phone" && !existingGap?.alert_sent_at) {
           // A Phone can resume between cron runs. Check the previous receipt and
           // write the new Heartbeat in one batch, so neither cron nor another
@@ -259,9 +264,13 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           const gapStart = existingGap.gap_started_at ?? existingGap.alert_sent_at;
           const durationSec = Math.max(0, nowSec - gapStart);
           const gap: Interval = [gapStart, nowSec];
+          // Old Heartbeats and first device-admin notices have no Phone time to pair with the gap start.
+          const previousSignedAt = existingGap.last_heartbeat_at === gapStart
+            ? existingGap.last_phone_heartbeat_sent_at
+            : null;
           // A resuming Phone's history takes precedence over older standalone offline reports.
           const explanation = gapHistory
-            ? explainPhoneGap(gap, gapHistory)
+            ? explainPhoneGap(gap, gapHistory, previousSignedAt ?? auth.signedAtSec - durationSec, auth.signedAtSec)
             : await explainGap(env.DB, mac, gap, []);
           const recorded = await recordClosedGap(
             env,

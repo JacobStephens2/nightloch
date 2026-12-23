@@ -98,8 +98,13 @@ export async function explainGap(
   return explainOffline(gap, mac.kind, asleep, offline);
 }
 
-export function explainPhoneGap(gap: Interval, evidence: PhoneGapEvidence): GapExplanation {
-  const stops = evidence.stops.filter(({ at }) => at >= gap[0] && at <= gap[1]);
+export function explainPhoneGap(
+  gap: Interval,
+  evidence: PhoneGapEvidence,
+  previousSignedAt: number,
+  resumedSignedAt: number
+): GapExplanation {
+  const stops = evidence.stops.filter(({ at }) => at >= previousSignedAt && at <= resumedSignedAt);
   if (stops.some(({ reason }) => reason === "user")) {
     return { kind: "unexplained", detail: "Nightloch was stopped by the Monitored User" };
   }
@@ -107,10 +112,16 @@ export function explainPhoneGap(gap: Interval, evidence: PhoneGapEvidence): GapE
     return { kind: "unexplained", detail: "Android stopped Nightloch" };
   }
 
-  const poweredOff = clip(evidence.poweredOff, gap);
+  // Match the prior receipt to its Phone timestamp. Recovery delivery time can vary.
+  const clockOffset = gap[0] - previousSignedAt;
+  const toServerTime = ([start, end]: Interval): Interval => [
+    start + clockOffset, Math.min(end, resumedSignedAt + 1) + clockOffset,
+  ];
+  const poweredOff = clip(evidence.poweredOff.map(toServerTime), gap);
   if (coversGap(gap, poweredOff, "phone")) return { kind: "sleep" };
   const awake = subtract([gap], poweredOff);
-  const runs = awake.map((span) => intersections(evidence.running, span));
+  const running = evidence.running.map(toServerTime);
+  const runs = awake.map((span) => intersections(running, span));
   const firstRun = runs[0]?.[0];
   // Within each awake stretch, a break in running means Nightloch restarted.
   // The first Heartbeat also establishes that it was running at the start.
@@ -118,7 +129,8 @@ export function explainPhoneGap(gap: Interval, evidence: PhoneGapEvidence): GapE
     || (awake[0]?.[0] === gap[0] && firstRun && Math.floor(firstRun[0]) > gap[0])) {
     return { kind: "unexplained" };
   }
-  const runningOffline = runs.flat().flatMap((run) => clip(evidence.offline, run));
+  const offline = evidence.offline.map(toServerTime);
+  const runningOffline = runs.flat().flatMap((run) => clip(offline, run));
   return explainOffline(gap, "phone", poweredOff, runningOffline);
 }
 
