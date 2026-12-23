@@ -1,5 +1,5 @@
 import { accountPath } from "./accounts";
-import { prepareOtherAppChangeCount } from "./appChanges";
+import { prepareMarkReportedAppChanges, prepareOtherAppChangeCount, reportableAppChangeSql } from "./appChanges";
 import { DASHBOARD_URL, Delivery, SIGNAL_LABELS } from "./delivery";
 import { AccountMailSender, MailSenderForAccount } from "./email";
 import { Interval } from "./intervals";
@@ -233,17 +233,21 @@ async function deliverWeeklyReport(
   if (claim.meta.changes === 0) return;
 
   let sentAt: number | null = null;
+  let appWindowEndSec: number | null = null;
   try {
-    await sendWeeklyReport(db, mailSender, accountId, weekKey, nowSec);
+    appWindowEndSec = await sendWeeklyReport(db, mailSender, accountId, weekKey, nowSec);
     sentAt = nowSec;
   } catch (err) {
     console.error("could not send the weekly Report for Account", accountId, err);
   }
   // Release failed attempts for the next run. Only update this invocation's claim.
+  // Keep the previous window end when sending fails, so a late change is still caught.
+  const windowEndMs = sentAt === null || appWindowEndSec === null ? null : appWindowEndSec * 1000;
   await db.prepare(
-    `UPDATE account_report_state SET sent_at = ?, claim_expires_at = NULL
+    `UPDATE account_report_state SET sent_at = ?, claim_expires_at = NULL,
+       app_window_end_ms = COALESCE(?, app_window_end_ms)
      WHERE account_id = ? AND week_key = ? AND claim_expires_at = ?`
-  ).bind(sentAt, accountId, weekKey, claimExpiresAt).run();
+  ).bind(sentAt, windowEndMs, accountId, weekKey, claimExpiresAt).run();
 }
 
 async function sendWeeklyReport(
@@ -252,7 +256,7 @@ async function sendWeeklyReport(
   accountId: number,
   weekKey: string,
   nowSec: number
-): Promise<void> {
+): Promise<number> {
   const weekEndSec = nowSec;
   const weekStartSec = weekEndSec - 7 * 86_400;
   const appWeek = appChangeWeek(weekKey);
@@ -264,15 +268,21 @@ async function sendWeeklyReport(
        FROM episodes
        WHERE account_id = ?1 AND started_at <= ?2 AND (
          (app_change_id IS NULL AND (ended_at IS NULL OR ended_at >= ?3))
-         OR (app_change_id IS NOT NULL AND started_at >= ?4 AND started_at < ?5)
+         OR (app_change_id IS NOT NULL AND EXISTS (
+           SELECT 1 FROM app_changes AS change
+           WHERE change.phone_id = episodes.mac_id AND change.change_id = episodes.app_change_id
+             AND change.account_id = episodes.account_id
+             AND ${reportableAppChangeSql("change", "?5 * 1000", "?4 * 1000", "?6")}
+         ))
        )
        ORDER BY started_at ASC`
     )
-      .bind(accountId, weekEndSec, weekStartSec, appWeek.start, appWeek.end),
-    prepareOtherAppChangeCount(db, accountId, appWeek.start, appWeek.end),
+      .bind(accountId, weekEndSec, weekStartSec, appWeek.start, appWeek.end, weekKey),
+    prepareOtherAppChangeCount(db, accountId, appWeek.start, appWeek.end, weekKey),
     db.prepare(`SELECT mac_id, mac_name, monitor_key, is_healthy, pending_since FROM mac_monitor_states
       WHERE account_id = ? AND monitor_key NOT IN (${PHONE_DASHBOARD_ONLY_CHECKS.map(() => "?").join(", ")})
       ORDER BY mac_name, monitor_key`).bind(accountId, ...PHONE_DASHBOARD_ONLY_CHECKS.map(({ key }) => key)),
+    prepareMarkReportedAppChanges(db, accountId, appWeek.start, appWeek.end, weekKey),
   ]);
   const episodes = episodeRows.results as (Pick<Device, "mac_id" | "mac_name"> & {
     signal: string;
@@ -325,8 +335,10 @@ async function sendWeeklyReport(
       : emailedEpisodes.map((ep) => {
           const effectiveEnd = ep.ended_at ?? ep.last_seen_at;
           const watchedInstall = ep.signal === WATCHED_APP_INSTALL;
-          const clippedStart = Math.max(ep.started_at, watchedInstall ? appWeek.start : weekStartSec);
-          const clippedEnd = Math.min(effectiveEnd, watchedInstall ? appWeek.end : weekEndSec);
+          // A change stored after its own week still has to be named. Its time is not this week.
+          const carried = watchedInstall && (ep.started_at < appWeek.start || ep.started_at >= appWeek.end);
+          const clippedStart = carried ? ep.started_at : Math.max(ep.started_at, watchedInstall ? appWeek.start : weekStartSec);
+          const clippedEnd = carried ? effectiveEnd : Math.min(effectiveEnd, watchedInstall ? appWeek.end : weekEndSec);
           const durationSec = Math.max(0, clippedEnd - clippedStart);
           const signal = watchedInstall ? SIGNAL_LABELS[WATCHED_APP_INSTALL] : ep.signal;
           return `  - [${label(ep)}] ${signal} (${ep.subject}): ${formatDurationMinutes(durationSec)} in-week`;
@@ -394,4 +406,5 @@ async function sendWeeklyReport(
   ].join("\n");
 
   await mailSender.notifyPartners(`Weekly Accountability Report (${weekKey})`, body);
+  return appWeek.end;
 }

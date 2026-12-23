@@ -149,6 +149,35 @@ it("accounts for both types of App Changes when Eastern time falls back", async 
   expect.soft(report?.text).toContain("1 other App Change (details at https://app.nightloch.com/accounts/2/dashboard)");
 });
 
+it("counts an App Change that arrives after the Report for the week it was seen", async () => {
+  const { advance, checkIn, dashboard, scheduled, sent, signIn } = setup();
+  const reportAt = Date.parse("2026-12-21T01:00:00Z") / 1000;
+  const seenAt = "2026-12-21T00:30:00Z";
+
+  advance(reportAt - NOW);
+  await scheduled();
+  expect((await checkIn({ ...install, changeId: "late-notes", seenAt })).status).toBe(200);
+  expect((await checkIn({ ...browserInstall("late-browser", "00:30:00"), seenAt })).status).toBe(200);
+  const partner = await signIn(PARTNER);
+  expect(appChanges(await (await dashboard(partner)).text())).toContain("Paper Notes");
+
+  advance(Date.parse("2026-12-28T01:00:00Z") / 1000 - reportAt);
+  await scheduled();
+  const reports = () => sent.filter(({ subject }) => subject.startsWith("Weekly Accountability Report"));
+  const text = reports().at(-1)?.text ?? "";
+  expect(text).toContain("Watched App installed (Example Browser)");
+  expect(text).toContain("1 other App Change");
+  expect(text).not.toContain("No App Changes this week.");
+  expect(text).not.toContain("Paper Notes");
+
+  advance(7 * 86_400);
+  await scheduled();
+  const following = reports().at(-1)?.text ?? "";
+  expect(following).toContain("No App Changes this week.");
+  expect(following).not.toContain("Example Browser");
+  expect(following).not.toContain("1 other App Change");
+});
+
 it("names only this week's Watched App installs and counts the other App Changes", async () => {
   const { advance, checkIn, scheduled, sent } = setup({ WATCHED_APP_PACKAGES: "com.example.reader" });
   expect((await checkIn({
