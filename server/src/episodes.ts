@@ -3,7 +3,7 @@ import { Device } from "./macs";
 import { EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, MonitorSnapshot } from "./types";
 
 /** Episodes written on a check transition stay open until recovery. */
-export const RECOVERY_SIGNALS = ["nightloch_health", "monitor_down"] as const;
+export const RECOVERY_SIGNALS = ["nightloch_health", "monitor_down", "phone_monitor_down", "separate_space"] as const;
 type RecoverySignal = (typeof RECOVERY_SIGNALS)[number];
 
 export function endsOnRecovery(signal: EpisodeSignal): boolean {
@@ -135,7 +135,7 @@ export async function recordHealthTransition(
   db: D1Database,
   nowSec: number,
   mac: Device,
-  transition: Pick<MonitorTransition, "isHealthy" | "label">,
+  transition: MonitorTransition,
   signal: RecoverySignal,
   delivery: Delivery
 ): Promise<void> {

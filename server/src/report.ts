@@ -3,7 +3,7 @@ import { DASHBOARD_URL, Delivery } from "./delivery";
 import { AccountMailSender, MailSenderForAccount } from "./email";
 import { Interval } from "./intervals";
 import { DEVICE_KIND_LABEL, Device, DeviceKind, deviceSupportDetails } from "./macs";
-import { PHONE_CHECKS } from "./phoneMonitors";
+import { PHONE_DASHBOARD_ONLY_CHECKS } from "./phoneMonitors";
 import { BLIND_SPOTS } from "./types";
 
 export type CoverageBucket =
@@ -279,12 +279,11 @@ async function sendWeeklyReport(
     return kind === "phone" ? `${DEVICE_KIND_LABEL[kind]} ${name}` : name;
   };
 
-  const dashboardOnlyChecks = PHONE_CHECKS.filter((check) => check.delivery === "dashboard");
   const { results: monitors } = await db
     .prepare(`SELECT mac_id, mac_name, monitor_key, is_healthy FROM mac_monitor_states
-      WHERE account_id = ? AND monitor_key NOT IN (${dashboardOnlyChecks.map(() => "?").join(", ")})
+      WHERE account_id = ? AND monitor_key NOT IN (${PHONE_DASHBOARD_ONLY_CHECKS.map(() => "?").join(", ")})
       ORDER BY mac_name, monitor_key`)
-    .bind(accountId, ...dashboardOnlyChecks.map(({ key }) => key))
+    .bind(accountId, ...PHONE_DASHBOARD_ONLY_CHECKS.map(({ key }) => key))
     .all<Pick<Device, "mac_id" | "mac_name"> & { monitor_key: string; is_healthy: number }>();
 
   const episodeLines =

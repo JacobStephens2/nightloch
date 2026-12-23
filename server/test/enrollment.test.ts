@@ -4,7 +4,7 @@ import phoneEnrollment from "../../contracts/enrollment-phone.json";
 import heartbeat from "../../contracts/heartbeat.json";
 import phoneHeartbeat from "../../contracts/heartbeat-phone.json";
 import { signPayload } from "../src/hmac";
-import { EmailMessage } from "../src/types";
+import { EmailMessage, Env } from "../src/types";
 import { createWorker } from "../src/worker";
 
 const ORIGIN = "https://app.nightloch.com";
@@ -18,7 +18,7 @@ const ENROLLMENT_FORM = `${DASHBOARD}/enrollment-code`;
 const MAC_NAME = "Workshop Mac";
 const ENROLLMENT_NOTICE = "Nightloch: Mac enrollment";
 
-function setup(deliver?: (message: EmailMessage, idempotencyKey?: string) => Promise<void>) {
+function setup(deliver?: (message: EmailMessage, idempotencyKey?: string) => Promise<void>, settings: Env = env) {
   let now = NOW;
   const sent: EmailMessage[] = [];
   const worker = createWorker({
@@ -32,7 +32,7 @@ function setup(deliver?: (message: EmailMessage, idempotencyKey?: string) => Pro
     },
   });
   function request(path: string, init?: RequestInit) {
-    return worker.fetch(new Request(new URL(path, ORIGIN), init), env);
+    return worker.fetch(new Request(new URL(path, ORIGIN), init), settings);
   }
   function post(path: string, form: Record<string, string>, cookie?: string) {
     return request(path, {
@@ -90,12 +90,13 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   await env.DB.batch([
-    ...["enrollment_codes", "heartbeats", "sessions", "login_tokens", "sent_emails",
+    ...["enrollment_codes", "heartbeats", "sessions", "login_tokens", "sent_emails", "mac_monitor_states",
       "mac_gap_state", "mac_coverage_rollups", "episodes", "mac_departures"]
       .map((table) => env.DB.prepare(`DELETE FROM ${table}`)),
     env.DB.prepare("DELETE FROM macs WHERE id <> 'legacy'"),
     env.DB.prepare("UPDATE macs SET first_reported_at = NULL WHERE id = 'legacy'"),
     env.DB.prepare("INSERT OR IGNORE INTO accounts (id, monitored_user_email, created_at) VALUES (2, ?, ?)").bind(MONITORED, NOW / 1000),
+    env.DB.prepare("DELETE FROM partners WHERE account_id = 2"),
     env.DB.prepare("INSERT OR REPLACE INTO partners (account_id, name, email, active) VALUES (1, 'Pat', ?, 1), (2, 'Sam', ?, 1), (2, 'Jo', ?, 1), (2, 'Former Partner', 'former@example.com', 0)")
       .bind(FIRST_PARTNER, PARTNER, OTHER_PARTNER),
   ]);
@@ -554,6 +555,37 @@ const PHONE_EVERACCOUNTABLE_CHECKS = [
   { key: "everAccountableInstalled", label: "EverAccountable installation" },
 ];
 
+it("retries both Phone EverAccountable Alerts after a transient send failure", async () => {
+  let failFirstAlert = true;
+  const s = setup(async ({ text }) => {
+    if (failFirstAlert && text.includes("stopped or became unhealthy")) {
+      failFirstAlert = false;
+      throw new Error("temporary mail failure");
+    }
+  });
+  const { owner, beat } = await enrollPhone(s);
+  const readings = (healthy: boolean, at: number) => ({
+    everAccountableInstalled: { healthy, changedAt: new Date(at).toISOString() },
+    everAccountableAccessibilityEnabled: { healthy, changedAt: new Date(at).toISOString() },
+  });
+  expect((await beat(readings(true, NOW))).status).toBe(200);
+  s.sent.length = 0;
+  s.advance(12 * 60);
+  const failed = readings(false, NOW + 60_000);
+  await beat(failed).catch(() => undefined);
+  expect(failFirstAlert).toBe(false);
+  s.advance(5 * 60);
+  expect((await beat(failed)).status).toBe(200);
+  await s.scheduled();
+  const delivered = s.sent.filter(({ text }) => text.includes("stopped or became unhealthy"));
+  expect(delivered).toHaveLength(2);
+  const dashboard = await (await s.dashboard(owner)).text();
+  for (const { label } of PHONE_EVERACCOUNTABLE_CHECKS) {
+    expect(delivered.filter(({ text }) => text.includes(`${label} stopped`))).toHaveLength(1);
+    expect(dashboard).toContain(`<td>${label}</td>`);
+  }
+});
+
 it.each(PHONE_EVERACCOUNTABLE_CHECKS)("emails once when $label is off for 11 minutes and once on recovery", async ({ key, label }) => {
   const s = setup();
   const { owner, beat } = await enrollPhone(s);
@@ -619,8 +651,11 @@ it("shows unused Phone EverAccountable checks as not checked", async () => {
 
   expect(s.sent).toHaveLength(0);
   const page = await (await s.dashboard(owner)).text();
+  const phoneRow = page.match(/<tr><td>Pocket<\/td><td>Phone<\/td>[^\n]*?<\/tr>/)?.[0];
+  expect(phoneRow).toBeDefined();
+  expect(phoneRow).not.toMatch(/EverAccountable process|Screen Recording permission|System Integrity Protection|Nightloch user agent/);
   for (const { label } of PHONE_EVERACCOUNTABLE_CHECKS) {
-    expect(page).toContain(`${label}: not checked`);
+    expect(phoneRow).toContain(`${label}: not checked`);
     expect(page).not.toContain(`<td>${label}</td>`);
   }
 });
@@ -656,6 +691,101 @@ it("shows Phone battery exemption loss and a new separate space with Dashboard-O
   for (const label of ["Nightloch battery exemption", "Separate space detected"]) {
     expect(page).toMatch(new RegExp(`<td>${label}</td>[\\s\\S]*?<span class="tag">Dashboard only</span>`));
   }
+});
+
+it("discloses permanent Phone Dashboard-only checks when Mac health checks email", async () => {
+  const s = setup(undefined, { ...env, DASHBOARD_ONLY_SIGNALS: "heartbeat_gap" });
+  const { owner, beat } = await enrollPhone(s);
+  expect((await beat({ nightlochBatteryExempt: true, separateSpacePresent: false })).status).toBe(200);
+  s.sent.length = 0;
+  s.advance(60);
+  expect((await beat({ nightlochBatteryExempt: false, separateSpacePresent: true })).status).toBe(200);
+  expect(s.sent).toHaveLength(0);
+  const html = await (await s.dashboard(owner)).text();
+  const deliveryLegend = html.split("<h2>What gets emailed</h2>")[1]?.split("</p>")[0];
+  expect(deliveryLegend).toMatch(/Dashboard.only|Shown only here/i);
+  expect(deliveryLegend).toContain("Nightloch battery exemption");
+  expect(deliveryLegend).toMatch(/separate space/i);
+});
+
+it.each(PHONE_EVERACCOUNTABLE_CHECKS)("reports an 11-minute $label outage that recovers between Heartbeats", async ({ key, label }) => {
+  const s = setup();
+  const { owner, beat } = await enrollPhone(s);
+  s.sent.length = 0;
+  const check = async (healthy: boolean, changedMinute: number) => {
+    const changedAt = new Date(NOW + changedMinute * 60_000).toISOString();
+    expect((await beat({ [key]: { healthy, changedAt } })).status).toBe(200);
+  };
+
+  await check(true, 0);
+  s.advance(5 * 60);
+  await check(false, 1);
+  s.advance(5 * 60);
+  await check(false, 1);
+  expect(s.sent).toHaveLength(0);
+  s.advance(5 * 60);
+  await check(true, 12);
+  await check(true, 12);
+
+  expect(s.sent.map(({ text }) => text)).toEqual([
+    expect.stringContaining(`${label} stopped`),
+    expect.stringContaining(`${label} recovered`),
+  ]);
+  expect(await (await s.dashboard(owner)).text()).toContain(`<td>${label}</td>`);
+});
+
+it("marks a missing separate-space check as lost without recording a detection", async () => {
+  const s = setup();
+  const { owner, beat } = await enrollPhone(s);
+  s.sent.length = 0;
+
+  expect((await beat({ separateSpacePresent: false })).status).toBe(200);
+  s.advance(5 * 60);
+  expect((await beat({})).status).toBe(200);
+
+  const page = await (await s.dashboard(owner)).text();
+  expect(page).toContain("Separate space can no longer be checked on Pocket");
+  expect(page).not.toContain("<td>Separate space detected</td>");
+  expect(s.sent).toHaveLength(0);
+});
+
+it("keeps Dashboard-Only Episodes when a simultaneous EverAccountable Alert fails", async () => {
+  let failAlert = true;
+  const s = setup(async ({ text }) => {
+    if (failAlert && text.includes("EverAccountable accessibility service stopped")) {
+      failAlert = false;
+      throw new Error("temporary mail failure");
+    }
+  });
+  const { owner, beat } = await enrollPhone(s);
+  s.sent.length = 0;
+  expect((await beat({
+    everAccountableAccessibilityEnabled: {
+      healthy: true,
+      changedAt: new Date(NOW).toISOString(),
+    },
+    separateSpacePresent: false,
+  })).status).toBe(200);
+
+  s.advance(15 * 60);
+  const failed = {
+    everAccountableAccessibilityEnabled: {
+      healthy: false,
+      changedAt: new Date(NOW + 60_000).toISOString(),
+    },
+    separateSpacePresent: true,
+  };
+  await beat(failed).catch((error: unknown) => {
+    if (!(error instanceof Error) || error.message !== "temporary mail failure") throw error;
+  });
+  s.advance(60);
+  expect((await beat(failed)).status).toBe(200);
+
+  const page = await (await s.dashboard(owner)).text();
+  expect.soft(page).toContain("<td>Separate space detected</td>");
+  expect(s.sent.map(({ text }) => text)).toEqual([
+    expect.stringContaining("EverAccountable accessibility service stopped"),
+  ]);
 });
 
 it("records 31 minutes of Phone silence when the Heartbeat arrives before the minute job", async () => {

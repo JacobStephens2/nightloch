@@ -11,7 +11,7 @@ import { LATEST_HEARTBEATS_CTE, MacVersionChange, macVersionChanges } from "./he
 import { escapeHtml, htmlPage, redirect } from "./html";
 import { handleAcceptInvitation, handleInvite, invitationLanding, renderPartners } from "./invitations";
 import { DEVICE_KIND_LABEL, DeviceKind, DeviceSupportDetails, deviceSupportDetails } from "./macs";
-import { PHONE_CHECKS, phoneReading } from "./phoneMonitors";
+import { PHONE_CHECKS, PHONE_DASHBOARD_ONLY_CHECKS, phoneReading } from "./phoneMonitors";
 import { latestReleaseVersion } from "./releases";
 import { Coverage, coverageBetween, formatDurationMinutes } from "./report";
 import { formatEastern } from "./time";
@@ -27,6 +27,7 @@ const CONVERSATION_SIGNALS: EpisodeSignal[] = [
   "tor_process",
   "tor_relay_connection",
   "monitor_down",
+  "phone_monitor_down",
   "heartbeat_gap",
 ];
 /** The same rule in SQL. A gap the Mac explained as offline time isn't one. Bind CONVERSATION_SIGNALS. */
@@ -140,15 +141,20 @@ function signalLabel(signal: string): string {
   return SIGNAL_LABELS[signal as EpisodeSignal] ?? signal;
 }
 
-function deliveryNote(env: Env): string {
-  const dashboardOnly = dashboardOnlySignals(env);
-  if (dashboardOnly.length === 0) return "";
+function deliveryNote(env: Env, hasPhone: boolean): string {
+  const dashboardOnly = dashboardOnlySignals(env)
+    .filter((signal) => signal !== "phone_monitor_down" && signal !== "separate_space");
+  if (dashboardOnly.length === 0 && !hasPhone) return "";
   const stillEmailed = (Object.keys(SIGNAL_LABELS) as EpisodeSignal[])
-    .filter((s) => !dashboardOnly.includes(s))
+    .filter((s) => s !== "phone_monitor_down" && s !== "separate_space" && !dashboardOnly.includes(s))
     .map(signalLabel);
   const emailed = [...stillEmailed, "uninstalls", "config changes"];
+  const tuned = dashboardOnly.length > 0
+    ? `<br>Shown only here while being tuned: ${escapeHtml(dashboardOnly.map(signalLabel).join("; "))}.` : "";
+  const phone = hasPhone
+    ? `<br>Phone checks shown only here: ${escapeHtml(PHONE_DASHBOARD_ONLY_CHECKS.map(({ label }) => label).join("; "))}.` : "";
   return `<h2>What gets emailed</h2>
-<p>Emailed: ${escapeHtml(emailed.join("; "))}.<br>Shown only here while being tuned: ${escapeHtml(dashboardOnly.map(signalLabel).join("; "))}.</p>`;
+<p>Emailed: ${escapeHtml(emailed.join("; "))}.${tuned}${phone}</p>`;
 }
 
 function parseMonitors(json: string): HeartbeatMonitors {
@@ -161,7 +167,7 @@ function parseMonitors(json: string): HeartbeatMonitors {
 
 const CHECKS = Object.keys(MONITOR_LABELS) as (keyof MonitorSnapshot)[];
 
-interface FailingCheck {
+interface DashboardCheckState {
   mac_id: string;
   monitor_key: string;
   is_healthy: number;
@@ -176,16 +182,19 @@ interface DashboardCheck {
   separateSpace?: boolean;
 }
 
-function dashboardChecks(device: MacRow, states: Map<string, FailingCheck> | undefined): DashboardCheck[] {
+function dashboardChecks(device: MacRow, states: Map<string, DashboardCheckState> | undefined): DashboardCheck[] {
   const monitors = parseMonitors(device.monitors_json);
   if (device.kind === "phone") {
     return PHONE_CHECKS.map((check) => {
       const state = states?.get(check.key);
       const reading = phoneReading(check, monitors);
       let status: CheckStatus = reading?.healthy ? "healthy" : "unchecked";
-      if (state?.is_healthy === 0) status = reading ? "failing" : "lost";
-      else if (state?.pending_since != null) status = "pending";
-      return { label: check.label, status, separateSpace: check.key === "separateSpacePresent" };
+      if (state?.is_healthy === 0 || (check.kind === "separateSpace" && state && !reading)) {
+        status = reading ? "failing" : "lost";
+      } else if (state?.pending_since != null) {
+        status = "pending";
+      }
+      return { label: check.label, status, separateSpace: check.kind === "separateSpace" };
     });
   }
   return CHECKS.map((key) => {
@@ -264,7 +273,7 @@ function renderEpisodes(episodes: EpisodeRow[], macLabel: MacLabel | undefined, 
 </tr>`
     )
     .join("");
-  return `<table><tr><th>When</th><th>What</th><th>App / check</th>${macLabel ? "<th>Device</th>" : ""}<th>Delivery</th>${lastCell ? "<th>Conversation</th>" : ""}</tr>${rows}</table>`;
+  return `<table class="episode-table"><tr><th>When</th><th>What</th><th>App / check</th>${macLabel ? "<th>Device</th>" : ""}<th>Delivery</th>${lastCell ? "<th>Conversation</th>" : ""}</tr>${rows}</table>`;
 }
 
 function renderFalseAlarms(episodes: EpisodeRow[], macLabel: MacLabel | undefined, nowSec: number): string {
@@ -446,14 +455,17 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
   ).bind(accountId).all<{ mac_name: string; uninstalled_at: number }>();
 
   // Phone EverAccountable checks can be pending until their grace period expires.
-  const { results: failingChecks } = await env.DB.prepare(
+  const { results: checkRows } = await env.DB.prepare(
     `SELECT mac_id, monitor_key, is_healthy, pending_since FROM mac_monitor_states
-     WHERE account_id = ? AND (is_healthy = 0 OR pending_since IS NOT NULL)`
-  ).bind(accountId).all<FailingCheck>();
-  const checkStates = new Map<string, Map<string, FailingCheck>>();
-  for (const state of failingChecks) {
+     WHERE account_id = ? AND (is_healthy = 0 OR pending_since IS NOT NULL OR monitor_key = 'separateSpacePresent')`
+  ).bind(accountId).all<DashboardCheckState>();
+  const checkStates = new Map<string, Map<string, DashboardCheckState>>();
+  for (const state of checkRows) {
     let deviceStates = checkStates.get(state.mac_id);
-    if (!deviceStates) checkStates.set(state.mac_id, deviceStates = new Map());
+    if (!deviceStates) {
+      deviceStates = new Map();
+      checkStates.set(state.mac_id, deviceStates);
+    }
     deviceStates.set(state.monitor_key, state);
   }
   const checksByDevice = new Map(macs.map((m) => [m.mac_id, dashboardChecks(m, checkStates.get(m.mac_id))]));
@@ -547,7 +559,7 @@ ${renderVersionChanges(await macVersionChanges(env.DB, accountId), macLabels)}
 ${await renderPartners(env, viewer, nowSec)}
 ${await renderAccountDeparture(env.DB, viewer, nowSec)}
 ${renderFalseAlarms(falseAlarms, episodeMacLabel, nowSec)}
-${deliveryNote(env)}
+${deliveryNote(env, registeredDevices.some((device) => device.kind === "phone"))}
 <p class="muted">Times are Eastern. Episodes based on sightings close after ${EPISODE_CLOSE_MINUTES} minutes without a new sighting.${episodes.length === EPISODE_LIMIT ? ` Only ${EPISODE_LIMIT} entries are shown; older false alarms are left out first.` : ""}</p>`,
     200,
     SAME_ORIGIN_FORMS

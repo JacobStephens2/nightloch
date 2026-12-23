@@ -20,7 +20,8 @@ export type SignalType =
   | "relay_list_stale";
 
 /** What an Episode can record: agent detections, plus gaps and failed checks the server notices. */
-export type EpisodeSignal = SignalType | "heartbeat_gap" | "nightloch_health" | "monitor_down";
+export type EpisodeSignal = SignalType | "heartbeat_gap" | "nightloch_health" | "monitor_down" |
+  "phone_monitor_down" | "separate_space";
 
 export interface MonitorSnapshot {
   everAccountableRunning: boolean;

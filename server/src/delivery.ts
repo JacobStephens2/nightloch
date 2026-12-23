@@ -14,6 +14,8 @@ export const SIGNAL_LABELS: Record<EpisodeSignal, string> = {
   heartbeat_gap: "Heartbeat Gap",
   nightloch_health: "Nightloch's own checks failing",
   monitor_down: "EverAccountable or SIP stopped",
+  phone_monitor_down: "EverAccountable stopped",
+  separate_space: "Separate space",
 };
 
 /**

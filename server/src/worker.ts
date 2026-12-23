@@ -21,7 +21,7 @@ import { prepareHeartbeat } from "./heartbeats";
 import { Interval } from "./intervals";
 import { authenticateDevice, DEVICE_KIND_LABEL, Device } from "./macs";
 import { defaultOnionooFetcher, getRelayStateForAgent, refreshTorRelays } from "./onionoo";
-import { processPhoneMonitorTransitions } from "./phoneMonitors";
+import { deliverPhoneMonitorAlerts, recordPhoneMonitorReadings } from "./phoneMonitors";
 import { refreshLatestRelease, RELEASE_REFRESH_CRON } from "./releases";
 import { prepareCoverage, REPORT_HISTORY_DAYS, rollupAndPrune, sendWeeklyReports } from "./report";
 import {
@@ -194,16 +194,24 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           : await unconfirmedSilence(env.DB, mac, nowSec);
 
         const writes = prepareHeartbeat(env.DB, mac, payload, receivedAtMs);
+        let heartbeatId: number;
         if (mac.kind === "phone" && !existingGap?.alert_sent_at) {
           // A Phone can resume between cron runs. Check the previous receipt and
           // write the new Heartbeat in one batch, so neither cron nor another
           // Heartbeat can hide the silence or open a second Gap for it.
-          const [, { results }] = await env.DB.batch<OpenGap>([
+          const [, { results }, { meta }] = await env.DB.batch<OpenGap>([
             prepareOpenHeartbeatGaps(env, nowSec, mac.mac_id), openGap, ...writes,
           ]);
           existingGap = results[0] ?? null;
+          heartbeatId = meta.last_row_id;
         } else {
-          await env.DB.batch(writes);
+          const [{ meta }] = await env.DB.batch(writes);
+          heartbeatId = meta.last_row_id;
+        }
+
+        const monitors = payload.monitors ?? {};
+        if (mac.kind === "phone") {
+          await recordPhoneMonitorReadings(env.DB, nowSec, mac, heartbeatId, monitors);
         }
 
         await env.DB.prepare("DELETE FROM mac_uninstall_state WHERE mac_id = ?")
@@ -245,20 +253,16 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           );
         }
 
-        const monitors = payload.monitors ?? {};
-        const transitions = mac.kind === "phone"
-          ? (await processPhoneMonitorTransitions(env.DB, nowSec, mac, monitors)).map((t) => ({
-              ...t, signal: t.delivery === "email" ? "monitor_down" as const : "nightloch_health" as const,
-            }))
-          : (await processMonitorTransitions(env.DB, nowSec, mac, monitors)).map((t) => {
-              const signal = isNightlochHealth(t.monitorKey) ? "nightloch_health" : "monitor_down";
-              // EverAccountable and SIP always email (ADR 0004).
-              const delivery = signal === "monitor_down" ? "email" : deliveryFor(env, signal);
-              return { ...t, signal, delivery } as const;
-            });
+        if (mac.kind === "phone") {
+          await deliverPhoneMonitorAlerts(env.DB, nowSec, () => mailSender, mac.mac_id);
+        }
+        const transitions = mac.kind === "mac" ? await processMonitorTransitions(env.DB, nowSec, mac, monitors) : [];
         for (const t of transitions) {
-          await recordHealthTransition(env.DB, nowSec, mac, t, t.signal, t.delivery);
-          if (t.delivery === "dashboard") {
+          const signal = isNightlochHealth(t.monitorKey) ? "nightloch_health" : "monitor_down";
+          // EverAccountable and SIP always email (ADR 0004).
+          const delivery = signal === "monitor_down" ? "email" : deliveryFor(env, signal);
+          await recordHealthTransition(env.DB, nowSec, mac, t, signal, delivery);
+          if (delivery === "dashboard") {
             continue;
           }
           const text = t.isHealthy
@@ -474,6 +478,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         }
       }
       await deliverHeartbeatGapAlerts(env, mailSenderFor, nowSec, "current");
+      await deliverPhoneMonitorAlerts(env.DB, nowSec, mailSenderFor);
       if (departureWork.closed_gap_alert_due && deliveryFor(env, "heartbeat_gap") === "email") {
         try {
           await deliverClosedGapAlert(env, mailSenderFor, nowSec);
