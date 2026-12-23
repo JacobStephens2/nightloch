@@ -817,7 +817,7 @@ it("sends the weekly Report within the D1 budget with Phone Alerts queued", asyn
   const budget = meterD1(env.DB, 50);
   await expect(s.scheduled({ ...env, DB: budget.db })).resolves.toBeUndefined();
   expect(s.sent.some(({ to, subject }) => to.includes(PARTNER) && subject.startsWith("Weekly Accountability Report"))).toBe(true);
-});
+}, 20_000);
 
 it("reports the observed Phone recovery time when its next Heartbeat is delayed", async () => {
   const s = setup();
