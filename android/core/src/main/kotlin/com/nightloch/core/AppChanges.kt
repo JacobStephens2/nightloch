@@ -2,6 +2,7 @@ package com.nightloch.core
 
 import com.google.gson.Gson
 import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.Files
@@ -18,6 +19,8 @@ class AppChanges(
 ) {
     private val gson = Gson()
     private var loaded: State? = null
+    private var recovered = emptyMap<String, Recovery>()
+    private var offered: String? = null
     private val state: State
         get() = loaded ?: (if (file.isFile) gson.fromJson(file.readText(), State::class.java) else State()).also {
             loaded = it
@@ -40,23 +43,30 @@ class AppChanges(
         val changed = probe.changedPackages(sequence)
         val installed = probe.existingApps().associateBy({ it.facts.packageName }, { it.facts })
         val seenAt = probe.now()
-        val recovered = buildList {
-            if (state.boot == null) return@buildList
+        val discoveries = buildMap {
+            if (state.boot == null) return@buildMap
+            fun discover(action: String, facts: AppFacts) {
+                put(facts.packageName, Recovery(action, facts, report(action, facts, seenAt, timeExact = false)))
+            }
             for ((name, facts) in installed) {
-                if (name !in state.apps) add(report("install", facts, seenAt, timeExact = false))
+                if (name !in state.apps) discover("install", facts)
             }
             for ((name, facts) in state.apps) {
-                if (name !in installed) add(report("remove", facts, seenAt, timeExact = false))
+                if (name !in installed) discover("remove", facts)
             }
             for (name in changed?.packageNames.orEmpty()) {
                 if (name in installed || name in state.apps) continue
                 val handledBefore = state.handledBefore[name].takeIf { sameBoot }
                 if (handledBefore != null && name !in probe.changedPackages(handledBefore)?.packageNames.orEmpty()) continue
                 // Android only retained the name. Absence now is the evidence for a removal.
-                add(report("remove", AppFacts(name), seenAt, timeExact = false))
+                discover("remove", AppFacts(name))
             }
         }
-        save(State(boot, changed?.nextSequence ?: sequence, installed, pending = state.pending + recovered))
+        save(State(
+            boot, changed?.nextSequence ?: sequence, installed,
+            pending = state.pending + discoveries.values.map { it.body },
+        ))
+        recovered = discoveries
     }
 
     @Synchronized
@@ -65,61 +75,81 @@ class AppChanges(
         val seenAt = probe.now()
         val previous = state.apps[packageName]
         val current = if (added) probe.appFacts(packageName) else null
-        val facts = current ?: AppFacts(packageName)
-        val body = when {
+        val action = when {
             // An archived placeholder registered without an APK isn't a restored app.
             added && archival && current == null -> null
-            added && (!replacing || previous == null) -> report("install", facts, seenAt, timeExact = true)
-            !added && (!archival || previous != null) ->
-                report("remove", previous ?: facts, seenAt, timeExact = true)
+            added && (!replacing || previous == null) -> "install"
+            !added && (!archival || previous != null || recovered[packageName]?.action == "remove") -> "remove"
             else -> null
         }
+        val discovery = recovered[packageName]?.takeIf { it.action == action }
+        val facts = current ?: previous ?: discovery?.facts ?: AppFacts(packageName)
         val apps = when {
             !added -> state.apps - packageName
-            current != null || body != null -> state.apps + (packageName to facts)
+            current != null || action != null -> state.apps + (packageName to facts)
             else -> state.apps
         }
-        val changed = probe.changedPackages(state.sequence)
-        // A batch can include broadcasts that Android hasn't delivered yet. Keep the
-        // cursor behind those packages so a restart can still recover them.
-        val handledBefore = if (changed != null && packageName in changed.packageNames) {
-            state.handledBefore + (packageName to changed.nextSequence)
-        } else {
-            state.handledBefore
+        val pending = when {
+            action == null -> state.pending
+            discovery == null -> state.pending + report(action, facts, seenAt, timeExact = true)
+            // A startup scan can see a change before its broadcast runs. Upgrade it
+            // in place if the Worker hasn't been offered that change ID yet.
+            discovery.body != offered && discovery.body in state.pending -> {
+                val id = JsonParser.parseString(discovery.body).asJsonObject["changeId"].asString
+                val exact = report(action, facts, seenAt, timeExact = true, changeId = id)
+                state.pending.map { if (it == discovery.body) exact else it }
+            }
+            else -> state.pending
         }
-        val completed = changed?.takeIf { batch ->
-            val newer = mutableMapOf<Int, Set<String>>()
-            batch.packageNames.all { name ->
-                val before = handledBefore[name] ?: return@all false
-                before == batch.nextSequence || name !in newer.getOrPut(before) {
-                    probe.changedPackages(before)?.packageNames.orEmpty()
-                }
+        val next = state.copy(apps = apps, pending = pending)
+        save(if (discovery == null) withBroadcastObserved(next, packageName) else next)
+        if (action != null) recovered = recovered - packageName
+    }
+
+    private fun withBroadcastObserved(next: State, packageName: String): State {
+        val changed = probe.changedPackages(state.sequence)
+        if (changed == null || packageName !in changed.packageNames) return next
+        val count = state.observed.getOrDefault(packageName, 0) + 1
+        val observed = state.observed + (packageName to count)
+        val span = changed.nextSequence - state.sequence
+        // Android collapses multiple changes to the same name. If there are fewer
+        // names than changes, the extra changes may belong to this same package.
+        val coveredThrough = if (count > span - changed.packageNames.size) changed.nextSequence
+            else state.sequence + count
+        val handledBefore = state.handledBefore +
+            (packageName to maxOf(state.handledBefore[packageName] ?: coveredThrough, coveredThrough))
+        val newer = mutableMapOf<Int, Set<String>>()
+        val accountedFor = changed.packageNames.all { it in observed } && observed.values.sum() == span
+        val complete = accountedFor || changed.packageNames.all { name ->
+            val before = handledBefore[name] ?: return@all false
+            before >= changed.nextSequence || name !in newer.getOrPut(before) {
+                probe.changedPackages(before)?.packageNames.orEmpty()
             }
         }
-        save(state.copy(
-            apps = apps,
-            sequence = completed?.nextSequence ?: state.sequence,
-            handledBefore = if (completed != null) emptyMap() else handledBefore,
-            pending = if (body == null) state.pending else state.pending + body,
-        ))
+        return if (complete) next.copy(sequence = changed.nextSequence, handledBefore = emptyMap(), observed = emptyMap())
+        else next.copy(handledBefore = handledBefore, observed = observed)
     }
 
     @Synchronized
     fun nextRequest(phone: PhoneEnrollment): WireRequest? = state.pending.firstOrNull()?.let { body ->
         WireRequest.signed("/v1/app-change", body, probe.now().epochSecond, phone.signingKey, phone.phoneId)
+            .also { offered = body }
     }
 
     @Synchronized
     fun accept(request: WireRequest) {
         if (state.pending.firstOrNull() == request.body) {
             save(state.copy(pending = state.pending.drop(1)))
+            offered = null
         }
     }
 
-    private fun report(action: String, facts: AppFacts, seenAt: Instant, timeExact: Boolean): String =
+    private fun report(
+        action: String, facts: AppFacts, seenAt: Instant, timeExact: Boolean, changeId: String = newChangeId(),
+    ): String =
         JsonObject().apply {
             addProperty("kind", "app-change")
-            addProperty("changeId", newChangeId())
+            addProperty("changeId", changeId)
             addProperty("action", action)
             add("app", JsonObject().apply {
                 addProperty("packageName", facts.packageName)
@@ -150,5 +180,8 @@ class AppChanges(
         val apps: Map<String, AppFacts> = emptyMap(),
         val handledBefore: Map<String, Int> = emptyMap(),
         val pending: List<String> = emptyList(),
+        val observed: Map<String, Int> = emptyMap(),
     )
+
+    private data class Recovery(val action: String, val facts: AppFacts, val body: String)
 }

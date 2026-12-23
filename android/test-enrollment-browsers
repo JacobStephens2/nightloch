@@ -60,6 +60,7 @@ for browser in "${fixtures[@]}"; do
     package="com.example.nightlochtest.$browser"
     restriction=''
     case "$browser" in
+        lookout) restriction='android:host="*"' ;;
         site) restriction='android:host="example.invalid"' ;;
         exacturi) restriction='android:ssp="//example.invalid/"' ;;
     esac

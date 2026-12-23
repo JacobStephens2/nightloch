@@ -10,6 +10,7 @@ import android.os.HandlerThread
 import android.util.Log
 import com.nightloch.core.PhoneEnrollment
 import java.util.concurrent.Executor
+import java.util.concurrent.RejectedExecutionException
 
 internal class AppChangeReporter(
     private val app: NightlochApplication,
@@ -47,20 +48,24 @@ internal class AppChangeReporter(
             addDataScheme("package")
         }
         handler.post {
+            // Dispatch broadcasts on this same handler, after the initial scan.
+            if (Build.VERSION.SDK_INT >= 33) {
+                app.registerReceiver(receiver, filter, null, handler, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                app.registerReceiver(receiver, filter, null, handler)
+            }
             runCatching { app.appChanges.reconcile() }
                 .onSuccess { scheduleDelivery() }
                 .onFailure { Log.e(TAG, "Could not reconcile the installed apps", it) }
         }
-        if (Build.VERSION.SDK_INT >= 33) {
-            app.registerReceiver(receiver, filter, null, handler, Context.RECEIVER_NOT_EXPORTED)
-        } else {
-            app.registerReceiver(receiver, filter, null, handler)
-        }
     }
 
     fun stop() {
-        app.unregisterReceiver(receiver)
-        thread.quitSafely()
+        handler.post {
+            app.unregisterReceiver(receiver)
+            handler.removeCallbacksAndMessages(null)
+            thread.quitSafely()
+        }
     }
 
     private fun scheduleDelivery(delay: Long = 0) {
@@ -74,14 +79,19 @@ internal class AppChangeReporter(
             return
         } ?: return
         sending = true
-        network.execute {
-            val accepted = runCatching { app.worker.reportAppChange(request) }.getOrDefault(false)
-            handler.post {
-                sending = false
-                val saved = accepted && runCatching { app.appChanges.accept(request) }
-                    .onFailure { Log.e(TAG, "Could not save the App Change receipt", it) }.isSuccess
-                scheduleDelivery(if (saved) 0 else RETRY_DELAY_MILLIS)
+        try {
+            network.execute {
+                val accepted = runCatching { app.worker.submitReport(request) }.getOrDefault(false)
+                handler.post {
+                    sending = false
+                    val saved = accepted && runCatching { app.appChanges.accept(request) }
+                        .onFailure { Log.e(TAG, "Could not save the App Change receipt", it) }.isSuccess
+                    scheduleDelivery(if (saved) 0 else RETRY_DELAY_MILLIS)
+                }
             }
+        } catch (_: RejectedExecutionException) {
+            // The service is stopping. The unsent report stays in the journal.
+            sending = false
         }
     }
 

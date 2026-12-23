@@ -146,6 +146,48 @@ class AppChangesTest {
     }
 
     @Test
+    fun startupRecoveryAndTheBroadcastReportOneInstall() {
+        AppChanges(probe, file).baselineForEnrollment()
+        val restarted = AppChanges(probe, file)
+        probe.install(notes.copy(opensWebLinks = true))
+        restarted.reconcile()
+        restarted.record(notes.packageName, added = true, replacing = false, archival = false)
+
+        restarted.accept(checkNotNull(restarted.nextRequest(phone)))
+        assertNull("One install should produce one App Change", restarted.nextRequest(phone))
+    }
+
+    @Test
+    fun startupSnapshotAndLiveBroadcastReportOneInstall() {
+        AppChanges(probe, file).baselineForEnrollment()
+        val restarted = AppChanges(probe, file)
+        probe.install(notes)
+        restarted.reconcile()
+        restarted.record(notes.packageName, added = true, replacing = false, archival = false)
+
+        restarted.accept(restarted.nextRequest(phone)!!)
+        assertNull(restarted.nextRequest(phone))
+    }
+
+    @Test
+    fun olderRemovalDoesNotConsumeLaterTransientChangeForTheSamePackage() {
+        probe.install(notes)
+        val changes = AppChanges(probe, file)
+        changes.baselineForEnrollment()
+        probe.remove(notes.packageName)
+        probe.install(notes)
+        probe.remove(notes.packageName)
+        changes.record(notes.packageName, added = false, replacing = false, archival = false)
+        changes.accept(changes.nextRequest(phone)!!)
+
+        val restarted = AppChanges(probe, file)
+        restarted.reconcile()
+        val body = JsonParser.parseString(checkNotNull(restarted.nextRequest(phone)).body).asJsonObject
+        assertEquals(notes.packageName, body.getAsJsonObject("app")["packageName"].asString)
+        assertFalse(body["timeExact"].asBoolean)
+    }
+
+    @Test
     fun onlyAnUnrestrictedWebLinkHandlerCanOpenAnySite() {
         val browser = WebLinkHandler(exported = true, requiresPermission = false, restrictsUri = false)
         assertTrue(browser.opensAnyWebLink)

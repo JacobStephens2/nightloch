@@ -22,25 +22,22 @@ import java.time.Instant
 internal class AndroidPhoneProbe(private val context: Context) : PhoneProbe {
     private val packages = context.packageManager
 
-    override fun existingApps(): List<ExistingApp> {
-        val browsers = browsers()
-        return packages.getInstalledPackages(PackageManager.GET_SIGNING_CERTIFICATES).mapNotNull { info ->
+    override fun existingApps(): List<ExistingApp> =
+        packages.getInstalledPackages(PackageManager.GET_SIGNING_CERTIFICATES).mapNotNull { info ->
             val app = info.applicationInfo ?: return@mapNotNull null
-            ExistingApp(facts(info, info.packageName in browsers), app.enabled)
+            ExistingApp(facts(info), app.enabled)
         }
-    }
 
     override fun appFacts(packageName: String): AppFacts? = try {
-        val info = packages.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES)
-        facts(info, packageName in browsers(packageName))
+        facts(packages.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES))
     } catch (_: PackageManager.NameNotFoundException) {
         null
     }
 
-    private fun facts(info: PackageInfo, opensWebLinks: Boolean) = AppFacts(
+    private fun facts(info: PackageInfo) = AppFacts(
         packageName = info.packageName,
         displayName = info.applicationInfo?.loadLabel(packages)?.toString(),
-        opensWebLinks = opensWebLinks,
+        opensWebLinks = opensWebLinks(info.packageName),
         installSource = installSource(info.packageName),
         signingCertificateFingerprint = info.signingInfo?.apkContentsSigners?.singleOrNull()?.let { certificate ->
             MessageDigest.getInstance("SHA-256").digest(certificate.toByteArray()).joinToString("") { "%02x".format(it) }
@@ -60,25 +57,31 @@ internal class AndroidPhoneProbe(private val context: Context) : PhoneProbe {
         }
     }
 
-    private fun browsers(packageName: String? = null): Set<String> {
-        // Include other browsers even when Android has a default handler for web links.
+    private fun opensWebLinks(packageName: String): Boolean {
+        // Package-scoped resolution includes handlers Android omits from its
+        // unscoped results after choosing a default browser or App Link handler.
         val flags = PackageManager.MATCH_ALL or PackageManager.MATCH_DISABLED_COMPONENTS or
             PackageManager.MATCH_DEFAULT_ONLY or PackageManager.GET_RESOLVED_FILTER
-        return listOf("http", "https").flatMap { scheme ->
+        return listOf("http", "https").any { scheme ->
             val link = Intent(Intent.ACTION_VIEW, Uri.parse("$scheme://example.invalid/"))
                 .addCategory(Intent.CATEGORY_BROWSABLE)
                 .setPackage(packageName)
-            packages.queryIntentActivities(link, flags).mapNotNull { match ->
-                val filter = match.filter ?: return@mapNotNull null
-                val handler = WebLinkHandler(
+            packages.queryIntentActivities(link, flags).any handler@{ match ->
+                val filter = match.filter ?: return@handler false
+                val hasAuthorities = filter.countDataAuthorities() > 0
+                val anyHost = (0 until filter.countDataAuthorities()).any { index ->
+                    val authority = filter.getDataAuthority(index)
+                    authority.host == "*" && authority.port == -1
+                }
+                val restrictsAuthority = hasAuthorities && (!anyHost || filter.countDataPaths() > 0)
+                WebLinkHandler(
                     exported = match.activityInfo.exported,
                     requiresPermission = match.activityInfo.permission != null,
-                    restrictsUri = filter.countDataAuthorities() > 0 || filter.countDataSchemeSpecificParts() > 0 ||
+                    restrictsUri = restrictsAuthority || filter.countDataSchemeSpecificParts() > 0 ||
                         (Build.VERSION.SDK_INT >= 35 && filter.countUriRelativeFilterGroups() > 0),
-                )
-                match.activityInfo.packageName.takeIf { handler.opensAnyWebLink }
+                ).opensAnyWebLink
             }
-        }.toSet()
+        }
     }
 
     override fun changedPackages(since: Int): PackageChanges? =
