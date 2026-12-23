@@ -273,7 +273,7 @@ function renderEpisodes(episodes: EpisodeRow[], macLabel: MacLabel | undefined, 
 </tr>`
     )
     .join("");
-  return `<table class="episode-table"><tr><th>When</th><th>What</th><th>App / check</th>${macLabel ? "<th>Device</th>" : ""}<th>Delivery</th>${lastCell ? "<th>Conversation</th>" : ""}</tr>${rows}</table>`;
+  return `<div class="episode-table" role="region" aria-label="Episodes" tabindex="0"><table><tr><th>When</th><th>What</th><th>App / check</th>${macLabel ? "<th>Device</th>" : ""}<th>Delivery</th>${lastCell ? "<th>Conversation</th>" : ""}</tr>${rows}</table></div>`;
 }
 
 function renderFalseAlarms(episodes: EpisodeRow[], macLabel: MacLabel | undefined, nowSec: number): string {
