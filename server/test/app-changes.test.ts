@@ -226,3 +226,89 @@ it("physically deletes only the departing Account's App Changes when its Departu
   const { results } = await env.DB.prepare("SELECT account_id, change_id FROM app_changes").all();
   expect(results).toEqual([{ account_id: 1, change_id: install.changeId }]);
 });
+
+it("does not mark a promptly sent App Change late when the Phone clock is slow", async () => {
+  const { dashboard, request, signIn } = setup();
+  const partner = await signIn(PARTNER);
+  const phoneNow = NOW - 120;
+  const body = JSON.stringify({ ...install, seenAt: new Date(phoneNow * 1000).toISOString() });
+
+  const response = await request("/v1/app-change", {
+    method: "POST",
+    body,
+    headers: {
+      "X-Nightloch-Mac-Id": PHONE_ID,
+      "X-Nightloch-Timestamp": String(phoneNow),
+      "X-Nightloch-Signature": await signPayload(PHONE_KEY, phoneNow, body, PHONE_ID),
+    },
+  });
+
+  expect(response.status).toBe(200);
+  const changes = appChanges(await (await dashboard(partner)).text());
+  expect(changes).toContain("Paper Notes");
+  expect(changes).not.toContain("Reported late");
+});
+
+it("shows the precise event order of an install and removal in the same second", async () => {
+  const { checkIn, dashboard, signIn } = setup();
+  const partner = await signIn(PARTNER);
+  const installedAt = "2026-12-15T15:09:59.100Z";
+  const removedAt = "2026-12-15T15:09:59.900Z";
+
+  expect((await checkIn({ ...install, changeId: "a-install", seenAt: installedAt })).status).toBe(200);
+  expect((await checkIn({ ...removal, changeId: "z-remove", seenAt: removedAt })).status).toBe(200);
+
+  const changes = appChanges(await (await dashboard(partner)).text());
+  expect(Array.from(changes.matchAll(/datetime="([^"]+)"/g), (match) => match[1]))
+    .toEqual([removedAt, installedAt]);
+  expect(changes.indexOf("Removed")).toBeLessThan(changes.indexOf("Installed"));
+});
+
+it("requires app details for a live exact-time install", async () => {
+  const { checkIn } = setup();
+  const incomplete = {
+    ...install,
+    seenAt: new Date(NOW * 1000).toISOString(),
+    app: { packageName: install.app.packageName },
+  };
+
+  expect((await checkIn(incomplete)).status).toBe(400);
+});
+
+it("rejects a Phone App Change with an impossible calendar date", async () => {
+  const { checkIn, dashboard, signIn } = setup();
+  const partner = await signIn(PARTNER);
+  const response = await checkIn({ ...install, seenAt: "2026-11-31T15:00:00Z" });
+  expect(response.status).toBe(400);
+  expect(appChanges(await (await dashboard(partner)).text())).not.toContain("Paper Notes");
+});
+
+it("discloses which apps Partners see before a Monitored User enrolls a Phone", async () => {
+  const { post, signIn } = setup();
+  const monitoredUser = await signIn(OWNER);
+  const response = await post(DASHBOARD + "/enrollment-code", {}, monitoredUser);
+  expect(response.status).toBe(200);
+  expect(await response.text()).toMatch(
+    /App Changes[\s\S]*health, banking, and dating apps[\s\S]*<pre>/,
+  );
+});
+
+it("accepts an App Change with additional trailing zeros in its ISO timestamp", async () => {
+  const { checkIn, dashboard, signIn } = setup();
+  const partner = await signIn(PARTNER);
+  const result = await checkIn({ ...install, seenAt: "2026-12-15T15:09:59.123000Z" });
+
+  expect(result.status).toBe(200);
+  expect(appChanges(await (await dashboard(partner)).text()))
+    .toContain('datetime="2026-12-15T15:09:59.123Z"');
+});
+
+it("records an App Change with a valid sub-millisecond observation timestamp", async () => {
+  const { checkIn, dashboard, signIn } = setup();
+  const partner = await signIn(PARTNER);
+
+  const response = await checkIn({ ...install, seenAt: "2026-12-15T15:09:59.123456Z" });
+
+  expect(response.status).toBe(200);
+  expect(appChanges(await (await dashboard(partner)).text())).toContain("Paper Notes");
+});

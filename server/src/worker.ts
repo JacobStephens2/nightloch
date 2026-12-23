@@ -176,7 +176,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       }
       if (url.pathname === "/v1/app-change") {
         if (auth.kind !== "phone") return jsonResponse({ error: "Only Phones can send App Changes" }, 403);
-        return await recordAppChange(env.DB, auth.mac_id, auth.account_id, body, nowSec)
+        return await recordAppChange(env.DB, auth.mac_id, auth.account_id, body, nowSec, auth.signedAtSec)
           ? jsonResponse({ ok: true })
           : jsonResponse({ error: "Invalid App Change payload" }, 400);
       }
