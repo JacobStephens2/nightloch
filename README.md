@@ -12,7 +12,7 @@ Filters and screen-capture accountability apps such as EverAccountable work well
 - Nightloch itself going quiet, with sleep, shutdown and lost Wi-Fi told apart from being stopped
 - Nightloch being uninstalled, or its server settings changing
 
-It never captures what's on the screen. Partners get event facts only: what, when, and which app.
+It never saves or sends a picture of the screen. Partners get event facts only: what, when, and which app.
 
 ## How it works
 
