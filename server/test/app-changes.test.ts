@@ -1,5 +1,6 @@
 import { applyD1Migrations, env } from "cloudflare:test";
 import { beforeAll, beforeEach, expect, it } from "vitest";
+import inferredInstall from "../../contracts/app-change-inferred-install.json";
 import install from "../../contracts/app-change-install.json";
 import packageOnlyRemoval from "../../contracts/app-change-remove-package-only.json";
 import removal from "../../contracts/app-change-remove.json";
@@ -97,6 +98,53 @@ function watchedRows(page: string): string[] {
   return [...page.matchAll(/<tr>[\s\S]*?<\/tr>/g)].map(([row]) => row)
     .filter((row) => row.includes("Watched App installed"));
 }
+
+it("emails once for an inferred install of a named Watched App and shows an already finished Episode", async () => {
+  const { advance, checkIn, dashboard, scheduled, sent, signIn } = setup();
+  const partner = await signIn(PARTNER);
+  const app = { packageName: "org.torproject.torbrowser" };
+  const change = { ...inferredInstall, app, seenAt: "2026-12-15T15:10:00Z" };
+  const deliveries = await Promise.all([checkIn(change), checkIn(change)]);
+  expect(deliveries.map((response) => response.status)).toEqual([200, 200]);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toMatchObject({ to: [PARTNER], cc: [OWNER] });
+  expect(sent[0].text).toContain(app.packageName);
+  expect(sent[0].text).toMatch(/inferred[\s\S]*installed and removed while Nightloch wasn't running[\s\S]*exact install time is unknown/i);
+
+  const page = await (await dashboard(partner)).text();
+  const rows = watchedRows(page);
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toContain("Install inferred");
+  expect(rows[0]).toContain("Exact time unknown");
+  expect(rows[0]).toContain("Installed and removed while Nightloch wasn't running");
+  expect(rows[0]).toContain("We talked about this");
+  expect(rows[0]).not.toContain("Still installed");
+  expect(appChanges(page)).toContain("Install inferred");
+
+  advance(Date.parse("2026-12-21T01:00:00Z") / 1000 - NOW);
+  await scheduled();
+  const report = sent.find(({ subject }) => subject.startsWith("Weekly Accountability Report"));
+  const line = report?.text.split("\n").find((entry) => entry.includes(app.packageName));
+  expect(line).toMatch(/inferred[\s\S]*exact install time is unknown/i);
+  expect(line).not.toContain("in-week");
+});
+
+it("records other inferred installs by name without an Alert and accepts legacy removals", async () => {
+  const { checkIn, dashboard, sent, signIn } = setup();
+  const partner = await signIn(PARTNER);
+  const legacy = { ...packageOnlyRemoval, changeId: "legacy-removal", app: { packageName: "org.torproject.torbrowser" } };
+  expect((await checkIn(legacy)).status).toBe(200);
+  expect((await checkIn(inferredInstall)).status).toBe(200);
+  expect((await checkIn({
+    ...inferredInstall, changeId: "invalid-facts", app: { packageName: "example.browser", opensWebLinks: true },
+  })).status).toBe(400);
+  expect(sent).toHaveLength(0);
+
+  const page = await (await dashboard(partner)).text();
+  expect(appChanges(page)).toMatch(/com\.example\.weather[\s\S]*Install inferred/);
+  expect(appChanges(page)).toMatch(/org\.torproject\.torbrowser[\s\S]*Removed/);
+  expect(watchedRows(page)).toHaveLength(0);
+});
 
 it("covers App Changes between consecutive Sunday reports across the fall clock change", async () => {
   const { advance, checkIn, scheduled, sent } = setup();

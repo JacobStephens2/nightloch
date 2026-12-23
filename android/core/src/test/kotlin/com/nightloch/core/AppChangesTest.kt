@@ -93,14 +93,16 @@ class AppChangesTest {
     fun transientAppWhileStoppedIsReportedByPackageNameWithNoExactTime() {
         AppChanges(probe, file).reconcile()
         val weather = AppFacts("com.example.weather", "Weather", false)
-        probe.install(weather)
-        probe.remove(weather.packageName)
+        repeat(2) {
+            probe.install(weather)
+            probe.remove(weather.packageName)
+        }
         probe.time = Instant.parse("2026-12-15T15:05:00Z")
         val restarted = AppChanges(probe, file, changeIds("f1e859ef-b642-4fa4-b93a-f9df3e03a233"))
         restarted.reconcile()
-        val removal = restarted.nextRequest(phone)!!
-        assertContract("app-change-remove-package-only", removal)
-        restarted.accept(removal)
+        val inferred = restarted.nextRequest(phone)!!
+        assertContract("app-change-inferred-install", inferred)
+        restarted.accept(inferred)
         assertNull(AppChanges(probe, file).run { reconcile(); nextRequest(phone) })
     }
 
@@ -123,7 +125,62 @@ class AppChangesTest {
         restarted.accept(removal)
         val transient = JsonParser.parseString(restarted.nextRequest(phone)!!.body).asJsonObject
         assertEquals(weather.packageName, transient.getAsJsonObject("app")["packageName"].asString)
+        assertEquals("install", transient["action"].asString)
         assertFalse(transient["timeExact"].asBoolean)
+        assertTrue(transient["inferred"].asBoolean)
+    }
+
+    @Test
+    fun removalBetweenCursorAndSnapshotIsNotInferredAfterRestart() {
+        probe.install(notes)
+        AppChanges(probe, file).baselineForEnrollment()
+        probe.beforeAppList = { probe.remove(notes.packageName) }
+        val changes = AppChanges(probe, file)
+        changes.reconcile()
+        val removal = checkNotNull(changes.nextRequest(phone))
+        val body = JsonParser.parseString(removal.body).asJsonObject
+        assertEquals("remove", body["action"].asString)
+        assertEquals("Paper Notes", body.getAsJsonObject("app")["displayName"].asString)
+        changes.accept(removal)
+
+        assertNull(AppChanges(probe, file).run { reconcile(); nextRequest(phone) })
+    }
+
+    @Test
+    fun removalDuringEnrollmentIsNotInferredOnFirstRun() {
+        probe.install(notes)
+        probe.beforeAppList = { probe.remove(notes.packageName) }
+        val baseline = AppChanges(probe, file).baselineForEnrollment()
+        assertTrue(baseline.isEmpty())
+
+        assertNull(AppChanges(probe, file).run { reconcile(); nextRequest(phone) })
+    }
+
+    @Test
+    fun reportedLiveRemovalIsNotInferredEvenWhenOtherNamesKeepTheCursorBehind() {
+        probe.install(notes)
+        val changes = AppChanges(probe, file)
+        changes.baselineForEnrollment()
+        val weather = AppFacts("com.example.weather")
+        probe.install(weather)
+        probe.remove(weather.packageName)
+        probe.remove(notes.packageName)
+        changes.record(notes.packageName, added = false, replacing = false, archival = false)
+        changes.accept(checkNotNull(changes.nextRequest(phone)))
+
+        val restarted = AppChanges(probe, file)
+        restarted.reconcile()
+        val bodies = buildList {
+            while (true) {
+                val request = restarted.nextRequest(phone) ?: break
+                add(JsonParser.parseString(request.body).asJsonObject)
+                restarted.accept(request)
+            }
+        }
+        assertEquals(
+            listOf(weather.packageName),
+            bodies.filter { it["inferred"]?.asBoolean == true }.map { it.getAsJsonObject("app")["packageName"].asString },
+        )
     }
 
     @Test
@@ -140,9 +197,10 @@ class AppChangesTest {
         val restarted = AppChanges(probe, file)
         restarted.reconcile()
         val recovered = JsonParser.parseString(restarted.nextRequest(phone)!!.body).asJsonObject
-        assertEquals("remove", recovered["action"].asString)
+        assertEquals("install", recovered["action"].asString)
         assertEquals(weather.packageName, recovered.getAsJsonObject("app")["packageName"].asString)
         assertFalse(recovered["timeExact"].asBoolean)
+        assertTrue(recovered["inferred"].asBoolean)
     }
 
     @Test
@@ -185,6 +243,8 @@ class AppChangesTest {
         val body = JsonParser.parseString(checkNotNull(restarted.nextRequest(phone)).body).asJsonObject
         assertEquals(notes.packageName, body.getAsJsonObject("app")["packageName"].asString)
         assertFalse(body["timeExact"].asBoolean)
+        assertEquals("remove", body["action"].asString)
+        assertNull(body["inferred"])
     }
 
     @Test
@@ -269,6 +329,7 @@ class AppChangesTest {
 
 private class AppChangeProbe : PhoneProbe {
     var time = Instant.parse("2026-12-15T15:00:00Z")
+    var beforeAppList: (() -> Unit)? = null
     private var boot = 5
     private val apps = mutableMapOf<String, AppFacts>()
     private val history = mutableListOf<String>()
@@ -288,7 +349,12 @@ private class AppChangeProbe : PhoneProbe {
         history.clear()
     }
 
-    override fun existingApps() = apps.values.map { ExistingApp(it, enabled = true) }
+    override fun existingApps(): List<ExistingApp> {
+        val change = beforeAppList
+        beforeAppList = null
+        change?.invoke()
+        return apps.values.map { ExistingApp(it, enabled = true) }
+    }
     override fun appFacts(packageName: String) = apps[packageName]
     override fun now() = time
     override fun bootCount() = boot

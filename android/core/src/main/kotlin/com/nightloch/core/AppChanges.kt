@@ -27,7 +27,9 @@ class AppChanges(
         val boot = probe.bootCount()
         val sequence = probe.changedPackages(0)?.nextSequence ?: 0
         val apps = probe.existingApps()
-        save(State(boot, sequence, apps.associateBy({ it.facts.packageName }, { it.facts })))
+        // A name changed during enrollment may be an app that was there before enrollment.
+        val baseline = probe.changedPackages(sequence)?.nextSequence ?: sequence
+        save(State(boot, baseline, apps.associateBy({ it.facts.packageName }, { it.facts })))
         return apps
     }
 
@@ -37,12 +39,15 @@ class AppChanges(
         val sameBoot = state.boot == boot
         val sequence = if (sameBoot) state.sequence else 0
         val changed = probe.changedPackages(sequence)
+        val nextSequence = changed?.nextSequence ?: sequence
         val installed = probe.existingApps().associateBy({ it.facts.packageName }, { it.facts })
+        val duringScan = probe.changedPackages(nextSequence)
         val seenAt = probe.now()
         val discoveries = buildMap {
             if (state.boot == null) return@buildMap
-            fun discover(action: String, facts: AppFacts, transient: Boolean = false) {
-                put(facts.packageName, Recovery(action, facts, report(action, facts, seenAt, timeExact = false), transient))
+            fun discover(action: String, facts: AppFacts, packageOnly: Boolean = false) {
+                val body = report(action, facts, seenAt, timeExact = false, inferred = packageOnly && action == "install")
+                put(facts.packageName, Recovery(action, facts, body, packageOnly))
             }
             for ((name, facts) in installed) {
                 if (name !in state.apps) discover("install", facts)
@@ -54,12 +59,23 @@ class AppChanges(
                 if (name in installed || name in state.apps) continue
                 val handledBefore = state.handledBefore[name].takeIf { sameBoot }
                 if (handledBefore != null && name !in probe.changedPackages(handledBefore)?.packageNames.orEmpty()) continue
-                // Android only retained the name. Absence now is the evidence for a removal.
-                discover("remove", AppFacts(name), transient = true)
+                val broadcastThrough = state.broadcastThrough[name].takeIf { sameBoot }
+                // A cursor may straddle a broadcast for this package. Infer only from a
+                // change after the cursor read at that broadcast, on the same boot.
+                val mayRepeatBroadcast = if (broadcastThrough != null) {
+                    name !in probe.changedPackages(broadcastThrough)?.packageNames.orEmpty()
+                } else sameBoot && name in state.observed
+                discover(if (mayRepeatBroadcast) "remove" else "install", AppFacts(name), packageOnly = true)
             }
         }
+        // A removal discovered by the app list may be newer than the first cursor.
+        // Keep that name covered through the second cursor without consuming other changes.
+        val scanRemovals = duringScan?.let { gap ->
+            gap.packageNames.filter { it in state.apps && it !in installed }.associateWith { gap.nextSequence }
+        }.orEmpty()
         save(State(
-            boot, changed?.nextSequence ?: sequence, installed,
+            boot, if (state.boot == null) duringScan?.nextSequence ?: nextSequence else nextSequence, installed,
+            handledBefore = scanRemovals,
             pending = state.pending + discoveries.values.map { it.body },
         ))
         recovered = discoveries
@@ -71,24 +87,27 @@ class AppChanges(
         val seenAt = probe.now()
         val previous = state.apps[packageName]
         val current = if (added) probe.appFacts(packageName) else null
+        val recovery = recovered[packageName]
         val action = when {
             // An archived placeholder registered without an APK isn't a restored app.
             added && archival && current == null -> null
             added && (!replacing || previous == null) -> "install"
-            !added && (!archival || previous != null || recovered[packageName]?.action == "remove") -> "remove"
+            !added && (!archival || previous != null || recovery?.action == "remove" || recovery?.inferredInstall == true) -> "remove"
             else -> null
         }
-        val recovery = recovered[packageName]
-        val discovery = recovery?.takeIf { it.action == action }
-        val removalAfterInstall = recovery?.takeIf { it.transient && action == "install" && current == null }
+        val discovery = recovery?.takeIf { it.action == action && (!it.inferredInstall || current == null) }
+        val matchedInferredRemoval = recovery?.inferredInstall == true && action == "remove"
+        val removalAfterInstall = recovery?.takeIf { it.packageOnly && it.action == "remove" && action == "install" && current == null }
+        val canUpgrade = discovery != null && discovery.body != offered && discovery.body in state.pending
+        val keepInferred = discovery?.inferredInstall == true && !canUpgrade
         val facts = current ?: previous ?: discovery?.facts ?: AppFacts(packageName)
         val apps = when {
             !added -> state.apps - packageName
-            current != null || action != null -> state.apps + (packageName to facts)
+            current != null || (action != null && !keepInferred) -> state.apps + (packageName to facts)
             else -> state.apps
         }
         val pending = when {
-            action == null -> state.pending
+            action == null || matchedInferredRemoval -> state.pending
             discovery == null -> {
                 val live = report(action, facts, seenAt, timeExact = true)
                 val removal = removalAfterInstall?.body
@@ -102,7 +121,7 @@ class AppChanges(
             }
             // A startup scan can see a change before its broadcast runs. Upgrade it
             // in place if the Worker hasn't been offered that change ID yet.
-            discovery.body != offered && discovery.body in state.pending -> {
+            canUpgrade -> {
                 val id = JsonParser.parseString(discovery.body).asJsonObject["changeId"].asString
                 val exact = report(action, facts, seenAt, timeExact = true, changeId = id)
                 state.pending.map { if (it == discovery.body) exact else it }
@@ -110,8 +129,8 @@ class AppChanges(
             else -> state.pending
         }
         val next = state.copy(apps = apps, pending = pending)
-        save(if (discovery == null) withBroadcastObserved(next, packageName) else next)
-        if (action != null && removalAfterInstall == null) recovered = recovered - packageName
+        save(if (discovery == null && !matchedInferredRemoval) withBroadcastObserved(next, packageName) else next)
+        if (action != null && removalAfterInstall == null && !keepInferred) recovered = recovered - packageName
     }
 
     private fun withBroadcastObserved(next: State, packageName: String): State {
@@ -134,8 +153,12 @@ class AppChanges(
                 probe.changedPackages(before)?.packageNames.orEmpty()
             }
         }
-        return if (complete) next.copy(sequence = changed.nextSequence, handledBefore = emptyMap(), observed = emptyMap())
-        else next.copy(handledBefore = handledBefore, observed = observed)
+        return if (complete) next.copy(
+            sequence = changed.nextSequence, handledBefore = emptyMap(), observed = emptyMap(), broadcastThrough = emptyMap(),
+        ) else next.copy(
+            handledBefore = handledBefore, observed = observed,
+            broadcastThrough = state.broadcastThrough + (packageName to changed.nextSequence),
+        )
     }
 
     @Synchronized
@@ -175,6 +198,7 @@ class AppChanges(
 
     private fun report(
         action: String, facts: AppFacts, seenAt: Instant, timeExact: Boolean, changeId: String = newChangeId(),
+        inferred: Boolean = false,
     ): String =
         JsonObject().apply {
             addProperty("kind", "app-change")
@@ -191,6 +215,7 @@ class AppChanges(
             })
             addProperty("seenAt", seenAt.toString())
             addProperty("timeExact", timeExact)
+            if (inferred) addProperty("inferred", true)
         }.toString()
 
     private fun save(next: State) {
@@ -205,9 +230,12 @@ class AppChanges(
         val handledBefore: Map<String, Int> = emptyMap(),
         val pending: List<String> = emptyList(),
         val observed: Map<String, Int> = emptyMap(),
+        val broadcastThrough: Map<String, Int> = emptyMap(),
     )
 
-    private data class Recovery(val action: String, val facts: AppFacts, val body: String, val transient: Boolean)
+    private data class Recovery(val action: String, val facts: AppFacts, val body: String, val packageOnly: Boolean) {
+        val inferredInstall get() = packageOnly && action == "install"
+    }
 
     private companion object {
         const val MAX_FUTURE_SKEW_SECONDS = 300L

@@ -17,6 +17,7 @@ import { latestReleaseVersions, ReleaseVersions } from "./releases";
 import { Coverage, coverageBetween, formatDurationMinutes } from "./report";
 import { formatAppChangeTime, formatEastern } from "./time";
 import { DEVICE_ADMIN_DISABLED, Env, EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, HeartbeatMonitors, MonitorSnapshot, WATCHED_APP_INSTALL } from "./types";
+import { INFERRED_INSTALL_DETAIL } from "./watchedApps";
 
 const EPISODE_WINDOW_DAYS = 14;
 const COVERAGE_WINDOW_DAYS = 7;
@@ -55,6 +56,7 @@ interface EpisodeRow {
   talked_by: string | null;
   app_change_id: string | null;
   app_install_time_exact: number | null;
+  app_install_inferred: number | null;
   app_removed_at_ms: number | null;
   app_removal_time_exact: number | null;
 }
@@ -144,14 +146,15 @@ async function renderAppChanges(
     .map((device) => [device.mac_id, device.mac_label]));
   const items = changes.map((change) => {
     const phone = phoneLabels.get(change.phone_id) ?? `${change.phone_name} (${change.phone_id}, Departed)`;
-    const action = change.action === "install" ? "Installed" : "Removed";
+    const action = change.inferred_install ? "Install inferred" : change.action === "install" ? "Installed" : "Removed";
     const when = renderEasternTime(change.seen_at_ms, formatAppChangeTime(change.seen_at_ms, Boolean(change.time_exact)));
     const timing = change.time_exact ? when : `Found ${when} · Exact time unknown`;
+    const detail = change.inferred_install ? `${INFERRED_INSTALL_DETAIL} · ` : "";
     const late = change.reported_late ? " · Reported late" : "";
     const app = change.display_name ?? change.package_name;
     const packageLabel = change.display_name ? ` · <bdi>${escapeHtml(change.package_name)}</bdi>` : "";
     return `<li><strong><bdi>${escapeHtml(app)}</bdi></strong> · ${action}${packageLabel}
-      <br><span class="muted">${timing}${late} · Phone: <bdi>${escapeHtml(phone)}</bdi> · Install source: <bdi>${escapeHtml(change.install_source ?? "Unknown")}</bdi></span></li>`;
+      <br><span class="muted">${detail}${timing}${late} · Phone: <bdi>${escapeHtml(phone)}</bdi> · Install source: <bdi>${escapeHtml(change.install_source ?? "Unknown")}</bdi></span></li>`;
   }).join("\n");
   return `<section aria-labelledby="app-changes-heading">
 <h2 id="app-changes-heading">App Changes</h2>
@@ -162,7 +165,8 @@ async function renderAppChanges(
 /** "Dec 11, 11:34 AM – 12:25 PM EST (50m)", or a single time for one sighting. */
 function formatWhen(e: EpisodeRow, nowSec: number): string {
   if (e.app_install_time_exact === 0) {
-    return `Install found ${escapeHtml(formatEasternDateTime(e.started_at))}<br><span class="muted">Exact time unknown</span>`;
+    const label = e.app_install_inferred ? "Install inferred · Found" : "Install found";
+    return `${label} ${escapeHtml(formatEasternDateTime(e.started_at))}<br><span class="muted">Exact time unknown</span>`;
   }
   if (e.ended_at === null) {
     if (e.app_change_id !== null) return escapeHtml(formatEasternDateTime(e.started_at));
@@ -310,6 +314,7 @@ type EpisodeDeviceLabel = (episode: EpisodeRow) => string;
 
 function episodeDetail(e: EpisodeRow): string {
   if (e.app_change_id === null) return escapeHtml(e.detail ?? "");
+  if (e.app_install_inferred) return INFERRED_INSTALL_DETAIL;
   if (e.app_removed_at_ms === null) return "Still installed";
   const when = renderEasternTime(e.app_removed_at_ms, formatAppChangeTime(e.app_removed_at_ms, Boolean(e.app_removal_time_exact)));
   return e.app_removal_time_exact ? `Removed ${when}` : `Removal found ${when} · Exact time unknown`;
@@ -548,6 +553,7 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
             COALESCE(e.ended_at, CASE WHEN e.app_install_deadline <= ? THEN e.app_install_deadline END) AS ended_at,
             e.delivery, e.false_alarm, e.explained, e.talked_at, e.talked_by, e.app_change_id,
             install.time_exact AS app_install_time_exact,
+            install.inferred_install AS app_install_inferred,
             removal.seen_at_ms AS app_removed_at_ms, removal.time_exact AS app_removal_time_exact
      FROM episodes e LEFT JOIN app_changes install
        ON install.phone_id = e.mac_id AND install.change_id = e.app_change_id
