@@ -1,10 +1,11 @@
 import { applyD1Migrations, env } from "cloudflare:test";
 import { beforeAll, beforeEach, expect, it } from "vitest";
+import deviceAdminDisabled from "../../contracts/device-admin-disabled.json";
 import phoneEnrollment from "../../contracts/enrollment-phone.json";
 import heartbeat from "../../contracts/heartbeat.json";
 import phoneHeartbeat from "../../contracts/heartbeat-phone.json";
 import { signPayload } from "../src/hmac";
-import { EmailMessage } from "../src/types";
+import { EmailMessage, Env } from "../src/types";
 import { createWorker } from "../src/worker";
 
 const ORIGIN = "https://app.nightloch.com";
@@ -17,9 +18,11 @@ const DASHBOARD = "/accounts/2/dashboard";
 const ENROLLMENT_FORM = `${DASHBOARD}/enrollment-code`;
 const MAC_NAME = "Workshop Mac";
 const ENROLLMENT_NOTICE = "Nightloch: Mac enrollment";
+const DEVICE_ADMIN_ALERT = "Accountability check-in needed (Pocket)";
 
-function setup(deliver?: (message: EmailMessage, idempotencyKey?: string) => Promise<void>) {
+function setup(deliver?: (message: EmailMessage, idempotencyKey?: string) => Promise<void>, overrides: Partial<Env> = {}) {
   let now = NOW;
+  const workerEnv = { ...env, ...overrides };
   const sent: EmailMessage[] = [];
   const worker = createWorker({
     clock: { now: () => new Date(now) },
@@ -32,7 +35,7 @@ function setup(deliver?: (message: EmailMessage, idempotencyKey?: string) => Pro
     },
   });
   function request(path: string, init?: RequestInit) {
-    return worker.fetch(new Request(new URL(path, ORIGIN), init), env);
+    return worker.fetch(new Request(new URL(path, ORIGIN), init), workerEnv);
   }
   function post(path: string, form: Record<string, string>, cookie?: string) {
     return request(path, {
@@ -63,10 +66,10 @@ function setup(deliver?: (message: EmailMessage, idempotencyKey?: string) => Pro
       body: JSON.stringify({ code, macName, kind }),
     });
   }
-  async function checkIn(macId: string, key: string, payload: object = { ...heartbeat, macName: MAC_NAME }) {
+  async function checkIn(macId: string, key: string, payload: object = { ...heartbeat, macName: MAC_NAME }, path = "/v1/heartbeat") {
     const sec = Math.floor(now / 1000);
     const body = JSON.stringify(payload);
-    return request("/v1/heartbeat", {
+    return request(path, {
       method: "POST",
       headers: {
         "X-Nightloch-Mac-Id": macId,
@@ -80,8 +83,8 @@ function setup(deliver?: (message: EmailMessage, idempotencyKey?: string) => Pro
   function advance(seconds: number) {
     now += seconds * 1000;
   }
-  const scheduled = () => worker.scheduled({ cron: "* * * * *" } as ScheduledController, env);
-  return { advance, checkIn, dashboard, enroll, generateCode, post, scheduled, sent, signIn };
+  const scheduled = () => worker.scheduled({ cron: "* * * * *" } as ScheduledController, workerEnv);
+  return { advance, checkIn, dashboard, enroll, generateCode, post, scheduled, sent, signIn, timestamp: () => new Date(now).toISOString() };
 }
 
 beforeAll(async () => {
@@ -545,9 +548,107 @@ async function enrollPhone(s: ReturnType<typeof setup>) {
   );
   expect(response.status).toBe(201);
   const { macId, signingKey } = await response.json<{ macId: string; signingKey: string }>();
-  const beat = () => s.checkIn(macId, signingKey, phoneHeartbeat);
-  return { owner, macId, signingKey, beat };
+  const beat = (deviceAdminEnabled = phoneHeartbeat.deviceAdminEnabled) =>
+    s.checkIn(macId, signingKey, { ...phoneHeartbeat, deviceAdminEnabled, timestamp: s.timestamp() });
+  const reportDisabled = () => s.checkIn(macId, signingKey, deviceAdminDisabled, "/v1/device-admin-disabled");
+  return { owner, macId, signingKey, beat, reportDisabled };
 }
+
+it("emails the Phone's Partners immediately when device admin is turned off", async () => {
+  const s = setup();
+  const { reportDisabled } = await enrollPhone(s);
+  s.advance(60);
+  s.sent.length = 0;
+
+  expect((await reportDisabled()).status).toBe(200);
+  expect(s.sent).toEqual([expect.objectContaining({
+    subject: DEVICE_ADMIN_ALERT,
+    to: [PARTNER, OTHER_PARTNER],
+    cc: [MONITORED],
+    text: "Device admin was turned off on the Phone named Pocket at 2026-12-15T15:00:00.000Z. With device admin off, Nightloch can be uninstalled.",
+  })]);
+});
+
+it("emails from an off Heartbeat even when device admin is named in Dashboard-Only Delivery", async () => {
+  const s = setup(undefined, { DASHBOARD_ONLY_SIGNALS: "heartbeat_gap, device_admin_disabled" });
+  const { beat, owner } = await enrollPhone(s);
+  s.sent.length = 0;
+
+  expect((await beat(false)).status).toBe(200);
+  s.advance(5 * 60);
+  expect((await beat(false)).status).toBe(200);
+
+  expect(s.sent).toEqual([expect.objectContaining({
+    subject: DEVICE_ADMIN_ALERT,
+    to: [PARTNER, OTHER_PARTNER],
+    cc: [MONITORED],
+    text: "Device admin was off on the Phone named Pocket at 2026-12-15T15:00:00.000Z. With device admin off, Nightloch can be uninstalled.",
+  })]);
+  const page = await (await s.dashboard(owner)).text();
+  expect(page).toMatch(/Emailed:[^<]*Device admin turned off/);
+  expect(page).not.toMatch(/Shown only here[^<]*Device admin turned off/);
+});
+
+it("keeps one device admin Episode through Heartbeats and a Gap, then closes it on recovery", async () => {
+  const s = setup(undefined, { DASHBOARD_ONLY_SIGNALS: "heartbeat_gap" });
+  const { beat, reportDisabled, macId, signingKey } = await enrollPhone(s);
+  const partner = await s.signIn(PARTNER);
+  s.sent.length = 0;
+
+  const responses = await Promise.all([reportDisabled(), beat(false), reportDisabled()]);
+  expect(responses.map((response) => response.status)).toEqual([200, 200, 200]);
+  s.advance(60);
+  expect((await beat(false)).status).toBe(200);
+  s.advance(31 * 60);
+  await s.scheduled();
+  let page = await (await s.dashboard(partner)).text();
+  expect(page).toContain("No Heartbeats from Pocket");
+  expect(page).toMatch(/Needs a conversation[^]*<td>Device admin turned off[^]*Still going/);
+  expect(page).not.toContain("We talked about this");
+
+  // Older Phone Heartbeats without the new field still report Coverage.
+  const { deviceAdminEnabled: _, ...olderHeartbeat } = phoneHeartbeat;
+  expect((await s.checkIn(macId, signingKey, olderHeartbeat)).status).toBe(200);
+  page = await (await s.dashboard(partner)).text();
+  expect(page).toContain(">No Heartbeats</td>");
+  expect(page).toMatch(/<td>Device admin turned off[^]*Still going/);
+
+  s.advance(60);
+  expect((await beat(true)).status).toBe(200);
+  expect((await reportDisabled()).status).toBe(200);
+  page = await (await s.dashboard(partner)).text();
+  const deviceAdminRows = [...page.matchAll(/<tr>\s*<td>[^]*?<\/tr>/g)]
+    .map(([row]) => row).filter((row) => row.includes("<td>Device admin turned off"));
+  expect(deviceAdminRows).toHaveLength(1);
+  expect(deviceAdminRows[0]).toContain("We talked about this");
+  expect(deviceAdminRows[0]).not.toContain("Still going");
+  expect(s.sent.filter((message) => message.subject === DEVICE_ADMIN_ALERT)).toHaveLength(1);
+
+  s.advance(60);
+  expect((await beat(false)).status).toBe(200);
+  expect(s.sent.filter((message) => message.subject === DEVICE_ADMIN_ALERT)).toHaveLength(2);
+});
+
+it("retries a failed device admin Alert after the Episode has recovered", async () => {
+  const keys: (string | undefined)[] = [];
+  const s = setup(async (message, key) => {
+    if (message.subject !== DEVICE_ADMIN_ALERT) return;
+    keys.push(key);
+    if (keys.length === 1) throw new Error("Mail transport unavailable");
+  });
+  const { reportDisabled, beat } = await enrollPhone(s);
+
+  expect((await reportDisabled()).status).toBe(200);
+  expect(keys).toHaveLength(1);
+  s.advance(60);
+  expect((await beat(true)).status).toBe(200);
+  s.advance(5 * 60);
+  await s.scheduled();
+  await s.scheduled();
+
+  expect(keys).toEqual([expect.any(String), keys[0]]);
+  expect(s.sent.filter((message) => message.subject === DEVICE_ADMIN_ALERT)).toHaveLength(1);
+});
 
 it("records 31 minutes of Phone silence when the Heartbeat arrives before the minute job", async () => {
   const s = setup();

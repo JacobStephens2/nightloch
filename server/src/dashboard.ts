@@ -14,7 +14,7 @@ import { DEVICE_KIND_LABEL, DeviceKind, DeviceSupportDetails, deviceSupportDetai
 import { latestReleaseVersion } from "./releases";
 import { Coverage, coverageBetween, formatDurationMinutes } from "./report";
 import { formatEastern } from "./time";
-import { Env, EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, MonitorSnapshot } from "./types";
+import { DEVICE_ADMIN_DISABLED, Env, EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, MonitorSnapshot } from "./types";
 
 const EPISODE_WINDOW_DAYS = 14;
 const COVERAGE_WINDOW_DAYS = 7;
@@ -27,6 +27,7 @@ const CONVERSATION_SIGNALS: EpisodeSignal[] = [
   "tor_relay_connection",
   "monitor_down",
   "heartbeat_gap",
+  DEVICE_ADMIN_DISABLED,
 ];
 /** The same rule in SQL. A gap the Mac explained as offline time isn't one. Bind CONVERSATION_SIGNALS. */
 const NEEDS_CONVERSATION_SQL = `(explained = 0 AND signal IN (${CONVERSATION_SIGNALS.map(() => "?").join(", ")}))`;
@@ -454,6 +455,8 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
   const problems = [
     ...uninstalls.map((u) => `Nightloch was uninstalled from ${u.mac_name} on ${formatEasternDateTime(u.uninstalled_at)}`),
     ...gaps.map((g) => `No Heartbeats from ${macLabel(g)} since ${formatEasternDateTime(g.gap_started_at ?? g.alert_sent_at)}`),
+    ...open.filter((e) => e.signal === DEVICE_ADMIN_DISABLED && e.ended_at === null)
+      .map((e) => `Device admin is off on ${macLabel(e)}`),
     ...macs.flatMap((m) => {
       if (m.kind === "phone") return [];
       const monitors = parseMonitors(m.monitors_json);
