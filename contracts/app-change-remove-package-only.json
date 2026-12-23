@@ -1,0 +1,10 @@
+{
+  "kind": "app-change",
+  "changeId": "f1e859ef-b642-4fa4-b93a-f9df3e03a233",
+  "action": "remove",
+  "app": {
+    "packageName": "com.example.weather"
+  },
+  "seenAt": "2026-12-15T15:05:00Z",
+  "timeExact": false
+}

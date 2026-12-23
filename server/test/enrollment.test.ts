@@ -603,7 +603,7 @@ it("keeps one device admin Episode through Heartbeats and a Gap, then closes it 
   await s.scheduled();
   let page = await (await s.dashboard(partner)).text();
   expect(page).toContain("No Heartbeats from Pocket");
-  expect(page).toMatch(/Needs a conversation[^]*<td>Device admin turned off[^]*Still going/);
+  expect(page).toMatch(/Needs a conversation[^]*<div class="episode-table" role="region" aria-label="Episodes" tabindex="0">[^]*<td>Device admin turned off[^]*Still going/);
   expect(page).not.toContain("We talked about this");
 
   // Older Phone Heartbeats without the new field still report Coverage.
