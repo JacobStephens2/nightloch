@@ -37,6 +37,7 @@ jobs:
       - run: bash ../scripts/enrollment-test.sh
       - run: bash ../scripts/launchd-test.sh
       - run: bash ../scripts/release-test.sh
+      - run: bash ../scripts/release-android-test.sh
 
   agent:
     name: Mac agent
