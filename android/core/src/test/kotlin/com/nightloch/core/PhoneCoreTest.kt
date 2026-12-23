@@ -153,7 +153,10 @@ class PhoneCoreTest {
             submitted.map { it.path },
         )
         assertEquals(contract("device-admin-disabled"), JsonParser.parseString(firstNotice.body))
-        val recovery = contract("heartbeat-phone").apply { addProperty("timestamp", "2026-12-15T15:00:02Z") }
+        val recovery = contract("heartbeat-phone").apply {
+            addProperty("timestamp", "2026-12-15T15:00:02Z")
+            addProperty("deviceAdminObservationOnly", true)
+        }
         assertEquals(recovery, JsonParser.parseString(recoveryHeartbeat.body))
         val disabledAgain = contract("device-admin-disabled").apply { addProperty("timestamp", "2026-12-15T15:00:04Z") }
         assertEquals(disabledAgain, JsonParser.parseString(secondNotice.body))

@@ -89,8 +89,55 @@ it("records three hours offline under Other detections when Nightloch kept runni
   expect(conversation).toContain("Nothing recorded.");
   expect(other.match(/Offline Gap/g)).toHaveLength(1);
   expect(other).toContain("The Phone was offline and Nightloch kept running");
-  expect(other).toContain("Offline 3.0h");
+  expect(other).not.toContain("Mac was offline");
+  expect(other).toContain("Offline 2.9h");
   expect(other).toContain("Unexplained 0.0h");
+});
+
+it("counts the first heartbeat slot only once in an hour of Phone silence", async () => {
+  const { checkIn, cron, dashboard } = setup();
+  expect((await checkIn(heartbeat, START)).status).toBe(200);
+  await cron(START + HOUR);
+  const page = await dashboard();
+  const coverage = page.match(/Awake about ([\d.]+)h<br>Asleep or off ([\d.]+)h<br><span class="bad">Unexplained ([\d.]+)h/);
+  expect(coverage).not.toBeNull();
+  expect(coverage!.slice(1).reduce((total, hours) => total + Number(hours), 0)).toBeLessThanOrEqual(1);
+});
+
+it.each([undefined, true])("lets the fresh recovery Heartbeat explain silence after a queued admin observation (marker: %s)", async (marker) => {
+  const { checkIn, dashboard } = setup();
+  expect((await checkIn(heartbeat, START)).status).toBe(200);
+  const recovery = START + 3 * HOUR;
+  const oldActivation = {
+    ...heartbeat, timestamp: iso(marker ? recovery : START + MINUTE), deviceAdminEnabled: true,
+    deviceAdminObservationOnly: marker,
+  };
+  expect((await checkIn(oldActivation, recovery)).status).toBe(200);
+  expect((await checkIn(offlineHeartbeat, recovery + 1)).status).toBe(200);
+  const page = await dashboard();
+  expect(page).toContain("Offline Gap<br>");
+  expect(page).not.toContain('Heartbeat Gap<br><span class="muted">Heartbeats stopped</span>');
+});
+
+it("does not explain a silence when a Monitored User stop falls inside it but after a slow recovery signature", async () => {
+  const { checkIn, dashboard } = setup();
+  const end = START + 3 * HOUR;
+  // The Phone clock was set back by the largest skew the server still accepts.
+  const signedAt = end - 300;
+  const gapHistory = {
+    poweredOff: [{ startedAt: iso(START), endedAt: iso(signedAt) }],
+    offline: [],
+    running: [],
+    stops: [{ timestamp: iso(end - MINUTE), reason: "user" }],
+  };
+
+  expect((await checkIn(heartbeat, START)).status).toBe(200);
+  expect((await checkIn({ ...heartbeat, timestamp: iso(signedAt), gapHistory }, end, "/v1/heartbeat", signedAt)).status).toBe(200);
+
+  const page = await dashboard();
+  expect(page).toContain("Nightloch was stopped by the Monitored User");
+  expect(page).toContain("Unexplained 2.9h");
+  expect(page).toContain("Asleep or off 0.0h");
 });
 
 it("counts a night switched off as explained Coverage, including the Phone's 30-minute allowance", async () => {
@@ -102,7 +149,7 @@ it("counts a night switched off as explained Coverage, including the Phone's 30-
   expect((await checkIn({ ...heartbeat, timestamp: iso(end), gapHistory }, end)).status).toBe(200);
   const page = await dashboard();
   expect(page).toContain("Nothing recorded.");
-  expect(page).toContain("Asleep or off 8.0h");
+  expect(page).toContain("Asleep or off 7.9h");
   expect(page).toContain("Unexplained 0.0h");
 });
 
@@ -126,7 +173,7 @@ it.each([
   expect(page).toContain("Heartbeat Gap<br>");
   expect(page).toContain(detail);
   expect(page).toContain("We talked about this");
-  expect(page).toContain("Unexplained 3.0h");
+  expect(page).toContain("Unexplained 2.9h");
   expect(page).not.toContain("Other detections");
 });
 
@@ -144,7 +191,7 @@ it("keeps a stop by the Monitored User unexplained even when switched-off time a
   const page = await dashboard();
   expect(page).toContain("Nightloch was stopped by the Monitored User");
   expect(page).toContain("Asleep or off 0.0h");
-  expect(page).toContain("Unexplained 8.0h");
+  expect(page).toContain("Unexplained 7.9h");
 });
 
 it.each([
@@ -164,7 +211,7 @@ it.each([
   expect((await checkIn({ ...offlineHeartbeat, gapHistory }, START + 3 * HOUR)).status).toBe(200);
   const page = await dashboard();
   expect(page).toContain('Heartbeat Gap<br><span class="muted">Heartbeats stopped</span>');
-  expect(page).toContain("Unexplained 3.0h");
+  expect(page).toContain("Unexplained 2.9h");
   expect(page).not.toContain("Offline Gap");
 });
 
@@ -199,7 +246,7 @@ it("keeps adjacent running stretches distinct when Nightloch restarted offline",
   expect((await checkIn({ ...offlineHeartbeat, gapHistory }, end)).status).toBe(200);
 
   const page = await dashboard();
-  expect(page).toContain("Unexplained 3.0h");
+  expect(page).toContain("Unexplained 2.9h");
   expect(page).not.toContain("Offline Gap");
 });
 

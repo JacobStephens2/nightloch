@@ -64,6 +64,8 @@ export interface HeartbeatPayload {
   serial?: string;
   /** Sent by Phones. Omission gives no new information about device admin. */
   deviceAdminEnabled?: boolean;
+  /** A queued device-admin activation, independent of live Heartbeats. */
+  deviceAdminObservationOnly?: boolean;
   /** Sent by a Phone on its first Heartbeat after silence, using the request timestamp's clock. */
   gapHistory?: PhoneGapHistory;
   uptimeSeconds: number;

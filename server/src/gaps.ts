@@ -164,11 +164,12 @@ export function prepareGapRecord(
   gap: Interval,
   unexplainedDetail: string,
   explanation: GapExplanation = { kind: "unexplained" },
-  guard?: OpenGapGuard
+  guard?: OpenGapGuard,
+  coverageGap: Interval = gap
 ): D1PreparedStatement[] {
   const openGap = openGapPredicate(guard);
   if (explanation.kind === "sleep") {
-    return prepareCoverage(env.DB, mac, [gap], "explained_sleep_minutes", openGap);
+    return prepareCoverage(env.DB, mac, [coverageGap], "explained_sleep_minutes", openGap);
   }
   const explained = explanation.kind === "offline";
   const retryAt = guard ? "(SELECT email_retry_at FROM mac_gap_state WHERE mac_id = ?1)" : "NULL";
@@ -190,10 +191,10 @@ export function prepareGapRecord(
       explained ? 1 : 0
     );
   if (explained) {
-    return [episode, ...prepareCoverage(env.DB, mac, explanation.offline, "offline_minutes", openGap),
-      ...prepareCoverage(env.DB, mac, explanation.asleep, "explained_sleep_minutes", openGap)];
+    return [episode, ...prepareCoverage(env.DB, mac, intersections(explanation.offline, coverageGap), "offline_minutes", openGap),
+      ...prepareCoverage(env.DB, mac, intersections(explanation.asleep, coverageGap), "explained_sleep_minutes", openGap)];
   }
-  return [episode, ...prepareCoverage(env.DB, mac, [gap], "unexplained_gap_minutes", openGap)];
+  return [episode, ...prepareCoverage(env.DB, mac, [coverageGap], "unexplained_gap_minutes", openGap)];
 }
 
 /**
@@ -207,10 +208,11 @@ export async function recordClosedGap(
   gap: Interval,
   detail: string,
   explanation: GapExplanation | undefined,
-  guard: OpenGapGuard
+  guard: OpenGapGuard,
+  coverageGap: Interval = gap
 ): Promise<"closed" | "alert-pending" | null> {
   const results = await env.DB.batch<{ gap_alert_retry_at: number | null }>([
-    ...prepareGapRecord(env, mac, gap, detail, explanation, guard),
+    ...prepareGapRecord(env, mac, gap, detail, explanation, guard, coverageGap),
     env.DB.prepare(
       `DELETE FROM mac_gap_state WHERE mac_id = ? AND ${activeGapCondition(guard)}`
     ).bind(mac.mac_id),

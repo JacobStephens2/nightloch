@@ -26,7 +26,7 @@ import { defaultOnionooFetcher, getRelayStateForAgent, refreshTorRelays } from "
 import { parsePhoneGapHistory } from "./phoneGaps";
 import { deliverPhoneMonitorAlerts, recordPhoneMonitorReadings } from "./phoneMonitors";
 import { refreshLatestReleases, RELEASE_REFRESH_CRON } from "./releases";
-import { REPORT_HISTORY_DAYS, rollupAndPrune, sendWeeklyReports } from "./report";
+import { phoneHeartbeatSlot, REPORT_HISTORY_DAYS, rollupAndPrune, sendWeeklyReports } from "./report";
 import {
   Clock,
   DEVICE_ADMIN_DISABLED,
@@ -227,6 +227,15 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           return jsonResponse({ error: "Invalid Phone gap history" }, 400);
         }
 
+        if (observedAt !== null && payload.deviceAdminEnabled === true && !gapHistory && (
+          payload.deviceAdminObservationOnly === true
+          // Older queues also signed their historical activation anew at delivery.
+          || Date.parse(payload.timestamp) < (auth.signedAtSec - heartbeatGapThreshold("phone")) * 1000
+        )) {
+          await recordDeviceAdminEnabled(env.DB, mac, observedAt, nowSec, mailSender);
+          return jsonResponse({ ok: true });
+        }
+
         const openGap = env.DB.prepare(
           `SELECT g.alert_sent_at, g.gap_started_at, m.last_heartbeat_at, m.last_phone_heartbeat_sent_at
            FROM mac_gap_state g JOIN macs m ON m.id = g.mac_id
@@ -275,20 +284,27 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           const durationSec = Math.max(0, nowSec - gapStart);
           const gap: Interval = [gapStart, nowSec];
           // Old Heartbeats and first device-admin notices have no Phone time to pair with the gap start.
-          const previousSignedAt = existingGap.last_heartbeat_at === gapStart
+          const beganAtHeartbeat = existingGap.last_heartbeat_at === gapStart;
+          const previousSignedAt = beganAtHeartbeat
             ? existingGap.last_phone_heartbeat_sent_at
             : null;
           // A resuming Phone's history takes precedence over older standalone offline reports.
           const explanation = gapHistory
             ? explainPhoneGap(gap, gapHistory, previousSignedAt ?? auth.signedAtSec - durationSec, auth.signedAtSec)
             : await explainGap(env.DB, mac, gap, []);
+          // Keep the full silence in the Episode. Coverage already counts the Heartbeat slots.
+          const coverageGap: Interval = mac.kind === "phone" ? [
+            beganAtHeartbeat ? phoneHeartbeatSlot(gapStart)[1] : gapStart,
+            phoneHeartbeatSlot(nowSec)[0],
+          ] : gap;
           const recorded = await recordClosedGap(
             env,
             mac,
             gap,
             mac.kind === "phone" ? "Heartbeats stopped" : "Heartbeats stopped without a sleep notice",
             explanation,
-            "alerted"
+            "alerted",
+            coverageGap
           );
           if (recorded === "closed" && explanation.kind !== "sleep") {
             const reason = explanation.detail ? ` ${explanation.detail}.` : "";

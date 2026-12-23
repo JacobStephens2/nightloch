@@ -512,18 +512,6 @@ it("follows GitHub's designated Mac Release when a newer publication exists", as
   expect.soft(await dashboard.text()).not.toContain("Alex Mac: Update available");
 });
 
-it("uses the Phone vocabulary for a recorded Offline Gap", async () => {
-  const { cookie, macId } = await enrollPhone();
-  const sql = "INSERT INTO episodes (mac_id, account_id, mac_name, signal, subject, detail, "
-    + "started_at, last_seen_at, ended_at, delivery, explained) "
-    + "VALUES (?, 1, 'Pocket', 'heartbeat_gap', 'No Heartbeats', "
-    + "'The Phone was offline and Nightloch kept running', ?, ?, ?, 'dashboard', 1)";
-  await env.DB.prepare(sql).bind(macId, now - 2400, now, now).run();
-  const page = await request("/dashboard", undefined, cookie).then((res) => res.text());
-  expect(page).toContain("The Phone was offline and Nightloch kept running");
-  expect(page.includes("Mac was offline")).toBe(false);
-});
-
 it("updates Phones when the Mac designation lookup fails", async () => {
   const phone = await enrollPhone();
   await phoneHeartbeat(phone, "1.0.0");

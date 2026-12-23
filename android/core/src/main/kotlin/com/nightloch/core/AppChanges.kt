@@ -41,8 +41,8 @@ class AppChanges(
         val seenAt = probe.now()
         val discoveries = buildMap {
             if (state.boot == null) return@buildMap
-            fun discover(action: String, facts: AppFacts) {
-                put(facts.packageName, Recovery(action, facts, report(action, facts, seenAt, timeExact = false)))
+            fun discover(action: String, facts: AppFacts, transient: Boolean = false) {
+                put(facts.packageName, Recovery(action, facts, report(action, facts, seenAt, timeExact = false), transient))
             }
             for ((name, facts) in installed) {
                 if (name !in state.apps) discover("install", facts)
@@ -55,7 +55,7 @@ class AppChanges(
                 val handledBefore = state.handledBefore[name].takeIf { sameBoot }
                 if (handledBefore != null && name !in probe.changedPackages(handledBefore)?.packageNames.orEmpty()) continue
                 // Android only retained the name. Absence now is the evidence for a removal.
-                discover("remove", AppFacts(name))
+                discover("remove", AppFacts(name), transient = true)
             }
         }
         save(State(
@@ -78,7 +78,9 @@ class AppChanges(
             !added && (!archival || previous != null || recovered[packageName]?.action == "remove") -> "remove"
             else -> null
         }
-        val discovery = recovered[packageName]?.takeIf { it.action == action }
+        val recovery = recovered[packageName]
+        val discovery = recovery?.takeIf { it.action == action }
+        val removalAfterInstall = recovery?.takeIf { it.transient && action == "install" && current == null }
         val facts = current ?: previous ?: discovery?.facts ?: AppFacts(packageName)
         val apps = when {
             !added -> state.apps - packageName
@@ -87,7 +89,17 @@ class AppChanges(
         }
         val pending = when {
             action == null -> state.pending
-            discovery == null -> state.pending + report(action, facts, seenAt, timeExact = true)
+            discovery == null -> {
+                val live = report(action, facts, seenAt, timeExact = true)
+                val removal = removalAfterInstall?.body
+                // Both broadcasts may have arrived during the scan. Send the install first,
+                // and keep the discovered removal available to match the removal broadcast.
+                if (removal != null && removal != offered && removal in state.pending) {
+                    state.pending - removal + live + removal
+                } else {
+                    state.pending + live
+                }
+            }
             // A startup scan can see a change before its broadcast runs. Upgrade it
             // in place if the Worker hasn't been offered that change ID yet.
             discovery.body != offered && discovery.body in state.pending -> {
@@ -99,7 +111,7 @@ class AppChanges(
         }
         val next = state.copy(apps = apps, pending = pending)
         save(if (discovery == null) withBroadcastObserved(next, packageName) else next)
-        if (action != null) recovered = recovered - packageName
+        if (action != null && removalAfterInstall == null) recovered = recovered - packageName
     }
 
     private fun withBroadcastObserved(next: State, packageName: String): State {
@@ -195,7 +207,7 @@ class AppChanges(
         val observed: Map<String, Int> = emptyMap(),
     )
 
-    private data class Recovery(val action: String, val facts: AppFacts, val body: String)
+    private data class Recovery(val action: String, val facts: AppFacts, val body: String, val transient: Boolean)
 
     private companion object {
         const val MAX_FUTURE_SKEW_SECONDS = 300L

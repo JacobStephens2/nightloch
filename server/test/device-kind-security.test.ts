@@ -153,7 +153,8 @@ it("records a Phone Heartbeat Gap when it resumes after 31 minutes between cron 
   expect((await checkIn(phone.macId, phone.signingKey, phoneHeartbeat)).status).toBe(200);
   advance(31 * 60);
   // Deliberately no scheduled() call: the resuming Heartbeat itself must not hide the silence.
-  expect((await checkIn(phone.macId, phone.signingKey, phoneHeartbeat)).status).toBe(200);
+  const timestamp = new Date(Date.parse(phoneHeartbeat.timestamp) + 31 * 60_000).toISOString();
+  expect((await checkIn(phone.macId, phone.signingKey, { ...phoneHeartbeat, timestamp })).status).toBe(200);
   const page = await (await dashboard(owner)).text();
   expect(page).toContain("Heartbeats stopped");
 });

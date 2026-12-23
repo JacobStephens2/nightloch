@@ -4,6 +4,7 @@ import android.app.admin.DevicePolicyManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInfo
+import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -47,16 +48,27 @@ internal class AndroidPhoneProbe(private val context: Context) : PhoneProbe {
     )
 
     private fun installSource(packageName: String): String? {
-        val installer = try {
-            packages.getInstallSourceInfo(packageName).installingPackageName
+        val source = try {
+            packages.getInstallSourceInfo(packageName)
         } catch (_: PackageManager.NameNotFoundException) {
-            null
-        } ?: return null
-        return try {
-            packages.getApplicationInfo(installer, 0).loadLabel(packages).toString()
-        } catch (_: PackageManager.NameNotFoundException) {
-            installer
+            return null
         }
+        val installer = source.installingPackageName?.let { name ->
+            try {
+                packages.getApplicationInfo(name, 0).loadLabel(packages).toString()
+            } catch (_: PackageManager.NameNotFoundException) {
+                name
+            }
+        }
+        if (Build.VERSION.SDK_INT < 33) return installer
+        val category = when (source.packageSource) {
+            PackageInstaller.PACKAGE_SOURCE_STORE -> "App store"
+            PackageInstaller.PACKAGE_SOURCE_LOCAL_FILE -> "Local file"
+            PackageInstaller.PACKAGE_SOURCE_DOWNLOADED_FILE -> "Downloaded file"
+            PackageInstaller.PACKAGE_SOURCE_OTHER -> "Other source"
+            else -> return installer
+        }
+        return installer?.let { "$category ($it)" } ?: category
     }
 
     private fun opensWebLinks(packageName: String): Boolean {

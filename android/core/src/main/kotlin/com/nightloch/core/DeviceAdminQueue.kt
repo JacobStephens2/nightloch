@@ -58,8 +58,12 @@ class DeviceAdminQueue(private val probe: PhoneProbe, private val file: File) {
     }
 
     private fun send(item: JsonObject, phone: PhoneEnrollment, submit: (WireRequest) -> Boolean): Boolean {
-        val path = if (item.isDisableNotice()) "/v1/device-admin-disabled" else HEARTBEAT_PATH
-        val body = item.deepCopy().apply { addProperty("macName", phone.phoneName) }
+        val disabled = item.isDisableNotice()
+        val path = if (disabled) "/v1/device-admin-disabled" else HEARTBEAT_PATH
+        val body = item.deepCopy().apply {
+            addProperty("macName", phone.phoneName)
+            if (!disabled) addProperty("deviceAdminObservationOnly", true)
+        }
         val request = WireRequest.signed(
             path, body.toString(), probe.now().epochSecond, phone.signingKey, phone.phoneId,
         )

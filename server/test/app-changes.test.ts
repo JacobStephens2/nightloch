@@ -16,13 +16,13 @@ const DASHBOARD = "/accounts/2/dashboard";
 const PHONE_ID = "pocket-phone";
 const PHONE_KEY = "pocket-signing-key";
 
-function setup(overrides: Partial<Env> = {}, beforeSend?: (message: EmailMessage) => void) {
+function setup(overrides: Partial<Env> = {}, beforeSend?: (message: EmailMessage) => void | Promise<void>) {
   let now = NOW;
   const sent: EmailMessage[] = [];
   const settings = { ...env, OPERATOR_EMAIL: OPERATOR, ...overrides };
   const worker = createWorker({
     clock: { now: () => new Date(now * 1000) },
-    mailSender: { async send(message) { beforeSend?.(message); sent.push(message); } },
+    mailSender: { async send(message) { await beforeSend?.(message); sent.push(message); } },
     onionooFetcher: async () => '{"relays":[]}',
   });
   function request(path: string, init?: RequestInit) {
@@ -697,4 +697,30 @@ it("lets a Partner mark an install first reported after the Dashboard window", a
   const rows = watchedRows(await (await dashboard(partner)).text());
   expect(rows).toHaveLength(1);
   expect(rows[0]).toContain("We talked about this");
+});
+
+it("includes App Changes accepted while sending the prior weekly Report", async () => {
+  const reportAt = Date.parse("2026-12-21T01:00:00Z") / 1000;
+  const session = setup({}, async (message) => {
+    if (message.subject !== "Weekly Accountability Report (2026-12-20)") return;
+    const seenAt = "2026-12-21T00:30:00Z";
+    expect((await session.checkIn({ ...install, seenAt, changeId: "during-report-notes" })).status).toBe(200);
+    expect((await session.checkIn({ ...browserInstall("during-report-browser", "00:30:00"), seenAt })).status).toBe(200);
+  });
+  session.advance(reportAt - NOW);
+  await session.scheduled();
+  session.advance(7 * 86_400);
+  await session.scheduled();
+  const reports = session.sent.filter(({ subject }) => subject.startsWith("Weekly Accountability Report"));
+  expect(reports).toHaveLength(2);
+  expect(reports[1].text).toMatch(/Example Browser[\s\S]*1 other App Change/);
+});
+
+it("labels the discovery time on the Watched App Episode itself", async () => {
+  const { checkIn, dashboard, sent, signIn } = setup();
+  const partner = await signIn(PARTNER);
+  expect((await checkIn({ ...browserInstall("found-browser", "15:10:00"), timeExact: false })).status).toBe(200);
+  expect(sent[0].text).toContain("The exact install time is unknown.");
+  const [episode] = watchedRows(await (await dashboard(partner)).text());
+  expect(episode).toContain("Exact time unknown");
 });

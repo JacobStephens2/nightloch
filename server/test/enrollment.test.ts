@@ -307,11 +307,13 @@ it("opens Heartbeat Gaps after 10 minutes for a Mac and after 30 minutes for a P
 });
 
 it("credits five minutes of Phone Coverage per slot despite extra Heartbeats", async () => {
-  const { advance, checkIn, dashboard, enroll, generateCode, scheduled, signIn } = setup();
+  const { advance, checkIn, dashboard, enroll, generateCode, scheduled, signIn, timestamp } = setup();
   const owner = await signIn(MONITORED);
   const phone = await (await enroll(await generateCode(owner), phoneEnrollment.macName, phoneEnrollment.kind))
     .json<{ macId: string; signingKey: string }>();
-  const beat = async () => expect((await checkIn(phone.macId, phone.signingKey, phoneHeartbeat)).status).toBe(200);
+  const beat = async () => expect((await checkIn(phone.macId, phone.signingKey, {
+    ...phoneHeartbeat, timestamp: timestamp(),
+  })).status).toBe(200);
 
   for (let second = 0; second < 4; second++) {
     await beat();

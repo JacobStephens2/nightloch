@@ -69,14 +69,22 @@ export async function coverageBetween(db: D1Database, accountId: number, startSe
     .bind(accountId, Math.floor(startSec / 3600) * 3600, endSec)
     .all<Coverage>();
   const { results: gaps } = await db.prepare(
-    `SELECT mac_id, mac_name, device_kind, gap_started_at, departure_ended_at FROM mac_gap_state
-     WHERE account_id = ? AND gap_started_at IS NOT NULL AND (departure_ended_at IS NULL OR departure_ended_at > ?)`
+    `SELECT g.mac_id, g.mac_name, g.device_kind, g.gap_started_at, g.departure_ended_at,
+            (m.last_heartbeat_at = g.gap_started_at OR COALESCE(first_hour.awake_minutes, 0) > 0) AS begins_at_heartbeat
+     FROM mac_gap_state g LEFT JOIN macs m ON m.id = g.mac_id
+     LEFT JOIN mac_coverage_rollups first_hour
+       ON first_hour.mac_id = g.mac_id AND first_hour.hour_start = g.gap_started_at / 3600 * 3600
+     WHERE g.account_id = ? AND g.gap_started_at IS NOT NULL AND (g.departure_ended_at IS NULL OR g.departure_ended_at > ?)`
   ).bind(accountId, startSec)
-    .all<Pick<Coverage, "mac_id" | "mac_name" | "device_kind"> & { gap_started_at: number; departure_ended_at: number | null }>();
+    .all<Pick<Coverage, "mac_id" | "mac_name" | "device_kind"> & {
+      gap_started_at: number; departure_ended_at: number | null; begins_at_heartbeat: number | null;
+    }>();
 
   for (const gap of gaps) {
     const end = Math.min(endSec, gap.departure_ended_at ?? endSec);
-    const minutes = Math.max(0, Math.round((end - Math.max(gap.gap_started_at, startSec)) / 60));
+    const gapStart = gap.device_kind === "phone" && gap.begins_at_heartbeat
+      ? phoneHeartbeatSlot(gap.gap_started_at)[1] : gap.gap_started_at;
+    const minutes = Math.max(0, Math.round((end - Math.max(gapStart, startSec)) / 60));
     const row = rows.find((r) => r.mac_id === gap.mac_id);
     if (row) {
       row.gap_m += minutes;
@@ -95,6 +103,12 @@ const REPORT_HOUR_ET = 20;
 export const HEARTBEAT_RETENTION_DAYS = 14;
 export const REPORT_HISTORY_DAYS = 365;
 const PHONE_HEARTBEAT_SLOT_MINUTES = 5;
+const PHONE_HEARTBEAT_SLOT_SECONDS = PHONE_HEARTBEAT_SLOT_MINUTES * 60;
+
+export function phoneHeartbeatSlot(at: number): Interval {
+  const start = Math.floor(at / PHONE_HEARTBEAT_SLOT_SECONDS) * PHONE_HEARTBEAT_SLOT_SECONDS;
+  return [start, start + PHONE_HEARTBEAT_SLOT_SECONDS];
+}
 
 /** Roll up Heartbeats selected by a fixed SQL predicate from the caller. */
 export function prepareAwakeCoverageRollup(db: D1Database, predicate: string, ...params: number[]): D1PreparedStatement {
@@ -103,7 +117,7 @@ export function prepareAwakeCoverageRollup(db: D1Database, predicate: string, ..
      SELECT mac_id, account_id, MAX(mac_name),
             CAST(received_at / 3600 AS INTEGER) * 3600 AS hour_start,
             CASE device_kind WHEN 'phone'
-              THEN ${PHONE_HEARTBEAT_SLOT_MINUTES} * COUNT(DISTINCT received_at / ${PHONE_HEARTBEAT_SLOT_MINUTES * 60})
+              THEN ${PHONE_HEARTBEAT_SLOT_MINUTES} * COUNT(DISTINCT received_at / ${PHONE_HEARTBEAT_SLOT_SECONDS})
               ELSE MIN(60, COUNT(*))
             END, device_kind
      FROM heartbeats
@@ -233,21 +247,34 @@ async function deliverWeeklyReport(
   if (claim.meta.changes === 0) return;
 
   let sentAt: number | null = null;
-  let appWindowEndSec: number | null = null;
+  const appWeek = appChangeWeek(weekKey);
   try {
-    appWindowEndSec = await sendWeeklyReport(db, mailSender, accountId, weekKey, nowSec);
+    await sendWeeklyReport(db, mailSender, accountId, weekKey, nowSec, appWeek);
     sentAt = nowSec;
   } catch (err) {
     console.error("could not send the weekly Report for Account", accountId, err);
   }
   // Release failed attempts for the next run. Only update this invocation's claim.
   // Keep the previous window end when sending fails, so a late change is still caught.
-  const windowEndMs = sentAt === null || appWindowEndSec === null ? null : appWindowEndSec * 1000;
-  await db.prepare(
+  const release = db.prepare(
     `UPDATE account_report_state SET sent_at = ?, claim_expires_at = NULL,
        app_window_end_ms = COALESCE(?, app_window_end_ms)
      WHERE account_id = ? AND week_key = ? AND claim_expires_at = ?`
-  ).bind(sentAt, windowEndMs, accountId, weekKey, claimExpiresAt).run();
+  ).bind(sentAt, sentAt === null ? null : appWeek.end * 1000, accountId, weekKey, claimExpiresAt);
+  if (sentAt === null) {
+    await release.run();
+    return;
+  }
+  // Changes stored after the Report took its snapshot belong in the next Report.
+  // Mark them in the same batch that makes the window visible to new check-ins.
+  await db.batch([
+    db.prepare(`UPDATE app_changes SET missed_report = 1
+      WHERE account_id = ?1 AND seen_at_ms >= ?2 AND seen_at_ms < ?3 AND report_week_key IS NULL
+        AND EXISTS (SELECT 1 FROM account_report_state
+          WHERE account_id = ?1 AND week_key = ?4 AND claim_expires_at = ?5)`
+    ).bind(accountId, appWeek.start * 1000, appWeek.end * 1000, weekKey, claimExpiresAt),
+    release,
+  ]);
 }
 
 async function sendWeeklyReport(
@@ -255,11 +282,11 @@ async function sendWeeklyReport(
   mailSender: AccountMailSender,
   accountId: number,
   weekKey: string,
-  nowSec: number
-): Promise<number> {
+  nowSec: number,
+  appWeek: ReturnType<typeof appChangeWeek>
+): Promise<void> {
   const weekEndSec = nowSec;
   const weekStartSec = weekEndSec - 7 * 86_400;
-  const appWeek = appChangeWeek(weekKey);
   const dashboardUrl = new URL(accountPath(accountId, "/dashboard"), DASHBOARD_URL).href;
 
   const [episodeRows, appChangeCountRows, monitorRows] = await db.batch([
@@ -406,5 +433,4 @@ async function sendWeeklyReport(
   ].join("\n");
 
   await mailSender.notifyPartners(`Weekly Accountability Report (${weekKey})`, body);
-  return appWeek.end;
 }

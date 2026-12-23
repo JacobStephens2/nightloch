@@ -54,6 +54,7 @@ interface EpisodeRow {
   talked_at: number | null;
   talked_by: string | null;
   app_change_id: string | null;
+  app_install_time_exact: number | null;
   app_removed_at_ms: number | null;
   app_removal_time_exact: number | null;
 }
@@ -160,6 +161,9 @@ async function renderAppChanges(
 
 /** "Dec 11, 11:34 AM – 12:25 PM EST (50m)", or a single time for one sighting. */
 function formatWhen(e: EpisodeRow, nowSec: number): string {
+  if (e.app_install_time_exact === 0) {
+    return `Install found ${escapeHtml(formatEasternDateTime(e.started_at))}<br><span class="muted">Exact time unknown</span>`;
+  }
   if (e.ended_at === null) {
     if (e.app_change_id !== null) return escapeHtml(formatEasternDateTime(e.started_at));
     const status = endsOnRecovery(e.signal)
@@ -543,8 +547,11 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
     `SELECT e.id, e.mac_id, e.mac_name, e.signal, e.subject, e.detail, e.started_at, e.last_seen_at,
             COALESCE(e.ended_at, CASE WHEN e.app_install_deadline <= ? THEN e.app_install_deadline END) AS ended_at,
             e.delivery, e.false_alarm, e.explained, e.talked_at, e.talked_by, e.app_change_id,
+            install.time_exact AS app_install_time_exact,
             removal.seen_at_ms AS app_removed_at_ms, removal.time_exact AS app_removal_time_exact
-     FROM episodes e LEFT JOIN app_changes removal
+     FROM episodes e LEFT JOIN app_changes install
+       ON install.phone_id = e.mac_id AND install.change_id = e.app_change_id
+     LEFT JOIN app_changes removal
        ON removal.phone_id = e.mac_id AND removal.change_id = e.app_removal_id
      WHERE e.account_id = ? AND (e.started_at >= ? OR e.ended_at IS NULL OR e.ended_at >= ? OR e.app_install_reported_at >= ?)
      ORDER BY false_alarm IS NOT NULL,

@@ -239,6 +239,25 @@ class AppChangesTest {
         assertFalse(browser.copy(requiresPermission = true).opensAnyWebLink)
     }
 
+    @Test
+    fun transientAppDuringStartupHasOneRemoval() {
+        AppChanges(probe, file).baselineForEnrollment()
+        val changes = AppChanges(probe, file)
+        probe.install(notes)
+        probe.remove(notes.packageName)
+        changes.reconcile()
+        changes.record(notes.packageName, added = true, replacing = false, archival = false)
+        changes.record(notes.packageName, added = false, replacing = false, archival = false)
+        val actions = buildList {
+            while (true) {
+                val request = changes.nextRequest(phone) ?: break
+                add(JsonParser.parseString(request.body).asJsonObject["action"].asString)
+                changes.accept(request)
+            }
+        }
+        assertEquals(listOf("install", "remove"), actions)
+    }
+
     private fun assertContract(name: String, request: WireRequest) {
         assertEquals("/v1/app-change", request.path)
         assertEquals("pocket-id", request.headers["X-Nightloch-Mac-Id"])
