@@ -545,9 +545,118 @@ async function enrollPhone(s: ReturnType<typeof setup>) {
   );
   expect(response.status).toBe(201);
   const { macId, signingKey } = await response.json<{ macId: string; signingKey: string }>();
-  const beat = () => s.checkIn(macId, signingKey, phoneHeartbeat);
+  const beat = (monitors: object = phoneHeartbeat.monitors) => s.checkIn(macId, signingKey, { ...phoneHeartbeat, monitors });
   return { owner, macId, signingKey, beat };
 }
+
+const PHONE_EVERACCOUNTABLE_CHECKS = [
+  { key: "everAccountableAccessibilityEnabled", label: "EverAccountable accessibility service" },
+  { key: "everAccountableInstalled", label: "EverAccountable installation" },
+];
+
+it.each(PHONE_EVERACCOUNTABLE_CHECKS)("emails once when $label is off for 11 minutes and once on recovery", async ({ key, label }) => {
+  const s = setup();
+  const { owner, beat } = await enrollPhone(s);
+  const partner = await s.signIn(PARTNER);
+  s.sent.length = 0;
+  const check = async (healthy: boolean, changedAt: number) => {
+    expect((await beat({ [key]: { healthy, changedAt: new Date(changedAt).toISOString() } })).status).toBe(200);
+  };
+
+  await check(true, NOW);
+  s.advance(60);
+  const stoppedAt = NOW + 60_000;
+  s.advance(11 * 60);
+  await check(false, stoppedAt);
+  await check(false, stoppedAt);
+  expect(s.sent.map(({ to, text }) => ({ to, text }))).toEqual([
+    { to: [PARTNER, OTHER_PARTNER], text: expect.stringContaining(`${label} stopped or became unhealthy on Pocket`) },
+  ]);
+  const failed = await (await s.dashboard(partner)).text();
+  expect(failed).toContain(`${label} is failing on Pocket`);
+  expect(failed).toContain(`<td>${label}</td>`);
+
+  s.advance(60);
+  await check(true, NOW + 13 * 60_000);
+  await check(true, NOW + 13 * 60_000);
+  expect(s.sent).toHaveLength(2);
+  expect(s.sent[1].text).toContain(`${label} recovered on Pocket`);
+  const recovered = await (await s.dashboard(owner)).text();
+  expect(recovered).not.toContain(`${label} is failing on Pocket`);
+  expect(recovered).toContain(`<td>${label}</td>`);
+  expect(recovered).toContain("1 entry from the last 14 days may need a conversation");
+});
+
+it.each(PHONE_EVERACCOUNTABLE_CHECKS)("leaves no Episode when $label is off for five minutes", async ({ key, label }) => {
+  const s = setup();
+  const { owner, beat } = await enrollPhone(s);
+  s.sent.length = 0;
+  const check = async (healthy: boolean, minutes: number) => {
+    const changedAt = new Date(NOW + minutes * 60_000).toISOString();
+    expect((await beat({ [key]: { healthy, changedAt } })).status).toBe(200);
+  };
+
+  await check(true, 0);
+  s.advance(60);
+  await check(false, 1);
+  s.advance(5 * 60);
+  await check(true, 6);
+  expect(s.sent).toHaveLength(0);
+  const page = await (await s.dashboard(owner)).text();
+  expect(page).toContain(`✓ ${label}`);
+  expect(page).not.toContain(`<td>${label}</td>`);
+});
+
+it("shows unused Phone EverAccountable checks as not checked", async () => {
+  const s = setup();
+  const { owner, beat } = await enrollPhone(s);
+  s.sent.length = 0;
+  const neverHealthy = { healthy: false, changedAt: new Date(NOW).toISOString() };
+  const monitors = { everAccountableInstalled: neverHealthy, everAccountableAccessibilityEnabled: neverHealthy };
+  expect((await beat(monitors)).status).toBe(200);
+  s.advance(11 * 60);
+  expect((await beat(monitors)).status).toBe(200);
+
+  expect(s.sent).toHaveLength(0);
+  const page = await (await s.dashboard(owner)).text();
+  for (const { label } of PHONE_EVERACCOUNTABLE_CHECKS) {
+    expect(page).toContain(`${label}: not checked`);
+    expect(page).not.toContain(`<td>${label}</td>`);
+  }
+});
+
+it("counts a previously healthy Phone check that stops reporting as failing", async () => {
+  const s = setup();
+  const { owner, beat } = await enrollPhone(s);
+  s.sent.length = 0;
+  const label = "EverAccountable accessibility service";
+  expect((await beat({ everAccountableAccessibilityEnabled: { healthy: true, changedAt: new Date(NOW).toISOString() } })).status).toBe(200);
+  s.advance(60);
+  expect((await beat({})).status).toBe(200);
+  expect(s.sent).toHaveLength(0);
+  s.advance(11 * 60);
+  expect((await beat({})).status).toBe(200);
+  expect(s.sent).toHaveLength(1);
+  expect(s.sent[0].text).toContain(`${label} stopped or became unhealthy on Pocket`);
+  const page = await (await s.dashboard(owner)).text();
+  expect(page).toContain(`${label} can no longer be checked on Pocket`);
+  expect(page).toContain(`<td>${label}</td>`);
+});
+
+it("shows Phone battery exemption loss and a new separate space with Dashboard-Only Delivery", async () => {
+  const s = setup();
+  const { owner, beat } = await enrollPhone(s);
+  s.sent.length = 0;
+  expect((await beat({ nightlochBatteryExempt: true, separateSpacePresent: false })).status).toBe(200);
+  s.advance(60);
+  expect((await beat({ nightlochBatteryExempt: false, separateSpacePresent: true })).status).toBe(200);
+  const page = await (await s.dashboard(owner)).text();
+
+  expect(s.sent).toHaveLength(0);
+  for (const label of ["Nightloch battery exemption", "Separate space detected"]) {
+    expect(page).toMatch(new RegExp(`<td>${label}</td>[\\s\\S]*?<span class="tag">Dashboard only</span>`));
+  }
+});
 
 it("records 31 minutes of Phone silence when the Heartbeat arrives before the minute job", async () => {
   const s = setup();

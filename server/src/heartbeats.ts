@@ -47,7 +47,7 @@ export function prepareHeartbeat(db: D1Database, mac: Device, payload: Heartbeat
       payload.uptimeSeconds,
       nowSec,
       receivedAtMs,
-      JSON.stringify(payload.monitors),
+      JSON.stringify(payload.monitors ?? {}),
       payload.relayListVersion ?? null,
       JSON.stringify(payload.activeDetections ?? []),
       version,

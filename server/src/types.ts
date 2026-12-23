@@ -30,6 +30,21 @@ export interface MonitorSnapshot {
   nightlochScreenRecordingGranted: boolean;
 }
 
+export interface PhoneMonitorReading {
+  healthy: boolean;
+  /** ISO 8601 time from the Phone when this check last changed. */
+  changedAt: string;
+}
+
+export interface PhoneMonitorSnapshot {
+  everAccountableInstalled: PhoneMonitorReading;
+  everAccountableAccessibilityEnabled: PhoneMonitorReading;
+  nightlochBatteryExempt: boolean;
+  separateSpacePresent: boolean;
+}
+
+export type HeartbeatMonitors = Partial<MonitorSnapshot & PhoneMonitorSnapshot>;
+
 export interface ActiveDetectionSummary {
   signal: SignalType;
   subject: string;
@@ -44,7 +59,7 @@ export interface HeartbeatPayload {
   serial?: string;
   uptimeSeconds: number;
   timestamp: string;
-  monitors: Partial<MonitorSnapshot>;
+  monitors: HeartbeatMonitors;
   relayListVersion: string | null;
   activeDetections: ActiveDetectionSummary[];
 }

@@ -3,6 +3,7 @@ import { DASHBOARD_URL, Delivery } from "./delivery";
 import { AccountMailSender, MailSenderForAccount } from "./email";
 import { Interval } from "./intervals";
 import { DEVICE_KIND_LABEL, Device, DeviceKind, deviceSupportDetails } from "./macs";
+import { PHONE_CHECKS } from "./phoneMonitors";
 import { BLIND_SPOTS } from "./types";
 
 export type CoverageBucket =
@@ -125,7 +126,9 @@ export async function rollupAndPrune(db: D1Database, nowSec: number): Promise<vo
     db.prepare("DELETE FROM mac_offline_periods WHERE ended_at < ?").bind(heartbeatCutoff),
     db.prepare("DELETE FROM mac_coverage_rollups WHERE hour_start < ?").bind(historyCutoff),
     db.prepare("DELETE FROM episodes WHERE ended_at IS NOT NULL AND ended_at < ?").bind(historyCutoff),
-    db.prepare("DELETE FROM mac_monitor_states WHERE changed_at < ?").bind(historyCutoff),
+    // A current Phone check remembers whether it was ever healthy until Departure.
+    db.prepare(`DELETE FROM mac_monitor_states WHERE changed_at < ?
+      AND mac_id NOT IN (SELECT id FROM macs WHERE kind = 'phone')`).bind(historyCutoff),
   ]);
 }
 
@@ -276,9 +279,12 @@ async function sendWeeklyReport(
     return kind === "phone" ? `${DEVICE_KIND_LABEL[kind]} ${name}` : name;
   };
 
+  const dashboardOnlyChecks = PHONE_CHECKS.filter((check) => check.delivery === "dashboard");
   const { results: monitors } = await db
-    .prepare("SELECT mac_id, mac_name, monitor_key, is_healthy FROM mac_monitor_states WHERE account_id = ? ORDER BY mac_name, monitor_key")
-    .bind(accountId)
+    .prepare(`SELECT mac_id, mac_name, monitor_key, is_healthy FROM mac_monitor_states
+      WHERE account_id = ? AND monitor_key NOT IN (${dashboardOnlyChecks.map(() => "?").join(", ")})
+      ORDER BY mac_name, monitor_key`)
+    .bind(accountId, ...dashboardOnlyChecks.map(({ key }) => key))
     .all<Pick<Device, "mac_id" | "mac_name"> & { monitor_key: string; is_healthy: number }>();
 
   const episodeLines =

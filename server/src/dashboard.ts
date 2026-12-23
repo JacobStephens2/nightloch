@@ -11,10 +11,11 @@ import { LATEST_HEARTBEATS_CTE, MacVersionChange, macVersionChanges } from "./he
 import { escapeHtml, htmlPage, redirect } from "./html";
 import { handleAcceptInvitation, handleInvite, invitationLanding, renderPartners } from "./invitations";
 import { DEVICE_KIND_LABEL, DeviceKind, DeviceSupportDetails, deviceSupportDetails } from "./macs";
+import { PHONE_CHECKS, phoneReading } from "./phoneMonitors";
 import { latestReleaseVersion } from "./releases";
 import { Coverage, coverageBetween, formatDurationMinutes } from "./report";
 import { formatEastern } from "./time";
-import { Env, EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, MonitorSnapshot } from "./types";
+import { Env, EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, HeartbeatMonitors, MonitorSnapshot } from "./types";
 
 const EPISODE_WINDOW_DAYS = 14;
 const COVERAGE_WINDOW_DAYS = 7;
@@ -150,9 +151,9 @@ function deliveryNote(env: Env): string {
 <p>Emailed: ${escapeHtml(emailed.join("; "))}.<br>Shown only here while being tuned: ${escapeHtml(dashboardOnly.map(signalLabel).join("; "))}.</p>`;
 }
 
-function parseMonitors(json: string): Partial<MonitorSnapshot> {
+function parseMonitors(json: string): HeartbeatMonitors {
   try {
-    return JSON.parse(json);
+    return JSON.parse(json) ?? {};
   } catch {
     return {};
   }
@@ -160,18 +161,50 @@ function parseMonitors(json: string): Partial<MonitorSnapshot> {
 
 const CHECKS = Object.keys(MONITOR_LABELS) as (keyof MonitorSnapshot)[];
 
-/** A check that once reported for this Mac and now doesn't is failing, not unchecked. */
-function isLost(monitors: Partial<MonitorSnapshot>, key: keyof MonitorSnapshot, lost: Set<string>): boolean {
-  return (monitors[key] === null || monitors[key] === undefined) && lost.has(key);
+interface FailingCheck {
+  mac_id: string;
+  monitor_key: string;
+  is_healthy: number;
+  pending_since: number | null;
 }
 
-function renderChecks(monitors: Partial<MonitorSnapshot>, lost: Set<string>): string {
+type CheckStatus = "healthy" | "failing" | "lost" | "unchecked" | "pending";
+
+interface DashboardCheck {
+  label: string;
+  status: CheckStatus;
+  separateSpace?: boolean;
+}
+
+function dashboardChecks(device: MacRow, states: Map<string, FailingCheck> | undefined): DashboardCheck[] {
+  const monitors = parseMonitors(device.monitors_json);
+  if (device.kind === "phone") {
+    return PHONE_CHECKS.map((check) => {
+      const state = states?.get(check.key);
+      const reading = phoneReading(check, monitors);
+      let status: CheckStatus = reading?.healthy ? "healthy" : "unchecked";
+      if (state?.is_healthy === 0) status = reading ? "failing" : "lost";
+      else if (state?.pending_since != null) status = "pending";
+      return { label: check.label, status, separateSpace: check.key === "separateSpacePresent" };
+    });
+  }
   return CHECKS.map((key) => {
-    const label = escapeHtml(MONITOR_LABELS[key]);
-    const healthy = monitors[key];
-    if (isLost(monitors, key, lost)) return `<span class="bad">✗ ${label}: can no longer be checked</span>`;
-    if (healthy === null || healthy === undefined) return `<span class="muted">? ${label}: not checked</span>`;
-    return healthy ? `<span class="ok">✓ ${label}</span>` : `<span class="bad">✗ ${label}</span>`;
+    const reading = monitors[key];
+    const status = reading == null ? (states?.has(key) ? "lost" : "unchecked") : reading ? "healthy" : "failing";
+    return { label: MONITOR_LABELS[key], status };
+  });
+}
+
+function renderChecks(checks: DashboardCheck[]): string {
+  return checks.map(({ label, status, separateSpace }) => {
+    const name = escapeHtml(separateSpace && status !== "failing" ? "Separate space" : label);
+    switch (status) {
+      case "lost": return `<span class="bad">✗ ${name}: can no longer be checked</span>`;
+      case "unchecked": return `<span class="muted">? ${name}: not checked</span>`;
+      case "pending": return `<span class="muted">? ${name}: checking</span>`;
+      case "healthy": return `<span class="ok">✓ ${separateSpace ? "No separate space detected" : name}</span>`;
+      case "failing": return `<span class="bad">✗ ${name}</span>`;
+    }
   }).join("<br>");
 }
 
@@ -412,12 +445,18 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
     "SELECT mac_name, uninstalled_at FROM mac_uninstall_state WHERE account_id = ?"
   ).bind(accountId).all<{ mac_name: string; uninstalled_at: number }>();
 
-  // Checks the server last recorded as failing, per Mac.
+  // Phone EverAccountable checks can be pending until their grace period expires.
   const { results: failingChecks } = await env.DB.prepare(
-    "SELECT mac_id, monitor_key FROM mac_monitor_states WHERE account_id = ? AND is_healthy = 0"
-  ).bind(accountId).all<{ mac_id: string; monitor_key: string }>();
-  const lostFor = (macId: string) =>
-    new Set(failingChecks.filter((r) => r.mac_id === macId).map((r) => r.monitor_key));
+    `SELECT mac_id, monitor_key, is_healthy, pending_since FROM mac_monitor_states
+     WHERE account_id = ? AND (is_healthy = 0 OR pending_since IS NOT NULL)`
+  ).bind(accountId).all<FailingCheck>();
+  const checkStates = new Map<string, Map<string, FailingCheck>>();
+  for (const state of failingChecks) {
+    let deviceStates = checkStates.get(state.mac_id);
+    if (!deviceStates) checkStates.set(state.mac_id, deviceStates = new Map());
+    deviceStates.set(state.monitor_key, state);
+  }
+  const checksByDevice = new Map(macs.map((m) => [m.mac_id, dashboardChecks(m, checkStates.get(m.mac_id))]));
 
   const { results: sleeps } = await env.DB.prepare(
     "SELECT mac_id, kind, received_at FROM mac_power_notices WHERE account_id = ? AND kind != 'wake'"
@@ -454,18 +493,11 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
   const problems = [
     ...uninstalls.map((u) => `Nightloch was uninstalled from ${u.mac_name} on ${formatEasternDateTime(u.uninstalled_at)}`),
     ...gaps.map((g) => `No Heartbeats from ${macLabel(g)} since ${formatEasternDateTime(g.gap_started_at ?? g.alert_sent_at)}`),
-    ...macs.flatMap((m) => {
-      if (m.kind === "phone") return [];
-      const monitors = parseMonitors(m.monitors_json);
-      const lost = lostFor(m.mac_id);
-      return CHECKS.flatMap((key) =>
-        monitors[key] === false
-          ? [`${MONITOR_LABELS[key]} is failing on ${macLabel(m)}`]
-          : isLost(monitors, key, lost)
-            ? [`${MONITOR_LABELS[key]} can no longer be checked on ${macLabel(m)}`]
-            : []
-      );
-    }),
+    ...macs.flatMap((m) => checksByDevice.get(m.mac_id)!.flatMap(({ label, status, separateSpace }) => {
+      if (status === "lost") return [`${separateSpace ? "Separate space" : label} can no longer be checked on ${macLabel(m)}`];
+      if (status === "failing") return [`${label}${separateSpace ? "" : " is failing"} on ${macLabel(m)}`];
+      return [];
+    })),
     ...open
       .filter((e) => e.ended_at === null && !endsOnRecovery(e.signal) && nowSec <= sightingDeadline(e))
       .map((e) => `${signalLabel(e.signal)}: ${e.subject}, last seen ${formatEasternDateTime(e.last_seen_at)}`),
@@ -489,7 +521,7 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
         : `${ageMin} min ago`;
       const c = coverage.find((row) => row.mac_id === m.mac_id);
       const time = c ? renderCoverage(c) : "";
-      const checks = m.kind === "phone" ? "—" : renderChecks(parseMonitors(m.monitors_json), lostFor(m.mac_id));
+      const checks = renderChecks(checksByDevice.get(m.mac_id)!);
       return `<tr><td>${escapeHtml(macLabel(m))}</td><td>${DEVICE_KIND_LABEL[m.kind]}</td><td>${escapeHtml(formatEasternDateTime(m.received_at))}<br><span class="muted">${escapeHtml(state)}</span></td><td>${time}</td><td>${checks}</td></tr>`;
     });
   const pastRows = pastCoverage.map((row) =>

@@ -135,7 +135,7 @@ export async function recordHealthTransition(
   db: D1Database,
   nowSec: number,
   mac: Device,
-  transition: MonitorTransition,
+  transition: Pick<MonitorTransition, "isHealthy" | "label">,
   signal: RecoverySignal,
   delivery: Delivery
 ): Promise<void> {

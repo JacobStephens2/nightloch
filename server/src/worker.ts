@@ -21,6 +21,7 @@ import { prepareHeartbeat } from "./heartbeats";
 import { Interval } from "./intervals";
 import { authenticateDevice, DEVICE_KIND_LABEL, Device } from "./macs";
 import { defaultOnionooFetcher, getRelayStateForAgent, refreshTorRelays } from "./onionoo";
+import { processPhoneMonitorTransitions } from "./phoneMonitors";
 import { refreshLatestRelease, RELEASE_REFRESH_CRON } from "./releases";
 import { prepareCoverage, REPORT_HISTORY_DAYS, rollupAndPrune, sendWeeklyReports } from "./report";
 import {
@@ -244,18 +245,20 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           );
         }
 
-        const transitions = mac.kind === "phone" ? [] : await processMonitorTransitions(
-          env.DB,
-          nowSec,
-          mac,
-          payload.monitors
-        );
+        const monitors = payload.monitors ?? {};
+        const transitions = mac.kind === "phone"
+          ? (await processPhoneMonitorTransitions(env.DB, nowSec, mac, monitors)).map((t) => ({
+              ...t, signal: t.delivery === "email" ? "monitor_down" as const : "nightloch_health" as const,
+            }))
+          : (await processMonitorTransitions(env.DB, nowSec, mac, monitors)).map((t) => {
+              const signal = isNightlochHealth(t.monitorKey) ? "nightloch_health" : "monitor_down";
+              // EverAccountable and SIP always email (ADR 0004).
+              const delivery = signal === "monitor_down" ? "email" : deliveryFor(env, signal);
+              return { ...t, signal, delivery } as const;
+            });
         for (const t of transitions) {
-          const signal = isNightlochHealth(t.monitorKey) ? "nightloch_health" : "monitor_down";
-          // EverAccountable and SIP always email (ADR 0004).
-          const delivery = signal === "monitor_down" ? "email" : deliveryFor(env, signal);
-          await recordHealthTransition(env.DB, nowSec, mac, t, signal, delivery);
-          if (delivery === "dashboard") {
+          await recordHealthTransition(env.DB, nowSec, mac, t, t.signal, t.delivery);
+          if (t.delivery === "dashboard") {
             continue;
           }
           const text = t.isHealthy
