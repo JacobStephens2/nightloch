@@ -7,7 +7,7 @@ import heartbeatContract from "../../contracts/heartbeat.json";
 import wakeContract from "../../contracts/wake.json";
 import { signPayload } from "../src/hmac";
 import { escapeHtml } from "../src/html";
-import { BLIND_SPOTS, Clock, EmailMessage, Env, MailSender } from "../src/types";
+import { Clock, EmailMessage, Env, MailSender } from "../src/types";
 import { createWorker } from "../src/worker";
 import { meterD1 } from "./meter-d1";
 
@@ -91,7 +91,7 @@ describe("Partner dashboard and dashboard-only delivery", () => {
 
   beforeEach(async () => {
     await env.DB.exec(
-      "DELETE FROM partners; DELETE FROM heartbeats; DELETE FROM episodes; DELETE FROM account_config_baseline; DELETE FROM mac_monitor_states;"
+      "DELETE FROM partners; DELETE FROM heartbeats; DELETE FROM episodes; DELETE FROM account_config_baseline; DELETE FROM mac_monitor_states; DELETE FROM account_report_state;"
     );
     await env.DB
       .prepare("INSERT INTO partners (name, email, is_primary, active) VALUES (?, ?, 1, 1)")
@@ -245,7 +245,8 @@ describe("Partner dashboard and dashboard-only delivery", () => {
 
   it("doesn't list Blind Spots on the dashboard, so it gives no ideas for getting around Nightloch", async () => {
     const mail = new FakeMailSender();
-    const worker = createWorker({ clock: new FakeClock(T0), mailSender: mail });
+    const clock = new FakeClock(Date.parse("2026-12-14T01:00:00Z") / 1000);
+    const worker = createWorker({ clock, mailSender: mail, onionooFetcher: async () => '{"relays":[]}' });
     await worker.fetch(formPost("/login", { email: "partner@example.com" }), makeWorkerEnv());
     const signIn = await worker.fetch(formPost("/auth", { token: linkTokenFrom(mail.sent[mail.sent.length - 1]) }), makeWorkerEnv());
     const cookie = (signIn.headers.get("Set-Cookie") ?? "").split(";")[0];
@@ -253,7 +254,12 @@ describe("Partner dashboard and dashboard-only delivery", () => {
       await worker.fetch(new Request("https://app.nightloch.com/dashboard", { headers: { Cookie: cookie } }), makeWorkerEnv())
     ).text();
     expect(html).not.toContain("can't see");
-    for (const spot of BLIND_SPOTS) expect(html).not.toContain(escapeHtml(spot));
+    expect(html).not.toContain("Blind Spots");
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    const report = mail.sent.find(({ subject }) => subject.startsWith("Weekly Accountability Report"));
+    const blindSpots = report?.text.split("Blind Spots (a clean report is never proof against these):\n")[1];
+    expect(blindSpots).toBeTruthy();
+    for (const line of blindSpots!.split("\n")) expect(html).not.toContain(escapeHtml(line.trim().slice(2)));
   });
 
   it("summarises dashboard-only episodes in the weekly Report as a count, without their details", async () => {
