@@ -29,7 +29,17 @@ public struct OfflineTracker: Sendable {
         self.maxHeldHeartbeats = maxHeldHeartbeats
     }
 
-    public mutating func poll(connected: Bool, at now: Date) {
+    /// What to tell the server: every outage it hasn't been told about, and any still
+    /// under way. Once that ends it's reported again with the same start, which replaces it.
+    public var reportable: [OfflinePeriod] {
+        guard let current, current.endedAt > current.startedAt else { return unreported }
+        return unreported + [current]
+    }
+
+    /// Returns true when the Mac has just reconnected.
+    @discardableResult
+    public mutating func poll(connected: Bool, at now: Date) -> Bool {
+        let wasOffline = current != nil
         if let open = current {
             let sinceLastPoll = now.timeIntervalSince(open.endedAt)
             if sinceLastPoll >= 0 && sinceLastPoll <= Self.longestPollBreak {
@@ -43,6 +53,9 @@ public struct OfflineTracker: Sendable {
         } else if current == nil {
             current = OfflinePeriod(startedAt: now, endedAt: now)
         }
+        let reconnected = connected && wasOffline
+        if reconnected { heldHeartbeats = 0 }
+        return reconnected
     }
 
     public mutating func reportDelivered() {
@@ -50,9 +63,11 @@ public struct OfflineTracker: Sendable {
         heldHeartbeats = 0
     }
 
-    /// The next Heartbeat settles the gap, so it waits for the report. Returns
-    /// true once it has waited long enough and should be sent anyway.
-    public mutating func reportFailed() -> Bool {
+    /// The next Heartbeat or wake report settles the gap, so it waits for this one.
+    /// Returns true once it has waited long enough and should be sent anyway. Only tries
+    /// since the Mac last reconnected count. With no network, nothing else could be sent either.
+    public mutating func reportFailed(connected: Bool) -> Bool {
+        guard connected else { return false }
         heldHeartbeats += 1
         return heldHeartbeats > maxHeldHeartbeats
     }

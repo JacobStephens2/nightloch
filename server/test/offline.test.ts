@@ -111,6 +111,23 @@ describe("Losing the network", () => {
       "SELECT SUM(explained_sleep_minutes) AS sleep, SUM(unexplained_gap_minutes) AS gap, SUM(offline_minutes) AS offline FROM mac_coverage_rollups"
     ).first();
 
+  it("explains a gap of sleep and offline time from a report sent during the outage and again after it", async () => {
+    const { beat, offline, post, view } = setup();
+    const wake = t0 + 60 * MIN;
+    await beat(t0);
+    const before: [number, number] = [t0 + MIN, t0 + 15 * MIN];
+    await offline([before, [wake, wake + 5 * MIN]], wake + 5 * MIN);
+    await offline([[wake, wake + 20 * MIN]], wake + 20 * MIN);
+    await post("/v1/wake", {
+      ...wakeContract, timestamp: iso(wake + 20 * MIN + 5), powerEvents: [
+        { kind: "sleep", timestamp: iso(t0 + 15 * MIN) }, { kind: "wake", timestamp: iso(wake) },
+      ],
+    }, wake + 20 * MIN + 5);
+    const { html } = await view();
+    expect(html).toContain("The Mac was asleep or offline, and Nightloch kept running");
+    expect(html).not.toContain("Not covered by the Mac&#39;s power log");
+  });
+
   it("lists a gap the Mac was offline for under Other detections, with the reason", async () => {
     const { sent, post, cron, beat, view } = setup();
     await beat(t0);
