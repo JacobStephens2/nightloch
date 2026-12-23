@@ -131,9 +131,30 @@ class AppChanges(
     }
 
     @Synchronized
-    fun nextRequest(phone: PhoneEnrollment): WireRequest? = state.pending.firstOrNull()?.let { body ->
-        WireRequest.signed("/v1/app-change", body, probe.now().epochSecond, phone.signingKey, phone.phoneId)
+    fun nextRequest(phone: PhoneEnrollment): WireRequest? {
+        val current = state.pending.firstOrNull() ?: return null
+        val now = probe.now()
+        val body = withinAcceptanceWindow(current, now)
+        if (body != current) save(state.copy(pending = listOf(body) + state.pending.drop(1)))
+        return WireRequest.signed("/v1/app-change", body, now.epochSecond, phone.signingKey, phone.phoneId)
             .also { offered = body }
+    }
+
+    /**
+     * The Worker rejects a seenAt more than five minutes ahead and acknowledges
+     * one older than its retention window without storing it. A refusal stays at
+     * the head of this queue, so every later App Change would stay on the Phone.
+     * A clock correction makes the original stamp unusable; report it as inexact.
+     */
+    private fun withinAcceptanceWindow(body: String, now: Instant): String {
+        val report = JsonParser.parseString(body).asJsonObject
+        val seenAt = Instant.parse(report.get("seenAt").asString)
+        val earliest = now.minusSeconds(RETENTION_SECONDS)
+        val latest = now.plusSeconds(MAX_FUTURE_SKEW_SECONDS)
+        if (!seenAt.isBefore(earliest) && !seenAt.isAfter(latest)) return body
+        report.addProperty("seenAt", now.toString())
+        report.addProperty("timeExact", false)
+        return gson.toJson(report)
     }
 
     @Synchronized
@@ -184,4 +205,9 @@ class AppChanges(
     )
 
     private data class Recovery(val action: String, val facts: AppFacts, val body: String)
+
+    private companion object {
+        const val MAX_FUTURE_SKEW_SECONDS = 300L
+        const val RETENTION_SECONDS = 365L * 86_400L
+    }
 }

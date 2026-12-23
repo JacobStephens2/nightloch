@@ -188,6 +188,49 @@ class AppChangesTest {
     }
 
     @Test
+    fun aCorrectedClockDoesNotLeaveAnUnsendableReportBlockingLaterChanges() {
+        val changes = AppChanges(probe, file, changeIds("clock-ahead", "clock-later"))
+        changes.reconcile()
+        probe.time = Instant.parse("2026-12-15T16:00:00Z")
+        probe.install(notes)
+        changes.record(notes.packageName, added = true, replacing = false, archival = false)
+        probe.time = Instant.parse("2026-12-15T15:00:00Z")
+        val weather = AppFacts("com.example.weather", "Weather", true)
+
+        val request = checkNotNull(changes.nextRequest(phone))
+        val body = JsonParser.parseString(request.body).asJsonObject
+        val seenAt = Instant.parse(body["seenAt"].asString)
+        val signedAt = Instant.ofEpochSecond(request.headers.getValue("X-Nightloch-Timestamp").toLong())
+        assertFalse(seenAt.isAfter(signedAt.plusSeconds(300)))
+        assertFalse(body["timeExact"].asBoolean)
+        assertEquals("clock-ahead", body["changeId"].asString)
+        assertEquals(notes.packageName, body.getAsJsonObject("app")["packageName"].asString)
+        changes.accept(request)
+
+        probe.install(weather)
+        changes.record(weather.packageName, added = true, replacing = false, archival = false)
+        val later = JsonParser.parseString(checkNotNull(changes.nextRequest(phone)).body).asJsonObject
+        assertEquals(weather.packageName, later.getAsJsonObject("app")["packageName"].asString)
+    }
+
+    @Test
+    fun aReportStampedOutsideRetentionIsStillDeliveredAfterTheClockIsCorrected() {
+        val changes = AppChanges(probe, file, changeIds("clock-behind"))
+        changes.reconcile()
+        probe.time = Instant.parse("2020-01-01T00:00:00Z")
+        probe.install(notes.copy(opensWebLinks = true))
+        changes.record(notes.packageName, added = true, replacing = false, archival = false)
+        probe.time = Instant.parse("2026-12-15T15:00:00Z")
+
+        val body = JsonParser.parseString(checkNotNull(changes.nextRequest(phone)).body).asJsonObject
+        val seenAt = Instant.parse(body["seenAt"].asString)
+        assertFalse(seenAt.isBefore(probe.time.minusSeconds(365L * 86_400)))
+        assertFalse(body["timeExact"].asBoolean)
+        assertEquals("clock-behind", body["changeId"].asString)
+        assertEquals(true, body.getAsJsonObject("app")["opensWebLinks"].asBoolean)
+    }
+
+    @Test
     fun onlyAnUnrestrictedWebLinkHandlerCanOpenAnySite() {
         val browser = WebLinkHandler(exported = true, requiresPermission = false, restrictsUri = false)
         assertTrue(browser.opensAnyWebLink)
