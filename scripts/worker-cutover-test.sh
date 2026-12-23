@@ -124,7 +124,13 @@ it("preserves a sleep notice and the existing session after the switch and clean
   expect(sent).toEqual([expect.objectContaining({
     to: [partner],
     subject: "Accountability check-in needed (server config)",
-    text: "Nightloch server configuration changed:\n\nPhone Heartbeat Gap threshold added: 30 minutes.",
+    text: [
+      "Nightloch server configuration changed:\n",
+      "Phone Heartbeat Gap threshold added: 30 minutes.",
+      "Watched App packages changed:",
+      "  old: (none)",
+      "  new: org.torproject.android, org.torproject.android.nightly, org.torproject.torbrowser, org.torproject.torbrowser_alpha, org.torproject.vpn",
+    ].join("\n"),
   })]);
 });
 EOF

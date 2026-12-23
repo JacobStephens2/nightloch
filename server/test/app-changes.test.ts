@@ -482,3 +482,83 @@ it("records an App Change with a valid sub-millisecond observation timestamp", a
   expect(response.status).toBe(200);
   expect(appChanges(await (await dashboard(partner)).text())).toContain("Paper Notes");
 });
+
+it("does not report Watched App installs as Dashboard-Only Delivery", async () => {
+  const { scheduled, sent } = setup({ DASHBOARD_ONLY_SIGNALS: "" });
+  await scheduled();
+  await scheduled({ DASHBOARD_ONLY_SIGNALS: "protected_video,watched_app_install" });
+
+  expect(sent).toHaveLength(1);
+  const deliveryChange = sent[0].text.match(
+    /Signals recorded on the dashboard but no longer emailed changed:\n  old: [^\n]*\n  new: ([^\n]+)/,
+  );
+  expect(deliveryChange?.[1]).toBe("protected_video");
+});
+
+it("associates a queued exact removal after an install in the same millisecond", async () => {
+  const { checkIn, dashboard, signIn } = setup();
+  const partner = await signIn(PARTNER);
+  expect((await checkIn({
+    ...removal,
+    changeId: "remove-queued",
+    seenAt: "2026-12-15T15:09:59.123900Z",
+  })).status).toBe(200);
+  expect((await checkIn(browserInstall("install-queued", "15:09:59.123100"))).status).toBe(200);
+
+  const [episode] = watchedRows(await (await dashboard(partner)).text());
+  expect(episode).toContain("Removed <time");
+  expect(episode).toContain("We talked about this");
+});
+
+it("attaches a package-only removal received before its install at the same discovery time", async () => {
+  const { checkIn, dashboard, sent, signIn } = setup({ WATCHED_APP_PACKAGES: "example.watched" });
+  const partner = await signIn(PARTNER);
+  const discovered = {
+    ...packageOnlyRemoval,
+    app: { packageName: "example.watched" },
+    seenAt: "2026-12-15T15:10:00Z",
+  };
+  expect((await checkIn({ ...discovered, changeId: "found-remove" })).status).toBe(200);
+  expect((await checkIn({ ...discovered, changeId: "found-install", action: "install" })).status).toBe(200);
+  expect(sent).toHaveLength(1);
+  expect(sent[0].text).toContain("The exact install time is unknown.");
+  const [row] = watchedRows(await (await dashboard(partner)).text());
+  expect(row).toContain("Removal found");
+  expect(row).toContain("We talked about this");
+});
+
+it("identifies the originating Phone in Alerts when Phones share a name", async () => {
+  const { checkIn, post, request, sent, signIn } = setup();
+  const owner = await signIn(OWNER);
+  const codeResponse = await post(`${DASHBOARD}/enrollment-code`, {}, owner);
+  expect(codeResponse.status).toBe(200);
+  const code = (await codeResponse.text()).match(/<pre>([a-f0-9]{64})<\/pre>/)![1];
+  const enrolled = await request("/v1/enroll", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ code, macName: "Pocket", kind: "phone" }),
+  });
+  expect(enrolled.status).toBe(201);
+  const { macId, signingKey } = await enrolled.json() as { macId: string, signingKey: string };
+  const change = browserInstall("same-app", "15:10:00");
+  expect((await checkIn(change)).status).toBe(200);
+  expect((await checkIn(change, macId, signingKey)).status).toBe(200);
+  const alerts = sent.filter((message) => message.text.startsWith("Watched App "));
+  expect(alerts).toHaveLength(2);
+  expect(alerts[0].text).toContain(`Pocket (${PHONE_ID})`);
+  expect(alerts[1].text).toContain(`Pocket (${macId})`);
+});
+
+it("lets a Partner mark an install first reported after the Dashboard window", async () => {
+  const { advance, checkIn, dashboard, sent, signIn } = setup();
+  advance(15 * 86_400);
+  const partner = await signIn(PARTNER);
+  const late = browserInstall("older-backlog", "15:10:00");
+  expect((await checkIn(late)).status).toBe(200);
+  expect((await checkIn(late)).status).toBe(200);
+  expect(sent).toHaveLength(1);
+  expect(sent[0].text).toMatch(/Dec 15, 2026, 10:10 AM EST[\s\S]*Reported late/);
+  const rows = watchedRows(await (await dashboard(partner)).text());
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toContain("We talked about this");
+});

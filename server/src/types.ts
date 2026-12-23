@@ -23,8 +23,9 @@ export type SignalType =
 
 /** What an Episode can record: agent detections, plus gaps and failed checks the server notices. */
 export const DEVICE_ADMIN_DISABLED = "device_admin_disabled";
+export const WATCHED_APP_INSTALL = "watched_app_install";
 export type EpisodeSignal = SignalType | "heartbeat_gap" | "nightloch_health" | "monitor_down"
-  | typeof DEVICE_ADMIN_DISABLED | "watched_app_install";
+  | typeof DEVICE_ADMIN_DISABLED | typeof WATCHED_APP_INSTALL;
 
 export interface MonitorSnapshot {
   everAccountableRunning: boolean;

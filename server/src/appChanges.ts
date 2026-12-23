@@ -7,7 +7,7 @@ const APP_CHANGE_LATE_MS = 60_000;
 const CHANGE_ID = /^[a-zA-Z0-9_-]{1,128}$/;
 const PACKAGE_NAME = /^[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*$/;
 // Accept ISO instants with up to nine fractional digits. Date.parse keeps milliseconds.
-const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):\d{2}:\d{2}(?:\.(\d{1,9}))?(?:Z|[+-]\d{2}:\d{2})$/;
 const UNSAFE_TEXT = /[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu;
 
 interface AppChange {
@@ -39,14 +39,17 @@ function appText(value: string | null | undefined, limit: number): string | null
   return characters.length <= limit ? text : characters.slice(0, limit - 1).join("") + "…";
 }
 
-function observationTimeMs(value: unknown): number | null {
-  if (typeof value !== "string" || !ISO_INSTANT.test(value)) return null;
-  const instant = Date.parse(value);
-  if (!Number.isFinite(instant)) return null;
+function observationTime(value: unknown): { seenMs: number; submillisecondNs: number } | null {
+  const match = typeof value === "string" ? ISO_INSTANT.exec(value) : null;
+  if (!match) return null;
+  const seenMs = Date.parse(match[0]);
+  if (!Number.isFinite(seenMs)) return null;
   // Date.parse can roll an impossible day into the following month.
-  const day = value.slice(0, 10);
+  const day = match[0].slice(0, 10);
   const midnight = new Date(day + "T00:00:00Z").toISOString();
-  return midnight.startsWith(day) ? instant : null;
+  if (!midnight.startsWith(day)) return null;
+  const submillisecondNs = Number((match[1] ?? "").padEnd(9, "0").slice(3));
+  return { seenMs, submillisecondNs };
 }
 
 export async function recordAppChange(
@@ -72,8 +75,10 @@ export async function recordAppChange(
     return false;
   }
 
-  const seenMs = observationTimeMs(seenAt);
-  if (seenMs === null || seenMs > (nowSec + HMAC_MAX_SKEW_SECONDS) * 1000) return false;
+  const observed = observationTime(seenAt);
+  if (!observed) return false;
+  const { seenMs, submillisecondNs } = observed;
+  if (seenMs > (nowSec + HMAC_MAX_SKEW_SECONDS) * 1000) return false;
   if (seenMs < appChangeCutoffMs(nowSec)) return true;
   // The observation and request signature use the same Phone clock.
   const reportedLate = signedAtSec * 1000 - seenMs > APP_CHANGE_LATE_MS;
@@ -82,14 +87,15 @@ export async function recordAppChange(
   const { DB: db } = env;
   const insert = db.prepare(
     `INSERT INTO app_changes (account_id, phone_id, phone_name, change_id, action, package_name, display_name,
-                              opens_web_links, install_source, signing_certificate_fingerprint, seen_at_ms, time_exact, reported_late)
-     SELECT account_id, id, COALESCE(last_heartbeat_mac_name, name, 'Unnamed Phone'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                              opens_web_links, install_source, signing_certificate_fingerprint, seen_at_ms,
+                              submillisecond_ns, time_exact, reported_late)
+     SELECT account_id, id, COALESCE(last_heartbeat_mac_name, name, 'Unnamed Phone'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
      FROM macs WHERE id = ? AND account_id = ? AND kind = 'phone'
      ON CONFLICT (phone_id, change_id) DO NOTHING`
   ).bind(
     changeId, action, packageName, appText(displayName, 128), opensWebLinks == null ? null : Number(opensWebLinks),
-    appText(installSource, 255), appText(signingCertificateFingerprint, 255), seenMs, Number(timeExact), Number(reportedLate),
-    phoneId, accountId,
+    appText(installSource, 255), appText(signingCertificateFingerprint, 255), seenMs, submillisecondNs,
+    Number(timeExact), Number(reportedLate), phoneId, accountId,
   );
   const watchedInstall = action === "install" && (opensWebLinks || watchedAppPackages(env).includes(packageName));
   const [, opened] = await db.batch<{ id: number }>([

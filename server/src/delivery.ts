@@ -1,4 +1,4 @@
-import { DEVICE_ADMIN_DISABLED, Env, EpisodeSignal } from "./types";
+import { DEVICE_ADMIN_DISABLED, Env, EpisodeSignal, WATCHED_APP_INSTALL } from "./types";
 
 export type Delivery = "email" | "dashboard";
 
@@ -15,7 +15,7 @@ export const SIGNAL_LABELS: Record<EpisodeSignal, string> = {
   nightloch_health: "Nightloch's own checks failing",
   monitor_down: "EverAccountable or SIP stopped",
   [DEVICE_ADMIN_DISABLED]: "Device admin turned off",
-  watched_app_install: "Watched App installed",
+  [WATCHED_APP_INSTALL]: "Watched App installed",
 };
 
 /**
@@ -28,7 +28,7 @@ export function dashboardOnlySignals(env: Env): string[] {
   return (env.DASHBOARD_ONLY_SIGNALS ?? "")
     .split(",")
     .map((s) => s.trim())
-    .filter((s) => s.length > 0 && s !== DEVICE_ADMIN_DISABLED)
+    .filter((s) => s.length > 0 && s !== DEVICE_ADMIN_DISABLED && s !== WATCHED_APP_INSTALL)
     .sort();
 }
 
