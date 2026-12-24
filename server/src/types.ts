@@ -170,6 +170,10 @@ export type OnionooFetcher = () => Promise<string>;
 export const HEARTBEAT_GAP_THRESHOLD_SECONDS = 600;
 export const PHONE_HEARTBEAT_GAP_THRESHOLD_SECONDS = 1800;
 export const EPISODE_CLOSE_THRESHOLD_SECONDS = 1800;
+/** Macs check in about once a minute. A held Alert goes out if no check-in settles it by then. */
+export const BRIEF_STOP_HOLD_SECONDS = 120;
+/** Another stop this soon after the last one emails at once. */
+export const BRIEF_STOP_REPEAT_SECONDS = 86_400;
 export const ONIONOO_REFRESH_INTERVAL_SECONDS = 3600;
 export const HMAC_MAX_SKEW_SECONDS = 300;
 /** A detection older than this on arrival was held back because the Mac couldn't reach the server. */

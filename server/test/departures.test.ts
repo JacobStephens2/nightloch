@@ -163,9 +163,11 @@ it("keeps check-ins and Alerts working until the scheduled job completes the Dep
   expect((await checkIn()).status).toBe(200);
   expect((await change("start", monitoredUserCookie)).status).toBe(303);
 
-  advance(WEEK - 1);
+  advance(WEEK - 61);
   await scheduled();
   expect(notices()).toHaveLength(1);
+  expect((await checkIn(MAC_ID, KEY, false)).status).toBe(200);
+  advance(60);
   expect((await checkIn(MAC_ID, KEY, false)).status).toBe(200);
   expect(sent).toContainEqual(expect.objectContaining({
     to: [PARTNER, OTHER_PARTNER], text: expect.stringContaining(`EverAccountable process stopped or became unhealthy on ${MAC_NAME}`),
