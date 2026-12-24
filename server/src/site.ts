@@ -275,7 +275,7 @@ function homePage(env: Env, latestVersion: string | null): Response {
   <div class="grid">
     <div class="card"><h3>Tor</h3><p>Tor running on the Mac ${told("tor_process")}. A connection to a Tor relay ${told("tor_relay_connection")}.</p></div>
     <div class="card"><h3>Hidden from screen capture</h3><p>A window that opts out of screenshots ${told("capture_hidden_window")}. Copy-protected video, such as a streaming film, ${told("protected_video")}.</p></div>
-    <div class="card"><h3>Monitors that stop</h3><p>EverAccountable stopping or losing its Screen Recording permission ${told("monitor_down")}. The same goes for the Mac's System Integrity Protection being turned off.</p></div>
+    <div class="card"><h3>Monitors that stop</h3><p>EverAccountable staying off or losing its Screen Recording permission ${told("monitor_down")}. The same goes for the Mac's System Integrity Protection being turned off. If EverAccountable is back within about a minute, that shows on the dashboard, and a second stop in 24 hours is emailed.</p></div>
     <div class="card"><h3>Silence</h3><p>Nightloch going quiet ${told("heartbeat_gap")}, told apart from the Mac being asleep, shut down or without Wi-Fi.</p></div>
     <div class="card"><h3>Nightloch being removed</h3><p>Uninstalling it from the Mac is emailed. So is turning off its device admin permission on a phone, and any change to the server's settings.</p></div>
     <div class="card"><h3>Apps on an Android phone</h3><p>Every app installed or removed shows on the dashboard, by name. A new browser is emailed too. The Android app is in early testing.</p></div>

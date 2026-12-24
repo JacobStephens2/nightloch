@@ -586,17 +586,159 @@ describe("Seam A: Nightloch Worker + D1", () => {
         nightlochScreenRecordingGranted: false,
       },
     };
+    // The EverAccountable process gets one check-in to come back. The permissions don't.
     await signedPost(worker, "/v1/heartbeat", degraded, t0 + 60);
-    expect(mail.sent).toHaveLength(3);
+    expect(mail.sent).toHaveLength(2);
 
     clock.advanceSeconds(60);
     await signedPost(worker, "/v1/heartbeat", degraded, t0 + 120);
     expect(mail.sent).toHaveLength(3);
+    expect(mail.sent[2].text).toContain("EverAccountable process stopped");
 
     clock.advanceSeconds(60);
     await signedPost(worker, "/v1/heartbeat", heartbeatContract, t0 + 180);
     expect(mail.sent).toHaveLength(6);
     expect(mail.sent[3].text).toContain("recovered");
+  });
+
+  describe("EverAccountable stopping briefly on a Mac", () => {
+    const t0 = Math.floor(new Date(heartbeatContract.timestamp).getTime() / 1000);
+    const minuteJob = {} as ScheduledController;
+
+    async function setup(transport?: MailSender) {
+      const clock = new FakeClock(t0);
+      const mail = new FakeMailSender();
+      const worker = createWorker({ clock, mailSender: transport ?? mail, onionooFetcher: async () => '{"relays":[]}' });
+      let at = t0;
+      const wait = (seconds: number) => { at += seconds; clock.advanceSeconds(seconds); };
+      const beat = async (monitors: Record<string, boolean | undefined> = {}) => {
+        const payload = { ...heartbeatContract, activeDetections: [], monitors: { ...heartbeatContract.monitors, ...monitors } };
+        expect((await signedPost(worker, "/v1/heartbeat", payload, at)).status).toBe(200);
+      };
+      const notice = async () => expect((await signedPost(worker, "/v1/notice", noticeSleepContract, at)).status).toBe(200);
+      const minute = () => worker.scheduled(minuteJob, makeWorkerEnv());
+      const episodes = async () => (await env.DB.prepare(
+        "SELECT ended_at - started_at AS secs, delivery, monitor_alert_due_at AS due FROM episodes WHERE signal = 'monitor_down' ORDER BY id"
+      ).all()).results;
+      await beat();
+      await minute();
+      const texts = () => mail.sent.map((m) => m.text);
+      return { beat, episodes, minute, notice, texts, wait };
+    }
+    const off = { everAccountableRunning: false };
+
+    it("records it without an email when it's back by the next check-in", async () => {
+      const { beat, episodes, minute, texts, wait } = await setup();
+      wait(60);
+      await beat(off);
+      await minute();
+      wait(69);
+      await beat();
+      wait(600);
+      await minute();
+      expect(texts()).toEqual([]);
+      expect(await episodes()).toEqual([{ secs: 69, delivery: "dashboard", due: null }]);
+    });
+
+    it("emails the time it stopped if it's still off at the next check-in, then the recovery", async () => {
+      const { beat, episodes, minute, texts, wait } = await setup();
+      wait(60);
+      await beat(off);
+      expect(texts()).toEqual([]);
+      wait(60);
+      await beat(off);
+      await minute();
+      const stoppedAt = new Date((t0 + 60) * 1000).toISOString();
+      expect(texts()).toEqual([expect.stringMatching(new RegExp(`EverAccountable process stopped or became unhealthy on .* at ${stoppedAt}`))]);
+      wait(60);
+      await beat(off);
+      await minute();
+      expect(texts()).toHaveLength(1);
+      wait(60);
+      await beat();
+      expect(texts()).toEqual([expect.anything(), expect.stringContaining("EverAccountable process recovered")]);
+      expect(await episodes()).toEqual([{ secs: 180, delivery: "email", due: null }]);
+    });
+
+    it("emails if the Mac then goes silent, even after saying it's going to sleep", async () => {
+      const { beat, minute, notice, texts, wait } = await setup();
+      wait(60);
+      await beat(off);
+      wait(60);
+      await notice();
+      await minute();
+      expect(texts()).toEqual([]);
+      wait(60);
+      await minute();
+      expect(texts()).toEqual([expect.stringContaining("EverAccountable process stopped")]);
+      wait(60);
+      await minute();
+      expect(texts()).toHaveLength(1);
+    });
+
+    it("emails a second stop within 24 hours at once, but not one after a quiet day", async () => {
+      const { beat, texts, wait } = await setup();
+      for (const seconds of [60, 86_401]) {
+        wait(seconds);
+        await beat(off);
+        wait(60);
+        await beat();
+      }
+      expect(texts()).toEqual([]);
+      wait(86_400);
+      await beat(off);
+      expect(texts()).toEqual([expect.stringContaining("EverAccountable process stopped")]);
+      wait(60);
+      await beat();
+      expect(texts()).toEqual([expect.anything(), expect.stringContaining("EverAccountable process recovered")]);
+    });
+
+    it("doesn't wait when the reading goes missing, or for SIP and the Screen Recording permission", async () => {
+      const { beat, texts, wait } = await setup();
+      wait(60);
+      await beat({ everAccountableRunning: undefined, everAccountableScreenRecordingGranted: false, sipEnabled: false });
+      expect(texts()).toEqual([
+        expect.stringContaining("EverAccountable process stopped"),
+        expect.stringContaining("EverAccountable Screen Recording permission stopped"),
+        expect.stringContaining("System Integrity Protection (SIP) stopped"),
+      ]);
+    });
+
+    it("tries again when a held Alert can't be sent", async () => {
+      let refuse = true;
+      const sent: string[] = [];
+      const { beat, minute, wait } = await setup({
+        send: async (message: EmailMessage) => {
+          if (refuse) throw new Error("mail provider is down");
+          sent.push(message.text);
+        },
+      } as MailSender);
+      wait(60);
+      await beat(off);
+      wait(60);
+      await beat(off);
+      refuse = false;
+      wait(60);
+      await minute();
+      await minute();
+      expect(sent).toEqual([expect.stringContaining("EverAccountable process stopped")]);
+    });
+
+    it("tells Partners once that brief stops are no longer emailed", async () => {
+      const { minute, texts } = await setup();
+      const { snapshot_json } = (await env.DB.prepare("SELECT snapshot_json FROM account_config_baseline").first<{ snapshot_json: string }>())!;
+      const { briefStop: _, ...before } = JSON.parse(snapshot_json);
+      await env.DB.prepare("UPDATE account_config_baseline SET config_hash = 'old', snapshot_json = ?").bind(JSON.stringify(before)).run();
+      await minute();
+      await minute();
+      expect(texts()).toEqual([
+        "Nightloch server configuration changed:\n\n" +
+        "EverAccountable stopping on a Mac is no longer always emailed. If it's running again by the Mac's next check-in, " +
+        "about a minute later, the stop is only shown on the Dashboard and counted in the weekly Report. " +
+        "It's emailed if EverAccountable is still off at that check-in, if there's no check-in within 2 minutes, " +
+        "or if it had already stopped in the past 24 hours.",
+      ]);
+    });
   });
 
   it("treats a check that stops reporting as failing, but not one that never reported (#8)", async () => {

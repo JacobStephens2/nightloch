@@ -130,6 +130,10 @@ it("preserves a sleep notice and the existing session after the switch and clean
       "Watched App packages changed:",
       "  old: (none)",
       "  new: example.watched",
+      "EverAccountable stopping on a Mac is no longer always emailed. If it's running again by the Mac's next check-in, " +
+      "about a minute later, the stop is only shown on the Dashboard and counted in the weekly Report. " +
+      "It's emailed if EverAccountable is still off at that check-in, if there's no check-in within 2 minutes, " +
+      "or if it had already stopped in the past 24 hours.",
     ].join("\n"),
   })]);
 });

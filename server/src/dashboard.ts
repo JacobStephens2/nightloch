@@ -16,7 +16,7 @@ import { PHONE_CHECKS, PHONE_DASHBOARD_ONLY_CHECKS, phoneReading } from "./phone
 import { latestReleaseVersions, ReleaseVersions } from "./releases";
 import { Coverage, coverageBetween, formatDurationMinutes } from "./report";
 import { formatAppChangeTime, formatEastern } from "./time";
-import { DEVICE_ADMIN_DISABLED, Env, EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, HeartbeatMonitors, MonitorSnapshot, WATCHED_APP_INSTALL } from "./types";
+import { BRIEF_STOP_REPEAT_SECONDS, DEVICE_ADMIN_DISABLED, Env, EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, HeartbeatMonitors, MonitorSnapshot, WATCHED_APP_INSTALL } from "./types";
 
 const EPISODE_WINDOW_DAYS = 14;
 const COVERAGE_WINDOW_DAYS = 7;
@@ -183,7 +183,7 @@ function signalLabel(signal: string): string {
   return SIGNAL_LABELS[signal as EpisodeSignal] ?? signal;
 }
 
-function deliveryNote(env: Env, hasPhone: boolean): string {
+function deliveryNote(env: Env, hasMac: boolean, hasPhone: boolean): string {
   const dashboardOnly = dashboardOnlySignals(env);
   const stillEmailed = (Object.keys(SIGNAL_LABELS) as EpisodeSignal[])
     .filter((signal) => signal !== WATCHED_APP_INSTALL)
@@ -197,8 +197,10 @@ function deliveryNote(env: Env, hasPhone: boolean): string {
     ? `<br>Shown only here while being tuned: ${escapeHtml(dashboardOnly.map(signalLabel).join("; "))}.` : "";
   const phone = hasPhone
     ? `<br>Phone checks shown only here: ${escapeHtml(PHONE_DASHBOARD_ONLY_CHECKS.map(({ label }) => label).join("; "))}.` : "";
+  const briefStop = hasMac
+    ? `<br>If EverAccountable stops on a Mac but is running again by the next check-in, about a minute later, it shows only here. A second stop within ${BRIEF_STOP_REPEAT_SECONDS / 3600} hours is emailed.` : "";
   return `<h2>What gets emailed</h2>
-<p>Emailed: ${escapeHtml(emailed.join("; "))}.${tuned}${phone}</p>`;
+<p>Emailed: ${escapeHtml(emailed.join("; "))}.${briefStop}${tuned}${phone}</p>`;
 }
 
 function parseMonitors(json: string): HeartbeatMonitors {
@@ -641,7 +643,7 @@ ${renderVersionChanges(await macVersionChanges(env.DB, accountId), macLabels)}
 ${await renderPartners(env, viewer, nowSec)}
 ${await renderAccountDeparture(env.DB, viewer, nowSec)}
 ${renderFalseAlarms(falseAlarms, episodeMacLabel, nowSec)}
-${deliveryNote(env, registeredDevices.some((device) => device.kind === "phone"))}
+${deliveryNote(env, registeredDevices.some((device) => device.kind === "mac"), registeredDevices.some((device) => device.kind === "phone"))}
 <p class="muted">Times are Eastern. Episodes based on sightings close after ${EPISODE_CLOSE_MINUTES} minutes without a new sighting.${episodes.length === EPISODE_LIMIT ? ` Only ${EPISODE_LIMIT} entries are shown; older false alarms are left out first.` : ""}</p>`,
     200,
     SAME_ORIGIN_FORMS
