@@ -45,11 +45,58 @@ final class OfflineTests: XCTestCase {
 
     func testHeartbeatWaitsForTheReportButNotForever() {
         var tracker = OfflineTracker(maxHeldHeartbeats: 2)
-        XCTAssertFalse(tracker.reportFailed())
-        XCTAssertFalse(tracker.reportFailed())
-        XCTAssertTrue(tracker.reportFailed())
+        XCTAssertFalse(tracker.reportFailed(connected: true))
+        XCTAssertFalse(tracker.reportFailed(connected: true))
+        XCTAssertTrue(tracker.reportFailed(connected: true))
         tracker.reportDelivered()
-        XCTAssertFalse(tracker.reportFailed())
+        XCTAssertFalse(tracker.reportFailed(connected: true))
+    }
+
+    // On 2026-12-22 the Mac woke from sleep with no network. A minute of tries used up the
+    // wait, so the wake report went first and the server never saw why the Mac was silent.
+    func testTriesWithNoNetworkDoNotUseUpTheWait() {
+        var tracker = OfflineTracker(maxHeldHeartbeats: 2)
+        for _ in 0..<100 { XCTAssertFalse(tracker.reportFailed(connected: false)) }
+        XCTAssertFalse(tracker.reportFailed(connected: true))
+        XCTAssertFalse(tracker.reportFailed(connected: true))
+        XCTAssertTrue(tracker.reportFailed(connected: true))
+    }
+
+    func testEachReconnectionGetsTheFullWait() {
+        var tracker = OfflineTracker(maxHeldHeartbeats: 1)
+        XCTAssertFalse(tracker.reportFailed(connected: true))
+        XCTAssertTrue(tracker.reportFailed(connected: true))
+        tracker.poll(connected: false, at: at(0))
+        XCTAssertFalse(tracker.reportFailed(connected: false))
+        tracker.poll(connected: true, at: at(5))
+        XCTAssertFalse(tracker.reportFailed(connected: true))
+        XCTAssertTrue(tracker.reportFailed(connected: true))
+    }
+
+    // The network can return while a message is being sent, before the next poll notices.
+    func testAnOutageStillUnderWayIsReported() {
+        var tracker = OfflineTracker()
+        tracker.poll(connected: false, at: at(0))
+        XCTAssertEqual(tracker.reportable, [])
+        tracker.poll(connected: false, at: at(5))
+        tracker.poll(connected: false, at: at(700)) // Asleep in between
+        tracker.poll(connected: false, at: at(705))
+        XCTAssertEqual(tracker.reportable, [period(0, 5), period(700, 705)])
+        tracker.reportDelivered()
+        XCTAssertEqual(tracker.reportable, [period(700, 705)])
+        tracker.poll(connected: true, at: at(710))
+        XCTAssertEqual(tracker.reportable, [period(700, 710)], "same start, so the server replaces it")
+    }
+
+    func testReconnectingIsNoticedEvenWithOlderOfflineTimeWaiting() {
+        var tracker = OfflineTracker()
+        XCTAssertFalse(tracker.poll(connected: true, at: at(0)))
+        XCTAssertFalse(tracker.poll(connected: false, at: at(5)))
+        XCTAssertFalse(tracker.poll(connected: false, at: at(10)))
+        XCTAssertFalse(tracker.poll(connected: false, at: at(700)))
+        XCTAssertEqual(tracker.unreported, [period(5, 10)])
+        XCTAssertTrue(tracker.poll(connected: true, at: at(705)))
+        XCTAssertFalse(tracker.poll(connected: true, at: at(710)))
     }
 
     func testOfflineReportMatchesSharedContract() throws {

@@ -60,3 +60,19 @@ This stops dismissal through the Dashboard only. The Monitored User runs the ser
 ## Amendment, 2026-12-22: delivery for Phone checks
 
 Phone EverAccountable outages that pass the ten-minute grace period always email. Separate-space detections and loss of a Phone's battery exemption use Dashboard-Only Delivery. The Dashboard explains these rules. The server ignores Phone EverAccountable and separate-space entries in `DASHBOARD_ONLY_SIGNALS`. The `nightloch_health` setting controls Mac health checks.
+
+## Amendment, 2026-12-24: a brief EverAccountable stop on a Mac isn't emailed
+
+EverAccountable crashed on a Mac, and macOS restarted it about three seconds later. A check-in landed in those seconds, so Partners got a "stopped" email, and a "recovered" email a minute after it. The Alert was true, but it read as tampering. Phones already wait ten minutes before counting EverAccountable as off.
+
+When a Mac first reports EverAccountable isn't running, the server now records the Episode as Dashboard-Only and holds the Alert. **It's emailed if any of these is true:**
+
+- EverAccountable is still off at the next check-in, about a minute later.
+- No check-in settles it within two minutes. Going silent after the stop doesn't cancel the Alert, and neither does a sleep or shutdown notice.
+- EverAccountable had already stopped on that Mac in the past 24 hours. That emails at once.
+
+Otherwise the Episode stays on the Dashboard under "Needs a conversation" and in the Report's count. SIP, EverAccountable's Screen Recording permission, and a reading that goes missing still email at once.
+
+The cost: someone can stop EverAccountable for under a minute, once a day, and Partners see it only on the Dashboard. We accepted that because the check only samples once a minute, so it never caught every stop that short. Ten minutes, as on Phones, was rejected: a Mac's check-ins are more frequent, and ten unwatched minutes is too long.
+
+Partners of every Account get a config-change Alert describing the rule when it takes effect, and again if its limits change.

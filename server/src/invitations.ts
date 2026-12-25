@@ -10,7 +10,7 @@ const INVITATION_TTL_DAYS = INVITATION_TTL_SECONDS / 86_400;
 export const MAX_NAME_LENGTH = 80;
 const MAX_NOTIFICATION_ROUNDS = 3;
 const PRIVACY_URL = "https://nightloch.com/privacy";
-const WATCHDOG_GUIDE_URL = "https://github.com/JacobStephens2/nightloch/blob/main/docs/partner-watchdog-guide.md";
+export const WATCHDOG_GUIDE_URL = "https://github.com/JacobStephens2/nightloch/blob/main/docs/partner-watchdog-guide.md";
 
 /** The mailbox an address delivers to: no "+tag", and no dots for Gmail. */
 function mailbox(email: string): string {

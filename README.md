@@ -8,11 +8,11 @@ Filters and screen-capture accountability apps such as EverAccountable work well
 
 - Tor running, or connections to Tor relays
 - Content hidden from screen capture: windows that opt out of capture, and copy-protected video
-- EverAccountable stopping or losing its Screen Recording permission, and System Integrity Protection being turned off
+- EverAccountable stopping or losing its Screen Recording permission, and System Integrity Protection being turned off. A stop that's over within about a minute only shows on the Dashboard, unless it's the second in 24 hours
 - Nightloch itself going quiet, with sleep, shutdown and lost Wi-Fi told apart from being stopped
 - Nightloch being uninstalled, or its server settings changing
 
-It never captures what's on the screen. Partners get event facts only: what, when, and which app.
+It never saves or sends a picture of the screen. Partners get event facts only: what, when, and which app.
 
 ## How it works
 

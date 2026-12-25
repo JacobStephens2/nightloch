@@ -1,6 +1,14 @@
 import { Delivery } from "./delivery";
+import { EMAIL_DELIVERY_LEASE_SECONDS, MailSenderForAccount, sendAlertEmail } from "./email";
 import { Device } from "./macs";
-import { DEVICE_ADMIN_DISABLED, EPISODE_CLOSE_THRESHOLD_SECONDS, EpisodeSignal, MonitorSnapshot } from "./types";
+import {
+  BRIEF_STOP_HOLD_SECONDS,
+  BRIEF_STOP_REPEAT_SECONDS,
+  DEVICE_ADMIN_DISABLED,
+  EPISODE_CLOSE_THRESHOLD_SECONDS,
+  EpisodeSignal,
+  MonitorSnapshot,
+} from "./types";
 
 /** Episodes written on a check transition stay open until recovery. */
 type MonitorSignal = "nightloch_health" | "monitor_down";
@@ -14,6 +22,8 @@ export interface MonitorTransition {
   monitorKey: keyof MonitorSnapshot;
   isHealthy: boolean;
   label: string;
+  /** EverAccountable was seen off, which a crash and restart also looks like. */
+  mayBeBrief: boolean;
 }
 
 export const MONITOR_LABELS: Record<keyof MonitorSnapshot, string> = {
@@ -43,7 +53,8 @@ export async function recordSighting(
   signal: string,
   subject: string,
   detail: string | null,
-  delivery: Delivery = "email"
+  delivery: Delivery = "email",
+  monitorAlertDueAt: number | null = null
 ): Promise<{ opened: boolean }> {
   const existing = await db
     .prepare(
@@ -70,10 +81,10 @@ export async function recordSighting(
 
   await db
     .prepare(
-      `INSERT INTO episodes (mac_id, account_id, mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`
+      `INSERT INTO episodes (mac_id, account_id, mac_name, signal, subject, detail, started_at, last_seen_at, ended_at, delivery, monitor_alert_due_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`
     )
-    .bind(mac.mac_id, mac.account_id, mac.mac_name, signal, subject, detail, nowSec, nowSec, delivery)
+    .bind(mac.mac_id, mac.account_id, mac.mac_name, signal, subject, detail, nowSec, nowSec, delivery, monitorAlertDueAt)
     .run();
   return { opened: true };
 }
@@ -130,7 +141,10 @@ export async function recordLateSighting(
   return { opened: true };
 }
 
-/** Opens an Episode when a check fails, and ends it on recovery. */
+/**
+ * Opens an Episode when a check fails, and ends it on recovery. Returns how this change is
+ * delivered: a first brief EverAccountable stop starts, and may end, as Dashboard-Only (ADR 0004).
+ */
 export async function recordHealthTransition(
   db: D1Database,
   nowSec: number,
@@ -138,17 +152,74 @@ export async function recordHealthTransition(
   transition: MonitorTransition,
   signal: MonitorSignal,
   delivery: Delivery
-): Promise<void> {
+): Promise<Delivery> {
   if (!transition.isHealthy) {
-    await recordSighting(db, nowSec, mac, signal, transition.label, "Stopped or became unhealthy", delivery);
-    return;
+    const held = transition.mayBeBrief && !(await stoppedRecently(db, nowSec, mac, signal, transition.label));
+    const delivered = held ? "dashboard" : delivery;
+    await recordSighting(db, nowSec, mac, signal, transition.label, "Stopped or became unhealthy", delivered,
+      held ? nowSec + BRIEF_STOP_HOLD_SECONDS : null);
+    return delivered;
   }
+  const ended = await db
+    .prepare(
+      `UPDATE episodes SET last_seen_at = ?1, ended_at = ?1,
+         monitor_alert_due_at = CASE delivery WHEN 'dashboard' THEN NULL ELSE monitor_alert_due_at END
+       WHERE mac_id = ?2 AND signal = ?3 AND subject = ?4 AND ended_at IS NULL
+       RETURNING delivery`
+    )
+    .bind(nowSec, mac.mac_id, signal, transition.label)
+    .first<{ delivery: Delivery }>();
+  return ended?.delivery ?? delivery;
+}
+
+async function stoppedRecently(
+  db: D1Database, nowSec: number, mac: Device, signal: MonitorSignal, label: string
+): Promise<boolean> {
+  const earlier = await db
+    .prepare("SELECT 1 FROM episodes WHERE mac_id = ? AND signal = ? AND subject = ? AND last_seen_at >= ? LIMIT 1")
+    .bind(mac.mac_id, signal, label, nowSec - BRIEF_STOP_REPEAT_SECONDS)
+    .first();
+  return earlier !== null;
+}
+
+/** EverAccountable is still off at the next check-in, so its held Alert is due now. */
+export async function releaseHeldMonitorAlert(db: D1Database, nowSec: number, mac: Device): Promise<void> {
   await db
     .prepare(
-      `UPDATE episodes SET last_seen_at = ?, ended_at = ?
-       WHERE mac_id = ? AND signal = ? AND subject = ? AND ended_at IS NULL`
+      `UPDATE episodes SET monitor_alert_due_at = ?1
+       WHERE mac_id = ?2 AND signal = 'monitor_down' AND subject = ?3 AND ended_at IS NULL
+         AND delivery = 'dashboard' AND monitor_alert_due_at > ?1 AND started_at < ?1`
     )
-    .bind(nowSec, nowSec, mac.mac_id, signal, transition.label)
+    .bind(nowSec, mac.mac_id, MONITOR_LABELS.everAccountableRunning)
+    .run();
+}
+
+/** Sends the oldest held Alert that's due. A failed send is retried by the minute job. */
+export async function deliverHeldMonitorAlert(
+  db: D1Database, mailSenderFor: MailSenderForAccount, nowSec: number
+): Promise<void> {
+  const leasedUntil = nowSec + EMAIL_DELIVERY_LEASE_SECONDS;
+  const alert = await db
+    .prepare(
+      `UPDATE episodes SET delivery = 'email', monitor_alert_due_at = ?1
+       WHERE id = (SELECT id FROM episodes WHERE monitor_alert_due_at <= ?2 ORDER BY monitor_alert_due_at, id LIMIT 1)
+       RETURNING id, account_id, mac_name, subject, started_at`
+    )
+    .bind(leasedUntil, nowSec)
+    .first<{ id: number; account_id: number; mac_name: string; subject: string; started_at: number }>();
+  if (!alert) return;
+  let retryAt: number | null = null;
+  try {
+    const stoppedAt = new Date(alert.started_at * 1000).toISOString();
+    await sendAlertEmail(mailSenderFor(alert.account_id), alert.mac_name,
+      `${alert.subject} stopped or became unhealthy on ${alert.mac_name} at ${stoppedAt}.`, `monitor:${alert.id}`);
+  } catch (error) {
+    console.error("could not send held Monitor Alert", error);
+    retryAt = nowSec;
+  }
+  await db
+    .prepare("UPDATE episodes SET monitor_alert_due_at = ? WHERE id = ? AND monitor_alert_due_at = ?")
+    .bind(retryAt, alert.id, leasedUntil)
     .run();
 }
 
@@ -198,7 +269,7 @@ export async function processMonitorTransitions(
         .bind(mac.mac_id, mac.account_id, mac.mac_name, key, currentHealthy ? 1 : 0, nowSec)
         .run();
       if (!currentHealthy) {
-        transitions.push({ monitorKey: key, isHealthy: false, label: MONITOR_LABELS[key] });
+        transitions.push({ monitorKey: key, isHealthy: false, label: MONITOR_LABELS[key], mayBeBrief: false });
       }
       continue;
     }
@@ -215,6 +286,8 @@ export async function processMonitorTransitions(
         monitorKey: key,
         isHealthy: currentHealthy,
         label: MONITOR_LABELS[key],
+        // A reading that's missing isn't a crash, so it doesn't wait.
+        mayBeBrief: key === "everAccountableRunning" && reported,
       });
     }
   }

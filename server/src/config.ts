@@ -3,6 +3,8 @@ import { sha256Hex } from "./crypto";
 import { dashboardOnlySignals } from "./delivery";
 import { EMAIL_DELIVERY_LEASE_SECONDS, MailSenderForAccount } from "./email";
 import {
+  BRIEF_STOP_HOLD_SECONDS,
+  BRIEF_STOP_REPEAT_SECONDS,
   EPISODE_CLOSE_THRESHOLD_SECONDS,
   Env,
   HEARTBEAT_GAP_THRESHOLD_SECONDS,
@@ -26,6 +28,8 @@ interface ConfigSnapshot {
   dashboardOnlySignals?: string[];
   /** Absent in baselines written before Watched App Alerts. */
   watchedAppPackages?: string[];
+  /** Absent in baselines from when every EverAccountable stop on a Mac was emailed. */
+  briefStop?: { holdSeconds: number; repeatSeconds: number };
   secrets: {
     RESEND_API_KEY: SecretSummary;
   };
@@ -44,7 +48,10 @@ function diffList(label: string, before: string[] = [], after: string[] = []): s
   return `${label} changed:\n  old: ${before.join(", ") || "(none)"}\n  new: ${after.join(", ") || "(none)"}`;
 }
 
-function diffConfigs(prev: ConfigSnapshot, next: ConfigSnapshot & { phoneHeartbeatGapThresholdSeconds: number }): string[] {
+function diffConfigs(
+  prev: ConfigSnapshot,
+  next: ConfigSnapshot & Required<Pick<ConfigSnapshot, "phoneHeartbeatGapThresholdSeconds" | "briefStop">>
+): string[] {
   const changes: string[] = [];
 
   if (JSON.stringify(prev.partnerEmails) !== JSON.stringify(next.partnerEmails)) {
@@ -81,6 +88,16 @@ function diffConfigs(prev: ConfigSnapshot, next: ConfigSnapshot & { phoneHeartbe
   if (deliveryChange) changes.push(deliveryChange);
   const watchedAppsChange = diffList("Watched App packages", prev.watchedAppPackages, next.watchedAppPackages);
   if (watchedAppsChange) changes.push(watchedAppsChange);
+
+  if (JSON.stringify(prev.briefStop) !== JSON.stringify(next.briefStop)) {
+    const { holdSeconds, repeatSeconds } = next.briefStop;
+    changes.push(
+      "EverAccountable stopping on a Mac is no longer always emailed. If it's running again by the Mac's next check-in, " +
+      "about a minute later, the stop is only shown on the Dashboard and counted in the weekly Report. " +
+      `It's emailed if EverAccountable is still off at that check-in, if there's no check-in within ${holdSeconds / 60} minutes, ` +
+      `or if it had already stopped in the past ${repeatSeconds / 3600} hours.`
+    );
+  }
 
   const oldResend = prev.secrets.RESEND_API_KEY;
   const newResend = next.secrets.RESEND_API_KEY;
@@ -129,6 +146,7 @@ export async function checkConfigChanges(
       episodeCloseThresholdSeconds: EPISODE_CLOSE_THRESHOLD_SECONDS,
       dashboardOnlySignals: dashboardOnly,
       watchedAppPackages: watchedPackages,
+      briefStop: { holdSeconds: BRIEF_STOP_HOLD_SECONDS, repeatSeconds: BRIEF_STOP_REPEAT_SECONDS },
       secrets: { RESEND_API_KEY: resend },
     } satisfies ConfigSnapshot;
     const snapshotJson = JSON.stringify(snapshot);

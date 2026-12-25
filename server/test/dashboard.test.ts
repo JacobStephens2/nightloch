@@ -470,18 +470,21 @@ describe("Nightloch's own health checks on dashboard-only delivery", () => {
 
   it("still emails when EverAccountable or SIP stops, or when the policy doesn't list health checks", async () => {
     const mail = new FakeMailSender();
-    const worker = createWorker({ clock: new FakeClock(T0), mailSender: mail });
+    const clock = new FakeClock(T0);
+    const worker = createWorker({ clock, mailSender: mail });
 
     await beat(worker, T0, {}, quiet);
     await beat(worker, T0, { everAccountableRunning: false, sipEnabled: false }, quiet);
+    clock.advanceSeconds(60);
+    await beat(worker, T0 + 60, { everAccountableRunning: false, sipEnabled: false }, quiet);
     expect(mail.sent.map((m) => m.text)).toEqual([
-      expect.stringContaining("EverAccountable process stopped"),
       expect.stringContaining("System Integrity Protection (SIP) stopped"),
+      expect.stringContaining("EverAccountable process stopped"),
     ]);
 
     await beat(
       worker,
-      T0,
+      T0 + 60,
       { everAccountableRunning: false, sipEnabled: false, userAgentReachable: false },
       makeWorkerEnv({ DASHBOARD_ONLY_SIGNALS: "" })
     );
@@ -712,13 +715,22 @@ describe("Dashboard priorities and Coverage", () => {
     await beat(t0, { everAccountableScreenRecordingGranted: null });
     clock.advanceSeconds(60);
     await beat(t0 + 60, { everAccountableRunning: false, everAccountableScreenRecordingGranted: null });
+    expect(mail.sent).toEqual([]);
+    const held = await view();
+    expect(held).toContain("EverAccountable process is failing on");
+    expect(held).toContain("Dashboard only");
+    expect(held).toContain("running again by the next check-in, about a minute later, it shows only here");
+    mail.sent.length = 0;
+    clock.advanceSeconds(60);
+    await beat(t0 + 120, { everAccountableRunning: false, everAccountableScreenRecordingGranted: null });
     expect(mail.sent.map((m) => m.text)).toEqual([expect.stringContaining("EverAccountable process stopped")]);
     const down = await view();
+    expect(down).not.toContain("Dashboard only");
     expect(down).toContain("EverAccountable process is failing on");
     expect(down).toContain("EverAccountable Screen Recording permission: not checked");
 
     mail.sent.length = 0;
-    clock.advanceSeconds(3600);
+    clock.advanceSeconds(3540);
     await beat(t0 + 3660, { everAccountableRunning: false, everAccountableScreenRecordingGranted: null });
     await worker.scheduled({} as ScheduledController, makeWorkerEnv());
     await beat(t0 + 3660, { everAccountableScreenRecordingGranted: null });

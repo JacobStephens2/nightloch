@@ -12,11 +12,13 @@ import { accountMailSender, AccountMailSender, formatDetectionBody, lateNote, Re
 import { handleEnrollment, pruneEnrollmentCodes } from "./enrollment";
 import {
   closeStaleEpisodes,
+  deliverHeldMonitorAlert,
   isNightlochHealth,
   processMonitorTransitions,
   recordHealthTransition,
   recordLateSighting,
   recordSighting,
+  releaseHeldMonitorAlert,
 } from "./episodes";
 import { deliverClosedGapAlert, deliverHeartbeatGapAlerts, explainGap, explainPhoneGap, heartbeatGapThreshold, prepareGapRecord, prepareOpenHeartbeatGaps, recordClosedGap, recordGap, sendGapAlert, storeOfflinePeriods } from "./gaps";
 import { prepareHeartbeat } from "./heartbeats";
@@ -332,9 +334,9 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         const transitions = mac.kind === "mac" ? await processMonitorTransitions(env.DB, nowSec, mac, monitors) : [];
         for (const t of transitions) {
           const signal = isNightlochHealth(t.monitorKey) ? "nightloch_health" : "monitor_down";
-          // EverAccountable and SIP always email (ADR 0004).
-          const delivery = signal === "monitor_down" ? "email" : deliveryFor(env, signal);
-          await recordHealthTransition(env.DB, nowSec, mac, t, signal, delivery);
+          // EverAccountable and SIP email whatever the config says, except a brief EverAccountable stop (ADR 0004).
+          const delivery = await recordHealthTransition(env.DB, nowSec, mac, t, signal,
+            signal === "monitor_down" ? "email" : deliveryFor(env, signal));
           if (delivery === "dashboard") {
             continue;
           }
@@ -342,6 +344,10 @@ export function createWorker(overrides: WorkerOverrides = {}) {
             ? `${t.label} recovered on ${payload.macName} at ${payload.timestamp}.`
             : `${t.label} stopped or became unhealthy on ${payload.macName} at ${payload.timestamp}.`;
           await sendAlertEmail(mailSender, mac.mac_name, text);
+        }
+        if (mac.kind === "mac" && !monitors.everAccountableRunning) {
+          await releaseHeldMonitorAlert(env.DB, nowSec, mac);
+          await deliverHeldMonitorAlert(env.DB, (accountId) => getMailSender(env, accountId), nowSec);
         }
 
         for (const det of payload.activeDetections ?? []) {
@@ -530,7 +536,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
       const hourly = nowDate.getUTCMinutes() === 0;
       const [, { results: [departureWork] }] = await env.DB.batch<{
         completion_due: number; notice_due: number; gap_alert_due: number; closed_gap_alert_due: number; account_notice_due: number;
-        device_admin_alert_due: number; app_alert_due: number;
+        device_admin_alert_due: number; app_alert_due: number; monitor_alert_due: number;
       }>([
         prepareOpenHeartbeatGaps(env, nowSec),
         env.DB.prepare(`SELECT
@@ -540,7 +546,8 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           EXISTS (SELECT 1 FROM mac_gap_state WHERE departure_ended_at IS NOT NULL AND email_retry_at <= ?1) AS gap_alert_due,
           EXISTS (SELECT 1 FROM episodes WHERE gap_alert_retry_at <= ?1) AS closed_gap_alert_due,
           EXISTS (SELECT 1 FROM episodes WHERE device_admin_alert_retry_at <= ?1) AS device_admin_alert_due,
-          EXISTS (SELECT 1 FROM episodes WHERE app_alert_retry_at <= ?1) AS app_alert_due`
+          EXISTS (SELECT 1 FROM episodes WHERE app_alert_retry_at <= ?1) AS app_alert_due,
+          EXISTS (SELECT 1 FROM episodes WHERE monitor_alert_due_at <= ?1) AS monitor_alert_due`
         ).bind(nowSec),
         ...(hourly ? [env.DB.prepare("DELETE FROM mac_gap_state WHERE departure_ended_at < ? AND email_retry_at IS NULL")
           .bind(nowSec - REPORT_HISTORY_DAYS * 86_400)] : []),
@@ -565,6 +572,13 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           await deliverPendingDeviceAdminAlert(env.DB, mailSenderFor, nowSec);
         } catch (err) {
           console.error("could not process device admin Alert", err);
+        }
+      }
+      if (departureWork.monitor_alert_due) {
+        try {
+          await deliverHeldMonitorAlert(env.DB, mailSenderFor, nowSec);
+        } catch (err) {
+          console.error("could not process held Monitor Alert", err);
         }
       }
       if (departureWork.app_alert_due) {

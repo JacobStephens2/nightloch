@@ -44,7 +44,9 @@ function setup(releaseFetcher?: typeof fetch) {
   const mail = new FakeMailSender();
   const worker = createWorker({ clock, mailSender: mail, releaseFetcher });
   const refreshReleases = () => worker.scheduled({ cron: "0 * * * *" } as ScheduledController, workerEnv());
-  const get = (url: string) => worker.fetch(new Request(url, { redirect: "manual" }), workerEnv());
+  const get = (url: string, envOverrides: Partial<Env> = {}) =>
+    worker.fetch(new Request(url, { redirect: "manual" }), workerEnv(envOverrides));
+  const head = (url: string) => worker.fetch(new Request(url, { method: "HEAD" }), workerEnv());
   const request = (fields: Record<string, string>, envOverrides: Partial<Env> = {}) =>
     worker.fetch(
       new Request("https://nightloch.com/request-access", {
@@ -55,7 +57,7 @@ function setup(releaseFetcher?: typeof fetch) {
       }),
       workerEnv(envOverrides)
     );
-  return { clock, get, mail, request, refreshReleases };
+  return { clock, get, head, mail, request, refreshReleases };
 }
 
 async function textAt(response: Response, selector: string): Promise<string> {
@@ -137,9 +139,80 @@ describe("nightloch.com", () => {
   it("says how to get started, in order: request access, invite a Partner, install on the Mac", async () => {
     const { get } = setup();
     const html = await (await get("https://nightloch.com/")).text();
-    const start = html.slice(html.indexOf('id="start"'), html.indexOf('id="request"'));
+    const start = html.slice(html.indexOf('id="start"'), html.indexOf('id="questions"'));
     const steps = [...start.matchAll(/<h3>([^<]+)<\/h3>/g)].map((m) => m[1]);
     expect(steps).toEqual(["Request access", "Invite a partner", "Install on your Mac"]);
+  });
+
+  it("promises an email only for checks that send one", async () => {
+    const { get } = setup();
+    const page = async (DASHBOARD_ONLY_SIGNALS: string) => (await get("https://nightloch.com/", { DASHBOARD_ONLY_SIGNALS })).text();
+    const tuned = await page("tor_relay_connection,capture_hidden_window");
+    expect(tuned).toContain("Tor running on the Mac is emailed.");
+    expect(tuned).toContain("A connection to a Tor relay shows on the dashboard.");
+    expect(tuned).toContain("A window that opts out of screenshots shows on the dashboard.");
+    expect(tuned).toContain("Some checks only show on the dashboard");
+    const all = await page("");
+    expect(all).toContain("A connection to a Tor relay is emailed.");
+    expect(all).not.toContain("Some checks only show on the dashboard");
+  });
+
+  it("says the Android app is in testing, without offering it for download", async () => {
+    const { get, refreshReleases } = setup(async () => Response.json([
+      { tag_name: "v1.2.0", draft: false, prerelease: false, published_at: "2026-11-01T00:00:00Z", assets: [{ name: "Nightloch.pkg", state: "uploaded" }] },
+      { tag_name: "android-v0.1.0", draft: false, prerelease: false, published_at: "2026-12-01T00:00:00Z", assets: [{ name: "Nightloch.apk", state: "uploaded" }] },
+    ]));
+    await refreshReleases();
+    const html = await (await get("https://nightloch.com/")).text();
+    expect(html).toContain("An Android app is in early testing.");
+    expect(html).toContain("isn't offered to new accounts yet");
+    expect(html).not.toContain("android-v0.1.0");
+  });
+
+  it("tells search engines what each page is, and which pages to leave out", async () => {
+    const { get, request, refreshReleases } = setup(async () => Response.json([
+      { tag_name: "v1.2.0", draft: false, prerelease: false, published_at: "2026-11-01T00:00:00Z", assets: [{ name: "Nightloch.pkg", state: "uploaded" }] },
+    ]));
+    await refreshReleases();
+    const sitemap = await get("https://nightloch.com/sitemap.xml");
+    expect(sitemap.headers.get("Content-Type")).toContain("application/xml");
+    const listed = [...(await sitemap.text()).matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
+    expect(listed).toEqual(["https://nightloch.com/", "https://nightloch.com/privacy"]);
+    const descriptions = new Set<string>();
+    for (const url of listed) {
+      const html = await (await get(url)).text();
+      expect(html).toContain(`<link rel="canonical" href="${url}">`);
+      expect(html).toContain(`<meta property="og:url" content="${url}">`);
+      expect(html).not.toContain("noindex");
+      const description = html.match(/<meta name="description" content="([^"]+)">/)![1];
+      expect(description.length).toBeLessThanOrEqual(160);
+      descriptions.add(description);
+    }
+    expect(descriptions.size).toBe(listed.length);
+
+    const robots = await get("https://nightloch.com/robots.txt");
+    expect(await robots.text()).toContain("Sitemap: https://nightloch.com/sitemap.xml");
+
+    const home = await (await get("https://nightloch.com/")).text();
+    const data = JSON.parse(home.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/)![1]);
+    expect(data["@graph"][1]).toMatchObject({ "@type": "SoftwareApplication", name: "Nightloch", softwareVersion: "1.2.0" });
+
+    for (const page of [await get("https://nightloch.com/nothing-here"), await request({ name: "", email: "" }), await request({ name: "Robin", email: "robin@example.org" })]) {
+      expect(await page.text()).toContain('<meta name="robots" content="noindex">');
+    }
+  });
+
+  it("answers a request for headers alone as it would the page, and serves its icon", async () => {
+    const { get, head } = setup();
+    for (const [path, status] of [["/", 200], ["/privacy", 200], ["/sitemap.xml", 200], ["/login", 404]] as const) {
+      const response = await head(`https://nightloch.com${path}`);
+      expect(response.status).toBe(status);
+      expect(await response.text()).toBe("");
+    }
+    const home = await get("https://nightloch.com/");
+    expect(home.headers.get("Content-Security-Policy")).toContain("img-src 'self'");
+    const icon = (await home.text()).match(/<link rel="icon"[^>]*href="([^"]+)"/)![1];
+    expect((await get(`https://nightloch.com${icon}`)).headers.get("Content-Type")).toBe("image/svg+xml");
   });
 
   it("sends www to the bare domain", async () => {

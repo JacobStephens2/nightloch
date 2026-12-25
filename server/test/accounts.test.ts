@@ -152,7 +152,7 @@ describe("Accounts: the single-user server becomes Account #1", () => {
     expect(mail.sent).toEqual([expect.objectContaining({
       to: [PARTNER],
       subject: "Accountability check-in needed (server config)",
-      text: "Nightloch server configuration changed:\n\nPhone Heartbeat Gap threshold added: 30 minutes.",
+      text: expect.stringMatching(/^Nightloch server configuration changed:\n\nPhone Heartbeat Gap threshold added: 30 minutes\.\nEverAccountable stopping on a Mac is no longer always emailed\. [^\n]*$/),
     })]);
   });
 
