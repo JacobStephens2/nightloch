@@ -1,4 +1,5 @@
-import { accountPath, monitoredUserEmail, normalizeEmail } from "./accounts";
+import { reserveInvitation, SIGNUP_WINDOW_SECONDS } from "./signup";
+import { accountPath, mailbox, monitoredUserEmail, normalizeEmail } from "./accounts";
 import { AuthDeps, DashboardViewer, isValidEmail, SIGN_IN_FORM_PATH, startSession } from "./auth";
 import { randomToken, sha256Hex, TOKEN_PATTERN } from "./crypto";
 import { AccountMailSender, DEFAULT_FROM_EMAIL } from "./email";
@@ -11,14 +12,6 @@ export const MAX_NAME_LENGTH = 80;
 const MAX_NOTIFICATION_ROUNDS = 3;
 const PRIVACY_URL = "https://nightloch.com/privacy";
 export const WATCHDOG_GUIDE_URL = "https://github.com/JacobStephens2/nightloch/blob/main/docs/partner-watchdog-guide.md";
-
-/** The mailbox an address delivers to: no "+tag", and no dots for Gmail. */
-function mailbox(email: string): string {
-  const [local, domain] = normalizeEmail(email).split("@");
-  const base = (local ?? "").split("+")[0];
-  const gmail = domain === "gmail.com" || domain === "googlemail.com";
-  return `${gmail ? base.replace(/\./g, "") : base}@${gmail ? "gmail.com" : domain}`;
-}
 
 function formatDay(epochSec: number): string {
   return new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "short", day: "numeric" }).format(
@@ -102,6 +95,9 @@ export async function handleInvite(request: Request, env: Env, viewer: Dashboard
   const form = await request.formData();
   const name = String(form.get("name") ?? "").trim();
   const email = normalizeEmail(String(form.get("email") ?? ""));
+  if (!await reserveInvitation(env.DB, accountId, deps.nowSec)) {
+    return refusal(accountId, "Invitation limit reached", "You have used all five invitation attempts. Try again after your first week.", 429);
+  }
   const mailSender = deps.mailSenderFor(accountId);
   const token = randomToken();
   const tokenHash = await sha256Hex(token);
@@ -258,12 +254,16 @@ export async function renderPartners(env: Env, viewer: DashboardViewer, nowSec: 
     ),
   ].join("");
 
+  const firstWeek = viewer.isMonitoredUser && await env.DB.prepare(
+    "SELECT 1 FROM signups WHERE account_id = ? AND confirmed_at > ?"
+  ).bind(accountId, nowSec - SIGNUP_WINDOW_SECONDS).first();
   const form = viewer.isMonitoredUser
     ? `<form method="post" action="${accountPath(accountId, "/dashboard/invite")}">
   <input type="text" name="name" required maxlength="${MAX_NAME_LENGTH}" placeholder="Name">
   <input type="email" name="email" required placeholder="their@email.com">
   <button type="submit">Invite as a Partner</button>
 </form>
+${firstWeek ? '<p class="muted">You have five invitation attempts in your first week, including resends.</p>' : ""}
 <p class="muted">They become a Partner only after accepting the emailed link. Every Partner is told when someone is invited and when they join.</p>`
     : "";
 
