@@ -87,7 +87,10 @@ describe("nightloch.com", () => {
     const html = await res.text();
     expect(html).toMatch(/<header[\s\S]*href="https:\/\/app\.nightloch\.com\/login"[\s\S]*<\/header>/);
     expect(html).toContain('href="https://app.nightloch.com/signup"');
-    expect(html).toContain("Free beta");
+    expect(html).toContain("Join the free beta");
+    expect(html).toContain("The Mac beta is free");
+    expect(html).toContain("10 people can join on their own in any seven days");
+    expect(html).not.toContain("Accounts are set up by request");
     expect(html).toContain('action="/request-access"');
     expect(html).toContain("https://github.com/JacobStephens2/nightloch");
   });

@@ -4,6 +4,16 @@ Accountability software for someone who wants to stop looking at pornography and
 
 Filters and screen-capture accountability apps such as EverAccountable work well until the person they protect, who usually keeps admin rights on their own Mac, finds a way around them: Tor, a window that screen capture can't see, or simply stopping the monitor. Nightloch watches for those ways around and tells the person's accountability Partners. It doesn't block anything. Anything it blocked, an admin could unblock. Instead it makes getting around the other tools visible, so the conversation happens.
 
+## Join the free Mac beta
+
+[Create your account](https://app.nightloch.com/signup) with an email address. The beta requires macOS 14.2 or later. It’s free, with no payment card or trial deadline. Android is in early testing and unavailable to new accounts.
+
+1. Open the email link within 15 minutes and confirm to create your account.
+2. Invite someone you trust as your Partner. Once they accept, generate an Enrollment Code from your Dashboard.
+3. [Install Nightloch on your Mac](#installing) and enter the code.
+
+Up to 10 people can sign up in any rolling seven days. If all spots are taken, [request access for manual review](https://nightloch.com/#request). Existing users and Partners can [sign in](https://app.nightloch.com/login) at any time.
+
 ## What it detects
 
 - Tor running, or connections to Tor relays

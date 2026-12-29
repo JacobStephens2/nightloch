@@ -12,7 +12,7 @@ import { HEARTBEAT_RETENTION_DAYS, REPORT_HISTORY_DAYS } from "./report";
 import { WEEKLY_LIMIT } from "./signup";
 import { Env, EpisodeSignal, MailSender } from "./types";
 
-/** The public site at nightloch.com: what Nightloch is, and a way to ask for access. */
+/** The public site at nightloch.com: what Nightloch does and how to join the beta. */
 
 export const SITE_HOST = "nightloch.com";
 export const SITE_WWW_HOST = "www.nightloch.com";
@@ -336,7 +336,7 @@ function homePage(env: Env, latestVersion: string | null): Response {
 <section id="start"><div class="wrap steps">
   <h2>Getting started</h2>
   <div class="grid">
-    <div class="card"><h3>Create your account</h3><p><a href="https://app.nightloch.com/signup">Free beta</a> · Confirm your email to open your dashboard. No card required.</p></div>
+    <div class="card"><h3>Create your account</h3><p><a href="https://app.nightloch.com/signup">Join the free beta</a> for macOS 14.2 or later. Confirm your email to open your dashboard.</p></div>
     <div class="card"><h3>Invite a partner</h3><p>From your dashboard, invite someone you trust. Once they accept, you can add your Mac.</p></div>
     <div class="card"><h3>Install on your Mac</h3><p>Download the signed installer and enter the enrollment code from your dashboard. Your partners are told when a Mac is added.</p></div>
   </div>
@@ -357,12 +357,12 @@ function homePage(env: Env, latestVersion: string | null): Response {
   <h3>Which devices does it run on?</h3>
   <p>Macs with macOS 14.2 or later. The Android app needs Android 11 or later. It's in early testing and isn't offered to new accounts yet. There's no version for iPhone, iPad or Windows.</p>
   <h3>What does it cost?</h3>
-  <p>It's free for now. Accounts are set up by request.</p>
+  <p>The Mac beta is free. You don’t need a payment card, and there’s no trial countdown. <a href="https://app.nightloch.com/signup">Create your account</a> with your email.</p>
 </div></section>
 
 <section id="request"><div class="wrap">
   <h2>Are the beta spots full?</h2>
-  <p class="lead">We welcome up to ${WEEKLY_LIMIT} new accounts in any seven days. You can also request access here for personal review. Nightloch runs on macOS 14.2 or later.</p>
+  <p class="lead">Up to ${WEEKLY_LIMIT} people can join on their own in any seven days. If all spots are taken, you can wait for the next opening or ask the person who runs Nightloch to approve your request.</p>
   ${requestForm()}
 </div></section>`,
     { listing: { path: "/", description, data } }
