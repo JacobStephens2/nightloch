@@ -10,7 +10,7 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
-  await env.DB.exec("DELETE FROM signups; DELETE FROM partners; DELETE FROM accounts WHERE id > 1;");
+  await env.DB.exec("DELETE FROM signups; DELETE FROM partners; DELETE FROM accounts WHERE id > 1; DELETE FROM access_requests; DELETE FROM invitations;");
 });
 
 function setup() {
@@ -51,10 +51,17 @@ function setup() {
 it("creates a private Dashboard for a Partner only on explicit confirmation, once", async () => {
   const { fetch, signup, sent } = setup();
   const email = "partner@example.org";
-  await env.DB.prepare("INSERT INTO partners (name, email) VALUES ('Robin', ?)").bind(email).run();
+  await fetch("/login", { email: env.MONITORED_USER_EMAIL });
+  const loginToken = sent.at(-1)!.text.match(/auth\?token=([a-f0-9]{64})/)![1];
+  const owner = await fetch("/auth", { token: loginToken });
+  const ownerCookie = owner.headers.get("Set-Cookie")!.split(";")[0];
+  await fetch("/dashboard/invite", { name: "Robin", email }, ownerCookie);
+  const invitation = sent.at(-1)!.text.match(/\/invite\?token=([a-f0-9]{64})/)!;
+  expect((await fetch("/invite", { token: invitation[1] })).status).toBe(303);
+  const beforeSignup = sent.length;
   const confirm = await signup(" Partner@Example.org ");
   await fetch("/login", { email });
-  expect(sent).toHaveLength(2);
+  expect(sent).toHaveLength(beforeSignup + 2);
   const session = await confirm();
   expect(session.status).toBe(303);
   const dashboard = session.headers.get("Location")!;
@@ -64,7 +71,7 @@ it("creates a private Dashboard for a Partner only on explicit confirmation, onc
   expect((await fetch("/dashboard", undefined, cookie)).headers.get("Location")).toBe("/login");
   expect((await confirm()).status).toBe(400);
   await fetch("/login", { email });
-  expect(sent).toHaveLength(4);
+  expect(sent).toHaveLength(beforeSignup + 4);
 });
 
 it("reserves only the last place under contention and reopens exactly seven days later", async () => {
@@ -91,6 +98,11 @@ it("reserves only the last place under contention and reopens exactly seven days
   const id = page.match(/name="id" value="(\d+)"/)![1];
   expect((await fetch(path, { id }, cookie)).status).toBe(303);
   expect(sent.at(-1)?.to).toEqual([manual]);
+  const link = sent.at(-1)!.text.match(/\/auth\?token=([a-f0-9]{64})/)!;
+  const approved = await fetch("/auth", { token: link[1] });
+  const manualCookie = approved.headers.get("Set-Cookie")!.split(";")[0];
+  const dashboard = approved.headers.get("Location")!;
+  expect(await (await fetch(dashboard, undefined, manualCookie)).text()).toContain("5 invitation attempts");
 
   advance(7 * 86400 - 61);
   expect((await (await signup("early@example.org"))()).status).toBe(409);
@@ -167,7 +179,7 @@ it("lets the Monitored User enroll only after the invited Partner accepts", asyn
   const cookie = session.headers.get("Set-Cookie")!.split(";")[0];
   const code = () => fetch(dashboard + "/enrollment-code", {}, cookie);
   expect((await code()).status).toBe(400);
-  expect(await (await fetch(dashboard, undefined, cookie)).text()).toContain("five invitation attempts");
+  expect(await (await fetch(dashboard, undefined, cookie)).text()).toContain("5 invitation attempts");
   await fetch(dashboard + "/invite", { name: "Sam", email: "sam@example.org" }, cookie);
   const invitation = sent.at(-1)!.text.match(/\/invite\?token=([a-f0-9]{64})/)!;
   expect((await code()).status).toBe(400);

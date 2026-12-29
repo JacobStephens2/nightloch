@@ -5,7 +5,11 @@ import { DEFAULT_FROM_EMAIL } from "./email";
 import { htmlPage } from "./html";
 import { Env } from "./types";
 
-export const SIGNUP_WINDOW_SECONDS = 7 * 86_400;
+const DAY = 86_400;
+const HOUR = 3600;
+const SIGNUP_WINDOW_SECONDS = 7 * DAY;
+export const INVITATION_ATTEMPTS = 5;
+const FIRST_WEEK = "id = ? AND created_at > ? AND invitation_attempts IS NOT NULL";
 export const WEEKLY_LIMIT = 10;
 const FORM_HEADERS = { "Referrer-Policy": "same-origin" };
 const APP = "https://app.nightloch.com";
@@ -44,9 +48,9 @@ async function requestSignup(request: Request, env: Env, deps: AuthDeps): Promis
   const queued = await env.DB.prepare(
     `INSERT INTO signups (token_hash, email, requested_at, mailbox_hash, ip_hash)
      SELECT ?1, ?2, ?3, ?4, ?5
-     WHERE (SELECT count(*) FROM signups WHERE requested_at > ?3 - 86400) < 40
-       AND (SELECT count(*) FROM signups WHERE requested_at > ?3 - 3600 AND mailbox_hash = ?4) < 3
-       AND (SELECT count(*) FROM signups WHERE requested_at > ?3 - 3600 AND ip_hash = ?5) < 15`
+     WHERE (SELECT count(*) FROM signups WHERE requested_at > ?3 - ${DAY}) < 40
+       AND (SELECT count(*) FROM signups WHERE requested_at > ?3 - ${HOUR} AND mailbox_hash = ?4) < 3
+       AND (SELECT count(*) FROM signups WHERE requested_at > ?3 - ${HOUR} AND ip_hash = ?5) < 15`
   ).bind(hash, email, deps.nowSec, await sha256Hex(mailbox(email)), await sha256Hex(ip)).run();
   const checkEmail = htmlPage("Check your email", `<h1>Check your email</h1>
 <p>Use the link to create your account or sign in if you already have one. If it doesn't arrive, check spam or try again later.</p>`);
@@ -89,8 +93,7 @@ async function confirmSignup(token: string, env: Env, now: number): Promise<Resp
     ).bind(now, hash, now - LOGIN_TOKEN_TTL_SECONDS, now - SIGNUP_WINDOW_SECONDS, WEEKLY_LIMIT),
     env.DB.prepare(
       `UPDATE signups SET email = NULL,
-         confirmed_at = CASE WHEN changes() = 1 THEN ?1 END,
-         account_id = CASE WHEN changes() = 1 THEN last_insert_rowid() END
+         confirmed_at = CASE WHEN changes() = 1 THEN ?1 END
        WHERE token_hash = ?2 AND requested_at > ?3 AND email IS NOT NULL`
     ).bind(now, hash, now - LOGIN_TOKEN_TTL_SECONDS),
   ]);
@@ -130,18 +133,24 @@ export async function handleSignup(request: Request, env: Env, deps: AuthDeps): 
 /** Clear verification details and keep only the counters still needed for abuse limits. */
 export async function pruneSignups(db: D1Database, nowSec: number): Promise<void> {
   await db.batch([
-    db.prepare("DELETE FROM signups WHERE confirmed_at IS NULL AND requested_at <= ?").bind(nowSec - 86_400),
+    db.prepare("DELETE FROM signups WHERE confirmed_at IS NULL AND requested_at <= ?").bind(nowSec - DAY),
     db.prepare("DELETE FROM signups WHERE confirmed_at <= ?").bind(nowSec - SIGNUP_WINDOW_SECONDS),
     db.prepare("UPDATE signups SET email = NULL WHERE email IS NOT NULL AND requested_at <= ?").bind(nowSec - LOGIN_TOKEN_TTL_SECONDS),
-    db.prepare("UPDATE signups SET mailbox_hash = NULL, ip_hash = NULL WHERE ip_hash IS NOT NULL AND requested_at <= ?").bind(nowSec - 3600),
+    db.prepare("UPDATE signups SET mailbox_hash = NULL, ip_hash = NULL WHERE ip_hash IS NOT NULL AND requested_at <= ?").bind(nowSec - HOUR),
   ]);
+}
+
+export async function hasInvitationLimit(db: D1Database, accountId: number, now: number): Promise<boolean> {
+  const row = await db.prepare(`SELECT 1 FROM accounts WHERE ${FIRST_WEEK}`)
+    .bind(accountId, now - SIGNUP_WINDOW_SECONDS).first();
+  return row !== null;
 }
 
 export async function reserveInvitation(db: D1Database, accountId: number, now: number): Promise<boolean> {
   // Count resends too, before any roster notifications or delivery.
   const attempts = await db.prepare(
-    `UPDATE signups SET invitation_attempts = invitation_attempts + 1
-     WHERE account_id = ? AND confirmed_at > ? RETURNING invitation_attempts`
+    `UPDATE accounts SET invitation_attempts = invitation_attempts + 1
+     WHERE ${FIRST_WEEK} RETURNING invitation_attempts`
   ).bind(accountId, now - SIGNUP_WINDOW_SECONDS).first<number>("invitation_attempts");
-  return attempts === null || attempts <= 5;
+  return attempts === null || attempts <= INVITATION_ATTEMPTS;
 }

@@ -6,10 +6,12 @@ CREATE TABLE signups (
   mailbox_hash TEXT,
   ip_hash TEXT,
   requested_at INTEGER NOT NULL,
-  confirmed_at INTEGER,
-  invitation_attempts INTEGER NOT NULL DEFAULT 0,
-  account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL
+  confirmed_at INTEGER
 );
 CREATE INDEX signup_confirmations ON signups(confirmed_at);
 CREATE INDEX signup_requests ON signups(requested_at);
-CREATE INDEX signup_account ON signups(account_id);
+
+-- Both self-service and Operator-approved Accounts have a first-week invitation budget.
+-- Existing Accounts predate the beta and have no first-week budget.
+ALTER TABLE accounts ADD COLUMN invitation_attempts INTEGER DEFAULT 0;
+UPDATE accounts SET invitation_attempts = NULL;

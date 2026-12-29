@@ -1,6 +1,6 @@
 # A free hosted beta with limited self-service signup
 
-The Operator used to approve every Account for people they knew personally (ADR 0006). Nightloch now accepts ten self-service Accounts in any rolling seven days so people can get started independently while the Operator can still support them. The beta is free without a card or expiry, and we will revisit pricing after ten new Monitored Users enroll a Device.
+The Operator used to approve every Account for people they knew personally. Nightloch now accepts ten self-service Accounts in any rolling seven days so people can get started independently while the Operator can still support them. The beta is free without a card or expiry, and we will revisit pricing after ten new Monitored Users enroll a Device.
 
 ## How people join
 
@@ -8,7 +8,7 @@ The Operator used to approve every Account for people they knew personally (ADR 
 - Accepting an Invitation makes someone a Partner on that Account (ADR 0005). The same person can separately sign up as a Monitored User on their own Account with the same email.
 - A new Account can invite Partners immediately. It still needs an active Partner before enrolling a Device (ADR 0008).
 
-## Hosting decisions carried forward from ADR 0006
+## Hosting decisions carried forward
 
 - Nightloch runs at app.nightloch.com with each Account's data kept apart in one database.
 - The Operator sees only support details for other Accounts. nightloch.com says plainly that the Operator could read the database and has chosen not to build a way to.
