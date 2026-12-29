@@ -63,7 +63,7 @@ export interface DashboardViewer {
   partnerName: string | null;
 }
 
-async function dashboardViewers(env: Env, email: string, accountId?: number): Promise<DashboardViewer[]> {
+export async function dashboardViewers(env: Env, email: string, accountId?: number): Promise<DashboardViewer[]> {
   if (!email) return [];
   if (accountId === undefined || accountId === FIRST_ACCOUNT_ID) {
     await monitoredUserEmail(env, FIRST_ACCOUNT_ID);
@@ -144,7 +144,8 @@ ${message ? `<p class="note">${escapeHtml(message)}</p>` : ""}
 <form method="post" action="${forOperator ? OPERATOR_LOGIN_PATH : "/login"}">
   <input type="email" name="email" aria-label="Email address" required placeholder="you@example.com" autocomplete="email">
   <button type="submit">Email me a link</button>
-</form>`
+</form>
+${forOperator ? "" : '<p><a href="/signup">Create your own account</a></p>'}`
   );
 }
 

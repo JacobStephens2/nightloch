@@ -1,3 +1,4 @@
+import { pruneSignups } from "./signup";
 import { pruneAccessRequests } from "./accessRequests";
 import { pruneAppChanges, recordAppChange } from "./appChanges";
 import { checkConfigChanges } from "./config";
@@ -598,6 +599,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         await pruneDeviceAdminObservations(env.DB, nowSec - REPORT_HISTORY_DAYS * 86_400);
         await pruneAppChanges(env.DB, nowSec);
         await pruneAuth(env.DB, nowSec);
+        await pruneSignups(env.DB, nowSec);
         await pruneEmailHistory(env.DB, nowSec);
         await pruneAccessRequests(env.DB, nowSec);
         await pruneEnrollmentCodes(env.DB, nowSec);
