@@ -116,7 +116,7 @@ async function deliverWeeklyReport(
 
   let sentAt: number | null = null;
   try {
-    const report = await readWeeklyReport(db, accountId, week);
+    const report = await assignAppChangesAndReadReport(db, accountId, week);
     await mailSender.notifyPartners(`Weekly Accountability Report (${weekKey})`, formatReport(report));
     sentAt = runSec;
   } catch (err) {
@@ -169,7 +169,7 @@ function reportEpisode(episode: EpisodeRow, week: ReportWeek) {
   return { mac_id, mac_name, signal, subject, durationSec: Math.max(0, durationSec) };
 }
 
-async function readWeeklyReport(db: D1Database, accountId: number, week: ReportWeek) {
+async function assignAppChangesAndReadReport(db: D1Database, accountId: number, week: ReportWeek) {
   const { weekKey, rollingStartSec, runSec, appStartMs, appEndMs } = week;
   const dashboardUrl = new URL(accountPath(accountId, "/dashboard"), DASHBOARD_URL).href;
 
@@ -230,7 +230,7 @@ async function readWeeklyReport(db: D1Database, accountId: number, week: ReportW
 
 function formatReport({
   weekKey, dashboardUrl, coverageRows, devices, monitors, dashboardOnlyCount, hasAppChanges, otherAppChanges, episodes,
-}: Awaited<ReturnType<typeof readWeeklyReport>>): string {
+}: Awaited<ReturnType<typeof assignAppChangesAndReadReport>>): string {
   const phones = devices.filter((device) => device.kind === "phone");
   const hasMac = devices.some((device) => device.kind === "mac");
   const hasPhone = phones.length > 0;
