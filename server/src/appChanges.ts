@@ -88,40 +88,6 @@ export async function accountAppChanges(db: D1Database, accountId: number, nowSe
   return results;
 }
 
-/**
- * Seen in [start, end), or stored after the Report that covered seen_at.
- * endMs, startMs, and weekKey are SQL expressions such as "?2", never caller text.
- */
-export function reportableAppChangeSql(change: string, endMs: string, startMs: string, weekKey: string): string {
-  return `${change}.seen_at_ms < ${endMs}
-       AND (${change}.seen_at_ms >= ${startMs} OR ${change}.missed_report = 1)
-       AND (${change}.report_week_key IS NULL OR ${change}.report_week_key = ${weekKey})`;
-}
-
-/** An install is watched if it opened an Episode when reported. Removals are counted separately. */
-export function prepareOtherAppChangeCount(
-  db: D1Database, accountId: number, startSec: number, endSec: number, weekKey: string
-): D1PreparedStatement {
-  return db.prepare(
-    `SELECT COUNT(*) AS other_app_changes FROM app_changes AS change
-     WHERE change.account_id = ?1 AND ${reportableAppChangeSql("change", "?2", "?3", "?4")}
-       AND NOT EXISTS (
-         SELECT 1 FROM episodes AS install
-         WHERE install.mac_id = change.phone_id AND install.app_change_id = change.change_id
-       )`
-  ).bind(accountId, endSec * 1000, startSec * 1000, weekKey);
-}
-
-/** Remember which changes this Report included, so a retry of the same week still sees them. */
-export function prepareMarkReportedAppChanges(
-  db: D1Database, accountId: number, startSec: number, endSec: number, weekKey: string
-): D1PreparedStatement {
-  return db.prepare(
-    `UPDATE app_changes SET report_week_key = ?4, missed_report = 0
-     WHERE account_id = ?1 AND ${reportableAppChangeSql("app_changes", "?2", "?3", "?4")}`
-  ).bind(accountId, endSec * 1000, startSec * 1000, weekKey);
-}
-
 export async function pruneAppChanges(db: D1Database, nowSec: number): Promise<void> {
   await db.prepare("DELETE FROM app_changes WHERE seen_at_ms < ?").bind(appChangeCutoffMs(nowSec)).run();
 }

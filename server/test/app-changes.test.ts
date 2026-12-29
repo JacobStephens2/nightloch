@@ -178,6 +178,60 @@ it("counts an App Change that arrives after the Report for the week it was seen"
   expect(following).not.toContain("1 other App Change");
 });
 
+it.each([
+  ["this week", "2026-12-21T01:30:00Z"],
+  ["after missing the previous Report", "2026-12-20T00:30:00Z"],
+])("retries a failed weekly Report with both pairs of App Changes seen %s", async (_, seenAt) => {
+  const subject = "Weekly Accountability Report (2026-12-27)";
+  let failed = false;
+  const { advance, checkIn, scheduled, sent } = setup({}, (message) => {
+    if (message.subject === subject && !failed) {
+      failed = true;
+      throw new Error("Simulated mail transport failure");
+    }
+  });
+  const reports = () => sent.filter((message) => message.subject.startsWith("Weekly Accountability Report"));
+  async function installPair(id: string, watched: string, ordinary: string) {
+    for (const [kind, displayName] of [["watched", watched], ["ordinary", ordinary]]) {
+      expect((await checkIn({
+        ...install, changeId: `${id}-${kind}`, seenAt,
+        app: { ...install.app, packageName: `com.example.${id}.${kind}`, displayName, opensWebLinks: kind === "watched" },
+      })).status).toBe(200);
+    }
+  }
+
+  const previousReport = Date.parse("2026-12-21T01:00:00Z") / 1000;
+  advance(previousReport - NOW);
+  await scheduled();
+  expect(reports()).toHaveLength(1);
+
+  advance(7 * 86_400);
+  await installPair("first", "First Browser", "Paper Notes");
+  await scheduled();
+  expect(failed).toBe(true);
+  expect(reports()).toHaveLength(1);
+
+  await installPair("second", "Second Browser", "Private Calendar");
+  advance(60);
+  await scheduled();
+  expect(reports()).toHaveLength(2);
+  const retry = reports()[1];
+  expect(retry).toMatchObject({ subject, to: [PARTNER], cc: [OWNER] });
+  expect(retry.text.match(/First Browser/g)).toEqual(["First Browser"]);
+  expect(retry.text.match(/Second Browser/g)).toEqual(["Second Browser"]);
+  expect(retry.text).toContain("2 other App Changes");
+  expect(retry.text).not.toMatch(/Paper Notes|Private Calendar/);
+
+  advance(60);
+  await scheduled();
+  expect(reports()).toHaveLength(2);
+  advance(7 * 86_400);
+  await scheduled();
+  expect(reports()).toHaveLength(3);
+  expect(reports()[2].text).toContain("No App Changes this week.");
+  expect(reports()[2].text).not.toMatch(/First Browser|Second Browser|Paper Notes|Private Calendar/);
+});
+
 it("names only this week's Watched App installs and counts the other App Changes", async () => {
   const { advance, checkIn, scheduled, sent } = setup({ WATCHED_APP_PACKAGES: "com.example.reader" });
   expect((await checkIn({
