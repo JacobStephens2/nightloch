@@ -16,7 +16,9 @@ Tickets labelled only `ready-for-agent` can be completed headless on a Mac: code
 
 ### Continuous integration
 
-CI runs on every pull request to `main` and can also be started manually. The Linux job type-checks and tests the Worker, exercises the Worker cutover locally, and runs the enrollment, launchd, and release script tests with fakes. The macOS job builds and tests the Swift package and tests daemon shutdown against a loopback server.
+CI runs on pull requests into any branch, including `main` and Spec branches (`issue-<n>`), and can also be started manually. If a Spec branch was cut before this CI change, merge `main` into it first so its Ticket pull requests run CI.
+
+The Linux job type-checks and tests the Worker, exercises the Worker cutover locally, and runs the enrollment, launchd, and release script tests with fakes. The macOS job builds and tests the Swift package and tests daemon shutdown against a loopback server.
 
 Keep `sudo` installs, System Settings permission grants, real-app and email checks, and signing and notarization on the interactive Mac. The separate Deploy workflow runs its own server checks before migrating and deploying the Worker.
 
