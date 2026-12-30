@@ -138,7 +138,7 @@ async function sessionEmail(request: Request, env: Env, accountId: number | null
 export function loginForm(message = "", forOperator = false): Response {
   return htmlPage(
     "Sign in",
-    `<h1>${forOperator ? "Operator sign-in" : "Nightloch"}</h1>
+    `<h1>${forOperator ? "Operator sign-in" : '<a href="/dashboard">Nightloch</a>'}</h1>
 <p>${forOperator ? "The Operator can sign in with an emailed link." : "Partners and Monitored Users can sign in with an emailed link."}</p>
 ${message ? `<p class="note">${escapeHtml(message)}</p>` : ""}
 <form method="post" action="${forOperator ? OPERATOR_LOGIN_PATH : "/login"}">
