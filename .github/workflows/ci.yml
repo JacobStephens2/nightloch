@@ -2,8 +2,7 @@ name: CI
 
 on:
   pull_request:
-    branches: [main]
-    types: [opened, synchronize, reopened, edited] # A PR can be retargeted to main.
+    types: [opened, synchronize, reopened, edited] # Retargeting is an edited event.
   workflow_dispatch:
 
 permissions:
@@ -11,7 +10,8 @@ permissions:
 
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
+  # Queue title and description edits behind any active CI run.
+  cancel-in-progress: ${{ github.event.action != 'edited' || github.event.changes.base.ref.from != '' }}
 
 jobs:
   server:
