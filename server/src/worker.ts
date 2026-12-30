@@ -1,4 +1,4 @@
-import { pruneSignups } from "./signup";
+import { pruneSignups, sendSignupNotice } from "./signup";
 import { pruneAccessRequests } from "./accessRequests";
 import { pruneAppChanges, recordAppChange } from "./appChanges";
 import { checkConfigChanges } from "./config";
@@ -528,6 +528,12 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         await checkConfigChanges(env, mailSenderFor, nowSec);
       } catch (err) {
         console.error("could not check configuration changes", err);
+      }
+
+      try {
+        await sendSignupNotice(env, getMailTransport(env), nowSec);
+      } catch {
+        console.error("Could not send the Operator signup notice. Will retry.");
       }
 
       // 2. Close stale sightings and Watched App Episodes past their deadline.

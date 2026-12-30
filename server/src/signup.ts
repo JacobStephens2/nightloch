@@ -1,9 +1,9 @@
-import { FIRST_ACCOUNT_ID, mailbox, monitoredUserEmail, normalizeEmail } from "./accounts";
+import { FIRST_ACCOUNT_ID, mailbox, monitoredUserEmail, normalizeEmail, operatorEmail } from "./accounts";
 import { AuthDeps, dashboardViewers, isValidEmail, LOGIN_TOKEN_TTL_SECONDS, sendSignInLink, startSession } from "./auth";
 import { randomToken, sha256Hex, TOKEN_PATTERN } from "./crypto";
-import { DEFAULT_FROM_EMAIL } from "./email";
+import { DEFAULT_FROM_EMAIL, EMAIL_DELIVERY_LEASE_SECONDS } from "./email";
 import { htmlPage } from "./html";
-import { Env } from "./types";
+import { Env, MailSender } from "./types";
 
 const DAY = 86_400;
 const HOUR = 3600;
@@ -85,8 +85,8 @@ async function confirmSignup(token: string, env: Env, now: number): Promise<Resp
   // Serialize the cap check and creation with Operator approvals and competing confirmations.
   const [created, consumed] = await env.DB.batch([
     env.DB.prepare(
-      `INSERT INTO accounts (monitored_user_email, created_at)
-       SELECT email, ?1 FROM signups WHERE token_hash = ?2 AND requested_at > ?3 AND email IS NOT NULL
+      `INSERT INTO accounts (monitored_user_email, created_at, signup_notice_due_at)
+       SELECT email, ?1, ?1 FROM signups WHERE token_hash = ?2 AND requested_at > ?3 AND email IS NOT NULL
          AND NOT EXISTS (SELECT 1 FROM accounts WHERE monitored_user_email = signups.email COLLATE NOCASE)
          AND (SELECT count(*) FROM signups WHERE confirmed_at > ?4) < ?5
        RETURNING id, monitored_user_email`
@@ -153,4 +153,26 @@ export async function reserveInvitation(db: D1Database, accountId: number, now: 
      WHERE ${FIRST_WEEK} RETURNING invitation_attempts`
   ).bind(accountId, now - SIGNUP_WINDOW_SECONDS).first<number>("invitation_attempts");
   return attempts === null || attempts <= INVITATION_ATTEMPTS;
+}
+
+/** Claim one notice per tick. Mail failures leave it due after the lease expires. */
+export async function sendSignupNotice(env: Env, sender: MailSender, now: number): Promise<void> {
+  const account = await env.DB.prepare(
+    `UPDATE accounts SET signup_notice_due_at = ?
+     WHERE id = (SELECT id FROM accounts WHERE signup_notice_due_at <= ? ORDER BY signup_notice_due_at, id LIMIT 1)
+     RETURNING id, monitored_user_email, created_at`
+  ).bind(now + EMAIL_DELIVERY_LEASE_SECONDS, now).first<{ id: number; monitored_user_email: string; created_at: number }>();
+  if (!account) return;
+
+  const recipient = await operatorEmail(env);
+  if (!recipient) throw new Error("No Operator email configured");
+  // Send outside Account Email History so the address is private to the Operator.
+  await sender.send({
+    from: env.FROM_EMAIL || DEFAULT_FROM_EMAIL,
+    to: [recipient],
+    cc: [],
+    subject: "Nightloch — New Account Created",
+    text: `A new account was created on Nightloch.\n\nEmail: ${account.monitored_user_email}\nDate: ${new Date(account.created_at * 1000).toISOString()}`,
+  }, `nightloch-signup-${account.id}`);
+  await env.DB.prepare("UPDATE accounts SET signup_notice_due_at = NULL WHERE id = ?").bind(account.id).run();
 }
