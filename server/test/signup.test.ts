@@ -45,7 +45,10 @@ function setup() {
     expect(await landing.text()).toContain('action="/signup/confirm"');
     return () => fetch("/signup/confirm", { token: link[1] });
   }
-  return { fetch, signup, sent, failNextEmail: () => { fail = true; }, advance: (seconds: number) => { now += seconds * 1000; } };
+  const tick = () => worker.scheduled({ cron: "* * * * *" } as ScheduledController, {
+    ...env, OPERATOR_EMAIL: "operator@example.org",
+  });
+  return { fetch, signup, sent, tick, failNextEmail: () => { fail = true; }, advance: (seconds: number) => { now += seconds * 1000; } };
 }
 
 it("creates a private Dashboard for a Partner only on explicit confirmation, once", async () => {
@@ -75,7 +78,7 @@ it("creates a private Dashboard for a Partner only on explicit confirmation, onc
 });
 
 it("reserves only the last place under contention and reopens exactly seven days later", async () => {
-  const { signup, fetch, sent, advance } = setup();
+  const { signup, fetch, sent, advance, tick } = setup();
   for (let i = 0; i < 9; i++) {
     expect((await (await signup(`owner${i}@example.net`))()).status).toBe(303);
   }
@@ -103,6 +106,11 @@ it("reserves only the last place under contention and reopens exactly seven days
   const manualCookie = approved.headers.get("Set-Cookie")!.split(";")[0];
   const dashboard = approved.headers.get("Location")!;
   expect(await (await fetch(dashboard, undefined, manualCookie)).text()).toContain("5 invitation attempts");
+
+  for (let i = 0; i < 11; i++) await tick();
+  const notices = sent.filter(m => m.subject === "Nightloch — New Account Created");
+  expect(notices).toHaveLength(11);
+  expect(notices.filter(m => m.text.includes(manual))).toHaveLength(1);
 
   advance(7 * 86400 - 61);
   expect((await (await signup("early@example.org"))()).status).toBe(409);
@@ -185,4 +193,25 @@ it("lets the Monitored User enroll only after the invited Partner accepts", asyn
   expect((await code()).status).toBe(400);
   expect((await fetch("/invite", { token: invitation[1] })).status).toBe(303);
   expect(await (await code()).text()).toMatch(/<pre>[a-f0-9]{64}<\/pre>/);
+});
+
+it("emails the Operator once after signup, retrying an unavailable mail service", async () => {
+  const { signup, tick, sent, failNextEmail, advance, fetch } = setup();
+  const confirm = await signup("new@example.org");
+  const notices = () => sent.filter(m => m.subject === "Nightloch — New Account Created");
+  await tick();
+  expect(notices()).toHaveLength(0);
+  expect((await confirm()).status).toBe(303);
+  failNextEmail();
+  await tick();
+  expect(notices()).toHaveLength(0);
+  advance(360);
+  await tick();
+  await fetch("/signup", { email: "new@example.org" });
+  await tick();
+  expect(notices()).toHaveLength(1);
+  expect(notices()[0].to).toEqual(["operator@example.org"]);
+  expect(notices()[0].cc).toEqual([]);
+  expect(notices()[0].text).toContain("new@example.org");
+  expect(notices()[0].text).not.toContain("token=");
 });

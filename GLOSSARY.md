@@ -13,7 +13,7 @@ A person who receives Alerts and Reports about the Monitored User and checks in 
 _Avoid_: ally, accountability partner (fine in prose, but the term is Partner), admin
 
 **Operator**:
-The person who runs the hosted Nightloch service and reviews **Access Requests**. Apart from their own **Account**, they see only support details (each **Device**'s last Heartbeat and Nightloch version), never anyone's Episodes or Email History. See ADR 0012.
+The person who runs the hosted Nightloch service and reviews **Access Requests**. They receive the email address and creation time of each new **Account**. Apart from their own **Account**, they see only support details (each **Device**'s last Heartbeat and Nightloch version), never anyone's Episodes or Email History. See ADR 0012.
 _Avoid_: admin, owner, maintainer
 
 **Account**:
