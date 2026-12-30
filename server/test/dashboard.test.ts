@@ -84,6 +84,12 @@ function linkTokenFrom(message: EmailMessage): string {
   return match![1];
 }
 
+function dashboardHeadingLink(html: string): string {
+  const href = html.match(/<h1><a href="([^"]+)">Nightloch<\/a><\/h1>/)?.[1];
+  expect(href).toBe("/dashboard");
+  return href!;
+}
+
 describe("Partner dashboard and dashboard-only delivery", () => {
   beforeAll(async () => {
     await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
@@ -168,7 +174,9 @@ describe("Partner dashboard and dashboard-only delivery", () => {
     const landing = await worker.fetch(new Request(`https://app.nightloch.com/auth?token=${token}`), makeWorkerEnv());
     expect(landing.status).toBe(200);
     expect(landing.headers.get("Set-Cookie")).toBeNull();
-    expect(await landing.text()).toContain('<form method="post" action="/auth">');
+    const landingHtml = await landing.text();
+    expect(landingHtml).toContain("<h1>Nightloch</h1>");
+    expect(landingHtml).toContain('<form method="post" action="/auth">');
 
     const signIn = await worker.fetch(formPost("/auth", { token }), makeWorkerEnv());
     expect(signIn.status).toBe(303);
@@ -241,6 +249,58 @@ describe("Partner dashboard and dashboard-only delivery", () => {
     const signedIn = await loginPage(cookie);
     expect(signedIn.status).toBe(303);
     expect(signedIn.headers.get("Location")).toBe("/dashboard");
+  });
+
+  it("returns a signed-out reader from the sign-in heading to the sign-in form", async () => {
+    const worker = createWorker({ clock: new FakeClock(T0), mailSender: new FakeMailSender() });
+    const loginUrl = "https://app.nightloch.com/login";
+    const form = await worker.fetch(new Request(loginUrl), makeWorkerEnv());
+    expect(form.status).toBe(200);
+    const dashboardUrl = new URL(dashboardHeadingLink(await form.text()), loginUrl);
+
+    const redirect = await worker.fetch(new Request(dashboardUrl, { redirect: "manual" }), makeWorkerEnv());
+    expect(redirect.status).toBe(303);
+    expect(redirect.headers.get("Location")).toBe("/login");
+    expect(redirect.headers.get("Set-Cookie")).toBeNull();
+
+    const returned = await worker.fetch(
+      new Request(new URL(redirect.headers.get("Location")!, dashboardUrl)),
+      makeWorkerEnv()
+    );
+    expect(returned.status).toBe(200);
+    expect(await returned.text()).toContain('<form method="post" action="/login">');
+  });
+
+  it("returns a signed-in Partner from the sign-in heading to the Dashboard before and after requesting a link", async () => {
+    const mail = new FakeMailSender();
+    const worker = createWorker({ clock: new FakeClock(T0), mailSender: mail });
+    const email = "partner@example.com";
+    await worker.fetch(formPost("/login", { email }), makeWorkerEnv());
+    const signIn = await worker.fetch(formPost("/auth", { token: linkTokenFrom(mail.sent[0]) }), makeWorkerEnv());
+    const cookie = signIn.headers.get("Set-Cookie")!.split(";")[0];
+    const get = (path: string) => worker.fetch(
+      new Request(new URL(path, "https://app.nightloch.com"), { headers: { Cookie: cookie }, redirect: "manual" }),
+      makeWorkerEnv()
+    );
+
+    const dashboard = await get("/dashboard");
+    const requestAnother = (await dashboard.text()).match(/<a href="([^"]+)">Request another sign-in link<\/a>/)?.[1];
+    expect(requestAnother).toBe("/login?new=1");
+    const form = await get(requestAnother!);
+    expect(form.status).toBe(200);
+    const fromForm = await get(dashboardHeadingLink(await form.text()));
+    expect(fromForm.status).toBe(200);
+    expect(fromForm.headers.get("Set-Cookie")).toBeNull();
+    expect(await fromForm.text()).toContain(`Signed in as ${email}`);
+
+    const confirmation = await worker.fetch(formPost("/login", { email }, cookie), makeWorkerEnv());
+    expect(confirmation.status).toBe(200);
+    const confirmationHtml = await confirmation.text();
+    expect(confirmationHtml).toContain("a sign-in link is on its way");
+    const fromConfirmation = await get(dashboardHeadingLink(confirmationHtml));
+    expect(fromConfirmation.status).toBe(200);
+    expect(fromConfirmation.headers.get("Set-Cookie")).toBeNull();
+    expect(await fromConfirmation.text()).toContain(`Signed in as ${email}`);
   });
 
   it("doesn't list Blind Spots on the dashboard, so it gives no ideas for getting around Nightloch", async () => {

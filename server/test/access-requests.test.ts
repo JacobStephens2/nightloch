@@ -67,6 +67,17 @@ beforeEach(async () => {
   await env.DB.prepare("INSERT INTO partners (name, email) VALUES ('Partner', ?)").bind(PARTNER).run();
 });
 
+it("keeps the Operator sign-in heading as plain text before and after requesting a link", async () => {
+  const { fetch } = setup();
+  const form = await fetch("/operator/login");
+  const confirmation = await fetch("/operator/login", { email: OPERATOR });
+
+  expect(form.status).toBe(200);
+  expect(await form.text()).toContain("<h1>Operator sign-in</h1>");
+  expect(confirmation.status).toBe(200);
+  expect(await confirmation.text()).toContain("<h1>Operator sign-in</h1>");
+});
+
 it("shows Access Requests only to the configured Operator", async () => {
   const { fetch, sent, signIn } = setup();
   await fetch("https://nightloch.com/request-access", { name: "Robin", email: "robin@example.org" });
