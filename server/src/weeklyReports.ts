@@ -5,6 +5,7 @@ import { DEVICE_KIND_LABEL, Device, deviceSupportDetails } from "./macs";
 import { PHONE_CHECKS, PHONE_DASHBOARD_ONLY_CHECKS } from "./phoneMonitors";
 import { coverageBetween, formatDurationMinutes, rollupAndPrune } from "./report";
 import { WATCHED_APP_INSTALL } from "./types";
+import { INFERRED_INSTALL_EXPLANATION } from "./watchedApps";
 
 /** Longer than a Cron Trigger can run, so an interrupted delivery can be retried. */
 const REPORT_CLAIM_SECONDS = 20 * 60;
@@ -152,6 +153,7 @@ interface EpisodeRow extends Pick<Device, "mac_id" | "mac_name"> {
   last_seen_at: number;
   ended_at: number | null;
   delivery: Delivery;
+  inferred_install: number | null;
 }
 
 function reportEpisode(episode: EpisodeRow, week: ReportWeek) {
@@ -166,7 +168,7 @@ function reportEpisode(episode: EpisodeRow, week: ReportWeek) {
   const durationSec = carried
     ? end - started_at
     : Math.min(end, endSec) - Math.max(started_at, startSec);
-  return { mac_id, mac_name, signal, subject, durationSec: Math.max(0, durationSec) };
+  return { mac_id, mac_name, signal, subject, inferred: episode.inferred_install, durationSec: Math.max(0, durationSec) };
 }
 
 async function assignAppChangesAndReadReport(db: D1Database, accountId: number, week: ReportWeek) {
@@ -181,18 +183,15 @@ async function assignAppChangesAndReadReport(db: D1Database, accountId: number, 
         AND (seen_at_ms >= ?2 OR missed_report = 1)`
     ).bind(accountId, appStartMs, appEndMs, weekKey),
     db.prepare(
-      `SELECT mac_id, mac_name, signal, subject, started_at, last_seen_at, ended_at, delivery
-       FROM episodes
-       WHERE account_id = ?1 AND (
-         (app_change_id IS NULL AND started_at <= ?2 AND (ended_at IS NULL OR ended_at >= ?3))
-         OR (app_change_id IS NOT NULL AND EXISTS (
-           SELECT 1 FROM app_changes AS change
-           WHERE change.phone_id = episodes.mac_id AND change.change_id = episodes.app_change_id
-             AND change.account_id = episodes.account_id
-             AND change.report_week_key = ?4
-         ))
+      `SELECT e.mac_id, e.mac_name, e.signal, e.subject, e.started_at, e.last_seen_at, e.ended_at, e.delivery,
+              change.inferred_install
+       FROM episodes e LEFT JOIN app_changes AS change
+         ON change.phone_id = e.mac_id AND change.change_id = e.app_change_id AND change.account_id = e.account_id
+       WHERE e.account_id = ?1 AND (
+         (e.app_change_id IS NULL AND e.started_at <= ?2 AND (e.ended_at IS NULL OR e.ended_at >= ?3))
+         OR change.report_week_key = ?4
        )
-       ORDER BY started_at ASC`
+       ORDER BY e.started_at ASC`
     ).bind(accountId, runSec, rollingStartSec, weekKey),
     db.prepare(
       `SELECT COUNT(*) AS other_app_changes FROM app_changes AS change
@@ -255,9 +254,12 @@ function formatReport({
   const episodeLines =
     episodes.length === 0
       ? ["  None (quiet week)"]
-      : episodes.map((ep) =>
-          `  - [${label(ep)}] ${ep.signal} (${ep.subject}): ${formatDurationMinutes(ep.durationSec)} in-week`
-        );
+      : episodes.map((ep) => {
+          if (ep.inferred) {
+            return `  - [${label(ep)}] Watched App install inferred (${ep.subject}). ${INFERRED_INSTALL_EXPLANATION}`;
+          }
+          return `  - [${label(ep)}] ${ep.signal} (${ep.subject}): ${formatDurationMinutes(ep.durationSec)} in-week`;
+        });
 
   const coverageLines =
     coverageRows.length === 0
