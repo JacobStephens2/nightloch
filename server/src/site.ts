@@ -9,9 +9,10 @@ import { escapeHtml, htmlResponse } from "./html";
 import { MAX_NAME_LENGTH, WATCHDOG_GUIDE_URL } from "./invitations";
 import { latestReleaseVersions, macInstallerUrl } from "./releases";
 import { HEARTBEAT_RETENTION_DAYS, REPORT_HISTORY_DAYS } from "./report";
+import { WEEKLY_LIMIT } from "./signup";
 import { Env, EpisodeSignal, MailSender } from "./types";
 
-/** The public site at nightloch.com: what Nightloch is, and a way to ask for access. */
+/** The public site at nightloch.com: what Nightloch does and how to join the beta. */
 
 export const SITE_HOST = "nightloch.com";
 export const SITE_WWW_HOST = "www.nightloch.com";
@@ -224,7 +225,7 @@ function homePage(env: Env, latestVersion: string | null): Response {
   <h1>Accountability that notices when it's being got around.</h1>
   <p>Nightloch is accountability software for someone who wants to stop looking at pornography and has chosen to put friction and accountability in place. It watches your Mac for the quiet ways around your other accountability tools, and tells your accountability&nbsp;partners. An Android app is in early testing.</p>
   <div class="cta">
-    <a class="button" href="#request">Request access</a>
+    <a class="button" href="https://app.nightloch.com/signup">Join the free beta</a>
     <a class="button ghost" href="${CODE_URL}">Read the source</a>${download.button}
   </div>${download.note}
   </div>
@@ -335,7 +336,7 @@ function homePage(env: Env, latestVersion: string | null): Response {
 <section id="start"><div class="wrap steps">
   <h2>Getting started</h2>
   <div class="grid">
-    <div class="card"><h3>Request access</h3><p>The person who runs Nightloch replies personally and sets up your account.</p></div>
+    <div class="card"><h3>Create your account</h3><p><a href="https://app.nightloch.com/signup">Join the free beta</a> for macOS 14.2 or later. Confirm your email to open your dashboard.</p></div>
     <div class="card"><h3>Invite a partner</h3><p>From your dashboard, invite someone you trust. Once they accept, you can add your Mac.</p></div>
     <div class="card"><h3>Install on your Mac</h3><p>Download the signed installer and enter the enrollment code from your dashboard. Your partners are told when a Mac is added.</p></div>
   </div>
@@ -356,12 +357,12 @@ function homePage(env: Env, latestVersion: string | null): Response {
   <h3>Which devices does it run on?</h3>
   <p>Macs with macOS 14.2 or later. The Android app needs Android 11 or later. It's in early testing and isn't offered to new accounts yet. There's no version for iPhone, iPad or Windows.</p>
   <h3>What does it cost?</h3>
-  <p>It's free for now. Accounts are set up by request.</p>
+  <p>The Mac beta is free. You don’t need a payment card, and there’s no trial countdown. <a href="https://app.nightloch.com/signup">Create your account</a> with your email.</p>
 </div></section>
 
 <section id="request"><div class="wrap">
-  <h2>Request access</h2>
-  <p class="lead">Nightloch is early and runs on macOS 14.2 or later. If you'd like to use it, or be someone's partner on it, say hello.</p>
+  <h2>Are the beta spots full?</h2>
+  <p class="lead">Up to ${WEEKLY_LIMIT} people can join on their own in any seven days. If all spots are taken, you can wait for the next opening or ask the person who runs Nightloch to approve your request.</p>
   ${requestForm()}
 </div></section>`,
     { listing: { path: "/", description, data } }
@@ -382,9 +383,10 @@ function privacyPage(): Response {
   <p>Your Phone sends a Heartbeat every 5 minutes, with its name, how long it has been on, its Nightloch version, and whether device admin and the battery exemption are on. It sends a signed App Change whenever it sees an app installed or removed. Each App Change includes a unique ID, the app name and package name, whether it opens web links, its install source and signing certificate fingerprint, and when it was seen and whether that time is exact. Sometimes only the package name is available.</p>
   <h2>Who can see it</h2>
   <p>You and your Partners see every app by name on your Dashboard when it is installed or removed, including health, banking, and dating apps. The Dashboard shows the package name if the app name is unavailable. You cannot hide an App Change.</p>
-  <p>The Operator runs the hosted Nightloch server on Cloudflare and receives Access Requests by email. For other Accounts, the Operator's support view shows each Device's last Heartbeat and Nightloch version. The Operator could read the database directly and has chosen not to build a way to view other Accounts' Episodes, Reports, Email History, or App Changes through Nightloch.</p>
+  <p>The Operator runs the hosted Nightloch server on Cloudflare and receives Access Requests by email. When you create an account, Nightloch emails the Operator your email address and signup time. For other Accounts, the Operator's support view shows each Device's last Heartbeat and Nightloch version. The Operator could read the database directly and has chosen not to build a way to view other Accounts' Episodes, Reports, Email History, or App Changes through Nightloch.</p>
   <p>Emails are sent through Resend. If your Partner sets up a Watchdog, your Mac also pings Healthchecks.io, which records the time and your Mac's IP address in your Partner's account there.</p>
   <h2>Retention and deletion</h2>
+  <p>Signup links expire in 15 minutes. Hourly cleanup removes expired signup addresses, clears email and IP address hashes after an hour, and removes unsuccessful attempts after a day. For seven days we count confirmed signups and invitation attempts to limit abuse. Your account keeps your email for sign-in.</p>
   <p>The server keeps Access Requests for ${ACCESS_REQUEST_DAYS} days, Email History for ${EMAIL_HISTORY_DAYS} days, raw Heartbeats for ${HEARTBEAT_RETENTION_DAYS} days, and hourly Coverage and finished Episodes for ${REPORT_HISTORY_DAYS} days.</p>
   <p>The server keeps App Changes for ${APP_CHANGE_RETENTION_DAYS} days from when the Phone saw them, even if the Phone leaves the Account before then.</p>
   <p>Asking to remove a Device or delete your Account starts a 7-day Departure. Nightloch emails your Partners right away, the Device keeps reporting, and you can cancel during those 7 days. When the Departure completes, Nightloch removes the Device or deletes your Account's data from the service.</p>

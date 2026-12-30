@@ -1,3 +1,4 @@
+import { pruneSignups, sendSignupNotice } from "./signup";
 import { pruneAccessRequests } from "./accessRequests";
 import { pruneAppChanges, recordAppChange } from "./appChanges";
 import { checkConfigChanges } from "./config";
@@ -530,6 +531,12 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         console.error("could not check configuration changes", err);
       }
 
+      try {
+        await sendSignupNotice(env, getMailTransport(env), nowSec);
+      } catch {
+        console.error("Could not send the Operator signup notice. Will retry.");
+      }
+
       // 2. Close stale sightings and Watched App Episodes past their deadline.
       await closeStaleEpisodes(env.DB, nowSec);
 
@@ -599,6 +606,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         await pruneDeviceAdminObservations(env.DB, nowSec - REPORT_HISTORY_DAYS * 86_400);
         await pruneAppChanges(env.DB, nowSec);
         await pruneAuth(env.DB, nowSec);
+        await pruneSignups(env.DB, nowSec);
         await pruneEmailHistory(env.DB, nowSec);
         await pruneAccessRequests(env.DB, nowSec);
         await pruneEnrollmentCodes(env.DB, nowSec);

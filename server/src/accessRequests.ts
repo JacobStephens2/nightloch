@@ -66,8 +66,8 @@ async function approveAccessRequest(env: Env, deps: AuthDeps, id: number, origin
     // New Accounts use normalized addresses. Guard concurrent creation and record approval in the same transaction.
     await env.DB.batch([
       env.DB.prepare(
-        `INSERT INTO accounts (monitored_user_email, created_at)
-         SELECT email, ? FROM access_requests WHERE id = ? AND created_at >= ? AND emailed = 1
+        `INSERT INTO accounts (monitored_user_email, created_at, signup_notice_due_at)
+         SELECT email, ?1, ?1 FROM access_requests WHERE id = ? AND created_at >= ? AND emailed = 1
            AND approved_account_id IS NULL AND NOT ${ACCOUNT_EXISTS}`
       ).bind(nowSec, id, recentSince(nowSec)),
       env.DB.prepare(

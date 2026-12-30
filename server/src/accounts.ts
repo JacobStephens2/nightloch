@@ -1,10 +1,18 @@
 import { Env } from "./types";
 
-/** Accounts (ADR 0006): each Monitored User's space on the hosted service. */
+/** Accounts (ADR 0012): each Monitored User's space on the hosted service. */
 
 /** An address as stored and compared: trimmed and lower-cased. */
 export function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
+}
+
+/** The mailbox an address delivers to: no "+tag", and no dots for Gmail. */
+export function mailbox(email: string): string {
+  const [local, domain] = normalizeEmail(email).split("@");
+  const base = (local ?? "").split("+")[0];
+  const gmail = domain === "gmail.com" || domain === "googlemail.com";
+  return `${gmail ? base.replace(/\./g, "") : base}@${gmail ? "gmail.com" : domain}`;
 }
 
 /** The original Account, which owns the legacy Mac. */
