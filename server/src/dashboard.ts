@@ -5,6 +5,7 @@ import { ACCESS_REQUESTS_PATH, authLanding, AuthDeps, currentViewer, DashboardVi
 import { handleOperatorAccessRequests } from "./accessRequests";
 import { Delivery, dashboardOnlySignals, PHONE_ONLY_DELIVERY, SIGNAL_LABELS } from "./delivery";
 import { activeAccountDeparture, cancelAccountDeparture, cancelMacDeparture, deliverAccountDepartureNotices, deliverMacDepartureNotices, departureEndTime, startAccountDeparture, startMacDeparture } from "./departures";
+import { handleSignup } from "./signup";
 import { renderEmailHistory } from "./emailHistory";
 import { accountEnrollmentWatchedApps, createEnrollmentCode } from "./enrollment";
 import { endsOnRecovery, MONITOR_LABELS } from "./episodes";
@@ -683,6 +684,9 @@ async function routeDashboardRequest(request: Request, env: Env, deps: AuthDeps)
   switch (path) {
     case "/":
       return method === "GET" ? redirect("/dashboard") : null;
+    case "/signup":
+    case "/signup/confirm":
+      return handleSignup(request, env, deps);
     case "/login":
       if (method === "GET") {
         if (url.searchParams.get("new") === "1") return loginForm();

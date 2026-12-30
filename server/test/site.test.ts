@@ -79,13 +79,18 @@ describe("nightloch.com", () => {
     await env.DB.exec("DELETE FROM access_requests; DELETE FROM sent_emails; DELETE FROM latest_release; DELETE FROM latest_phone_release;");
   });
 
-  it("shows the Nightloch page with a sign-in link in the header and a request-access form", async () => {
+  it("shows the Nightloch page with a sign-in link in the header and free signup and manual overflow", async () => {
     const { get } = setup();
     const res = await get("https://nightloch.com/");
     expect(res.status).toBe(200);
     expect(res.headers.get("Content-Type")).toContain("text/html");
     const html = await res.text();
     expect(html).toMatch(/<header[\s\S]*href="https:\/\/app\.nightloch\.com\/login"[\s\S]*<\/header>/);
+    expect(html).toContain('href="https://app.nightloch.com/signup"');
+    expect(html).toContain("Join the free beta");
+    expect(html).toContain("The Mac beta is free");
+    expect(html).toContain("10 people can join on their own in any seven days");
+    expect(html).not.toContain("Accounts are set up by request");
     expect(html).toContain('action="/request-access"');
     expect(html).toContain("https://github.com/JacobStephens2/nightloch");
   });
@@ -136,12 +141,12 @@ describe("nightloch.com", () => {
     ).toBe("Download Nightloch 1.2.0 for Mac");
   });
 
-  it("says how to get started, in order: request access, invite a Partner, install on the Mac", async () => {
+  it("says how to get started, in order: create an account, invite a Partner, install on the Mac", async () => {
     const { get } = setup();
     const html = await (await get("https://nightloch.com/")).text();
     const start = html.slice(html.indexOf('id="start"'), html.indexOf('id="questions"'));
     const steps = [...start.matchAll(/<h3>([^<]+)<\/h3>/g)].map((m) => m[1]);
-    expect(steps).toEqual(["Request access", "Invite a partner", "Install on your Mac"]);
+    expect(steps).toEqual(["Create your account", "Invite a partner", "Install on your Mac"]);
   });
 
   it("promises an email only for checks that send one", async () => {

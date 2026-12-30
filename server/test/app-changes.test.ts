@@ -146,6 +146,18 @@ it("records other inferred installs by name without an Alert and accepts legacy 
   expect(watchedRows(page)).toHaveLength(0);
 });
 
+it("alerts the Partner once when Kanopy is installed without opening web links", async () => {
+  const { checkIn, dashboard, sent, signIn } = setup();
+  const partner = await signIn(PARTNER);
+  const kanopy = { ...install, app: { ...install.app, packageName: "com.kanopy", displayName: "Kanopy" } };
+  expect((await checkIn(kanopy)).status).toBe(200);
+  expect((await checkIn(kanopy)).status).toBe(200);
+  expect(sent).toHaveLength(1);
+  expect(sent[0].to).toContain(PARTNER);
+  expect(sent[0].text).toContain("Kanopy");
+  expect(watchedRows(await (await dashboard(partner)).text())[0]).toContain("Kanopy");
+});
+
 it("covers App Changes between consecutive Sunday reports across the fall clock change", async () => {
   const { advance, checkIn, scheduled, sent } = setup();
   const previousReport = Date.parse("2026-10-26T00:00:00Z") / 1000;
