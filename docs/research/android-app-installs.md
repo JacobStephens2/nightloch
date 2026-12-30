@@ -48,6 +48,14 @@ Research date: 2026-12-22. Method: desk research only, with no phone, emulator o
 - **AOSP:** the list is held in memory with one entry per package ([ChangedPackagesTracker](https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-17.0.0_r1/services/core/java/com/android/server/pm/ChangedPackagesTracker.java)). The visibility filter lets through names that no longer have a package record ([PackageManagerService 5430](https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-17.0.0_r1/services/core/java/com/android/server/pm/PackageManagerService.java#5430), [ComputerEngine 2571](https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-17.0.0_r1/services/core/java/com/android/server/pm/ComputerEngine.java#2571)). An app installed and then removed should therefore still be listed by name. Same in the 14, 15 and 16 tags. **Needs a real-phone check.**
 - **It can't identify an unknown browser.** Only the package name survives, so the server can match it against known names but can't test its web filters.
 
+### How Nightloch uses the cursor
+
+The Phone reads the cursor before taking an installed-app snapshot. When a changed package was absent from both the saved and the current lists, it can infer the package was installed at least once and removed. It reads the cursor again after the snapshot to account for removals already reported from that comparison. At Enrollment it takes the cursor again after the first app list so a removal during setup can't look like an install. A live broadcast also bounds what the Phone can infer. If the cursor history could still describe that same broadcast, the Phone keeps any package-only recovery as an inexact removal.
+
+After a reboot the Phone reads from cursor zero and still compares against the saved app list. A name retained since the reboot can support an inference. Names lost when Android cleared its cursor history can't be recovered this way.
+
+The Phone sends just the name and marks the install inferred. The Worker sends one Alert and records an already finished Episode for a named Watched App. The Dashboard also records other packages, including browsers whose web filters are no longer available. The cursor supplies neither the exact time nor the number of install and removal cycles. The real-Phone check that Android retains these names is tracked in #105. See [ADR 0009](../adr/0009-a-phone-reports-every-app-change-and-the-server-judges.md).
+
 ### What can still be missed
 
 *Analysis, from the facts above.* With a running foreground service, nothing in the main profile should be missed. If Nightloch isn't running, the uninstall broadcast or `getChangedPackages()` recovers the name later. The name is lost only if Nightloch stays stopped or not running until the phone reboots. That stretch is also a Heartbeat Gap.

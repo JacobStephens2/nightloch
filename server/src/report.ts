@@ -6,6 +6,7 @@ import { Interval } from "./intervals";
 import { DEVICE_KIND_LABEL, Device, DeviceKind, deviceSupportDetails } from "./macs";
 import { PHONE_CHECKS, PHONE_DASHBOARD_ONLY_CHECKS } from "./phoneMonitors";
 import { WATCHED_APP_INSTALL } from "./types";
+import { INFERRED_INSTALL_EXPLANATION } from "./watchedApps";
 
 export type CoverageBucket =
   | "awake_minutes"
@@ -291,18 +292,15 @@ async function sendWeeklyReport(
 
   const [episodeRows, appChangeCountRows, monitorRows] = await db.batch([
     db.prepare(
-      `SELECT mac_id, mac_name, signal, subject, started_at, last_seen_at, ended_at, delivery
-       FROM episodes
-       WHERE account_id = ?1 AND started_at <= ?2 AND (
-         (app_change_id IS NULL AND (ended_at IS NULL OR ended_at >= ?3))
-         OR (app_change_id IS NOT NULL AND EXISTS (
-           SELECT 1 FROM app_changes AS change
-           WHERE change.phone_id = episodes.mac_id AND change.change_id = episodes.app_change_id
-             AND change.account_id = episodes.account_id
-             AND ${reportableAppChangeSql("change", "?5 * 1000", "?4 * 1000", "?6")}
-         ))
+      `SELECT e.mac_id, e.mac_name, e.signal, e.subject, e.started_at, e.last_seen_at, e.ended_at, e.delivery,
+              change.inferred_install
+       FROM episodes e LEFT JOIN app_changes AS change
+         ON change.phone_id = e.mac_id AND change.change_id = e.app_change_id AND change.account_id = e.account_id
+       WHERE e.account_id = ?1 AND e.started_at <= ?2 AND (
+         (e.app_change_id IS NULL AND (e.ended_at IS NULL OR e.ended_at >= ?3))
+         OR (change.change_id IS NOT NULL AND ${reportableAppChangeSql("change", "?5 * 1000", "?4 * 1000", "?6")})
        )
-       ORDER BY started_at ASC`
+       ORDER BY e.started_at ASC`
     )
       .bind(accountId, weekEndSec, weekStartSec, appWeek.start, appWeek.end, weekKey),
     prepareOtherAppChangeCount(db, accountId, appWeek.start, appWeek.end, weekKey),
@@ -318,6 +316,7 @@ async function sendWeeklyReport(
     last_seen_at: number;
     ended_at: number | null;
     delivery: Delivery;
+    inferred_install: number | null;
   })[];
   const [{ other_app_changes: otherAppChanges }] = appChangeCountRows.results as { other_app_changes: number }[];
   const monitors = monitorRows.results as (Pick<Device, "mac_id" | "mac_name"> & {
@@ -360,6 +359,9 @@ async function sendWeeklyReport(
     emailedEpisodes.length === 0
       ? ["  None (quiet week)"]
       : emailedEpisodes.map((ep) => {
+          if (ep.inferred_install) {
+            return `  - [${label(ep)}] Watched App install inferred (${ep.subject}). ${INFERRED_INSTALL_EXPLANATION}`;
+          }
           const effectiveEnd = ep.ended_at ?? ep.last_seen_at;
           const watchedInstall = ep.signal === WATCHED_APP_INSTALL;
           // A change stored after its own week still has to be named. Its time is not this week.

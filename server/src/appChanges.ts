@@ -18,6 +18,7 @@ interface AppChange {
   seen_at_ms: number;
   time_exact: number;
   reported_late: number;
+  inferred_install: number;
 }
 
 function appChangeCutoffMs(nowSec: number): number {
@@ -30,17 +31,19 @@ export async function recordAppChange(
 ): Promise<boolean> {
   const message = asObject(payload);
   if (message?.kind !== "app-change") return false;
-  const { changeId, action, seenAt, timeExact } = message;
+  const { changeId, action, seenAt, timeExact, inferred = false } = message;
   const app = readAppFacts(message.app);
   if (!app || typeof changeId !== "string" || !CHANGE_ID.test(changeId)
-    || (action !== "install" && action !== "remove") || typeof timeExact !== "boolean") return false;
+    || (action !== "install" && action !== "remove") || typeof timeExact !== "boolean"
+    || typeof inferred !== "boolean") return false;
 
   const { packageName, displayName, opensWebLinks, installSource, signingCertificateFingerprint } = app;
+  const optionalFacts = [displayName, opensWebLinks, installSource, signingCertificateFingerprint];
   // Live reports include every fact, with null for an unavailable fact. A
   // change discovered later can omit everything except the package name.
-  if (timeExact && [displayName, opensWebLinks, installSource, signingCertificateFingerprint].includes(undefined)) {
-    return false;
-  }
+  if (timeExact && optionalFacts.includes(undefined)) return false;
+  // Android only retains a name for an app that came and went between scans.
+  if (inferred && (action !== "install" || timeExact || optionalFacts.some((fact) => fact != null))) return false;
 
   const observed = parseIsoInstant(seenAt);
   if (!observed) return false;
@@ -55,8 +58,8 @@ export async function recordAppChange(
   const insert = db.prepare(
     `INSERT INTO app_changes (account_id, phone_id, phone_name, change_id, action, package_name, display_name,
                               opens_web_links, install_source, signing_certificate_fingerprint, seen_at_ms,
-                              submillisecond_ns, time_exact, reported_late, missed_report)
-     SELECT account_id, id, COALESCE(last_heartbeat_mac_name, name, 'Unnamed Phone'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                              submillisecond_ns, time_exact, reported_late, inferred_install, missed_report)
+     SELECT account_id, id, COALESCE(last_heartbeat_mac_name, name, 'Unnamed Phone'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
             EXISTS (
               SELECT 1 FROM account_report_state
               WHERE account_id = ? AND app_window_end_ms > ?
@@ -66,7 +69,7 @@ export async function recordAppChange(
   ).bind(
     changeId, action, packageName, appText(displayName, APP_DISPLAY_NAME_LIMIT), opensWebLinks == null ? null : Number(opensWebLinks),
     appText(installSource, 255), appText(signingCertificateFingerprint, 255), seenMs, submillisecondNs,
-    Number(timeExact), Number(reportedLate), accountId, seenMs, phoneId, accountId,
+    Number(timeExact), Number(reportedLate), Number(inferred), accountId, seenMs, phoneId, accountId,
   );
   const watchedInstall = action === "install" && isWatchedApp(app, watchedAppPackages(env));
   const [, opened] = await db.batch<{ id: number }>([
@@ -81,7 +84,8 @@ export async function recordAppChange(
 
 export async function accountAppChanges(db: D1Database, accountId: number, nowSec: number): Promise<AppChange[]> {
   const { results } = await db.prepare(
-    `SELECT phone_id, phone_name, action, package_name, display_name, install_source, seen_at_ms, time_exact, reported_late
+    `SELECT phone_id, phone_name, action, package_name, display_name, install_source, seen_at_ms, time_exact,
+            reported_late, inferred_install
      FROM app_changes WHERE account_id = ? AND seen_at_ms >= ?
      ORDER BY seen_at_ms DESC, phone_id, change_id`
   ).bind(accountId, appChangeCutoffMs(nowSec)).all<AppChange>();

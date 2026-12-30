@@ -3,6 +3,9 @@ import { deviceSupportDetails } from "./macs";
 import { formatAppChangeTime } from "./time";
 import { Env, EPISODE_CLOSE_THRESHOLD_SECONDS, WATCHED_APP_INSTALL } from "./types";
 
+export const INFERRED_INSTALL_DETAIL = "Installed and removed while Nightloch wasn't running";
+export const INFERRED_INSTALL_EXPLANATION = `${INFERRED_INSTALL_DETAIL}. The exact install time is unknown.`;
+
 export function watchedAppPackages(env: Env): string[] {
   const packages = (env.WATCHED_APP_PACKAGES ?? "").split(",").map((name) => name.trim()).filter(Boolean);
   return [...new Set(packages)].sort();
@@ -20,13 +23,15 @@ export function prepareWatchedAppInstall(
 ): D1PreparedStatement {
   return db.prepare(
     `WITH install AS (
-       SELECT *, seen_at_ms / 1000.0 AS installed_at, seen_at_ms / 1000.0 + ?1 AS deadline
+       SELECT *, seen_at_ms / 1000.0 AS installed_at,
+              seen_at_ms / 1000.0 + CASE WHEN inferred_install = 0 THEN ?1 ELSE 0 END AS deadline
        FROM app_changes WHERE phone_id = ?3 AND change_id = ?4 AND changes() > 0
      )
      INSERT INTO episodes (account_id, mac_id, mac_name, signal, subject, delivery, started_at, last_seen_at,
                            ended_at, app_change_id, app_install_deadline, app_install_reported_at, app_alert_retry_at)
      SELECT account_id, phone_id, phone_name, '${WATCHED_APP_INSTALL}', COALESCE(display_name, package_name), 'email',
-            installed_at, installed_at, CASE WHEN deadline <= ?2 THEN deadline END, change_id, deadline, ?2, ?2
+            installed_at, installed_at, CASE WHEN inferred_install = 1 OR deadline <= ?2 THEN deadline END,
+            change_id, deadline, ?2, ?2
      FROM install
      RETURNING id`
   ).bind(EPISODE_CLOSE_THRESHOLD_SECONDS, nowSec, phoneId, changeId);
@@ -41,7 +46,7 @@ export function reconcileWatchedAppRemoval(
 ): D1PreparedStatement {
   return db.prepare(
     `WITH package_changes AS NOT MATERIALIZED (
-       SELECT rowid AS arrival, change_id, action, seen_at_ms, submillisecond_ns,
+       SELECT rowid AS arrival, change_id, action, seen_at_ms, submillisecond_ns, inferred_install,
               (action = 'remove' AND time_exact = 0) AS removal_found
        FROM app_changes
        WHERE phone_id = ?1 AND account_id = ?2 AND package_name = (
@@ -67,6 +72,7 @@ export function reconcileWatchedAppRemoval(
              > (install.seen_at_ms, install.submillisecond_ns, install.removal_found, install.arrival)
          ORDER BY next.seen_at_ms, next.submillisecond_ns, next.removal_found, next.arrival LIMIT 1
        )
+       WHERE install.inferred_install = 0
      )
      UPDATE episodes SET app_removal_id = removals.removal_id,
        ended_at = CASE
@@ -92,6 +98,7 @@ interface AppInstallTiming {
   seen_at_ms: number;
   time_exact: number;
   reported_late: number;
+  inferred_install: number;
 }
 
 export async function deliverWatchedAppAlerts(
@@ -110,7 +117,7 @@ export async function deliverWatchedAppAlerts(
 
   for (const alert of claimed) {
     const install = await db.prepare(
-      "SELECT seen_at_ms, time_exact, reported_late FROM app_changes WHERE phone_id = ? AND change_id = ?"
+      "SELECT seen_at_ms, time_exact, reported_late, inferred_install FROM app_changes WHERE phone_id = ? AND change_id = ?"
     ).bind(alert.mac_id, alert.app_change_id).first<AppInstallTiming>();
     let retryAt: number | null = null;
     if (install) {
@@ -119,9 +126,10 @@ export async function deliverWatchedAppAlerts(
         const phone = devices.find((device) => device.mac_id === alert.mac_id)?.mac_label
           ?? `${alert.mac_name} (${alert.mac_id}, Departed)`;
         const when = formatAppChangeTime(install.seen_at_ms, Boolean(install.time_exact));
-        const timing = install.time_exact
-          ? `was installed at ${when} on ${phone}.`
-          : `was found at ${when} on ${phone}. The exact install time is unknown.`;
+        const timing = install.inferred_install
+          ? `on ${phone}: install inferred. ${INFERRED_INSTALL_EXPLANATION}`
+          : install.time_exact ? `was installed at ${when} on ${phone}.`
+            : `was found at ${when} on ${phone}. The exact install time is unknown.`;
         await mailSenderFor(alert.account_id).notifyPartners(
           `Accountability check-in needed (${phone})`,
           `Watched App ${alert.subject} ${timing}${install.reported_late ? "\nReported late." : ""}`,
