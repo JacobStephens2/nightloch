@@ -29,7 +29,7 @@ import { defaultOnionooFetcher, getRelayStateForAgent, refreshTorRelays } from "
 import { parsePhoneGapHistory } from "./phoneGaps";
 import { deliverPhoneMonitorAlerts, recordPhoneMonitorReadings } from "./phoneMonitors";
 import { refreshLatestReleases, RELEASE_REFRESH_CRON } from "./releases";
-import { phoneHeartbeatSlot, REPORT_HISTORY_DAYS, rollupAndPrune, sendWeeklyReports } from "./report";
+import { phoneHeartbeatSlot, REPORT_HISTORY_DAYS, rollupAndPrune } from "./report";
 import {
   Clock,
   DEVICE_ADMIN_DISABLED,
@@ -48,6 +48,7 @@ import {
   WakePayload,
 } from "./types";
 import { deliverWatchedAppAlerts } from "./watchedApps";
+import { sendWeeklyReports } from "./weeklyReports";
 
 export interface WorkerOverrides {
   clock?: Clock;
