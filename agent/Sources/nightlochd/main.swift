@@ -150,7 +150,11 @@ let sleepTracker = SleepTracker(reportOwedAtStart: true)
 let clockKeeper = ClockKeeper(
     path: ledgerPath,
     readClocks: { probe.readClocks() },
-    powerEvents: { readShutdownEvents(since: $0) },
+    powerEvents: { cutoff in
+        // The login records have every shutdown and startup, so only sleep comes from the power log.
+        let sleep = PowerLogParser.parse(readPowerLog() ?? "", since: cutoff).filter { $0.kind == .sleep || $0.kind == .wake }
+        return readShutdownEvents(since: cutoff) + sleep
+    },
     firstLogin: { readFirstLogin(since: $0) },
     log: { fputs("nightlochd: \($0)\n", stderr) }
 )
@@ -262,6 +266,7 @@ while true {
     } else if await !reportOfflineTime(connected: snapshot.networkConnected) {
         // Try again at the next poll, or in a minute if there's no network. Reconnecting is noticed sooner.
         ticksSinceHeartbeat = snapshot.networkConnected ? 12 : 0
+        sleepTracker.noticeWake(bootedAt: bootedAt, readLog: readPowerLog)
     } else {
         ticksSinceHeartbeat = 0
         switch sleepTracker.next(connected: snapshot.networkConnected, bootedAt: bootedAt, readLog: readPowerLog) {

@@ -21,7 +21,7 @@ export interface Check extends Clocks {
   resting: boolean;
 }
 export interface PowerRecord {
-  kind: "shutdown" | "boot";
+  kind: "shutdown" | "boot" | "sleep" | "wake";
   at: number;
 }
 /** What Nightloch can find out when it starts. */
@@ -37,13 +37,14 @@ export interface Start extends Clocks {
 /** Replaced on every check, never changed, so an earlier one can be kept as a saved copy. */
 export interface Ledger {
   readonly device: DeviceKind;
-  readonly last: Clocks;
+  /** `resting` if that's how the last check found it. */
+  readonly last: Clocks & { resting?: boolean };
   readonly totals: Readonly<ClockTotals>;
 }
 
 const LONGEST_CHECK_BREAK_SECONDS = 60;
 const ORDINARY_STARTUP_SECONDS = 120;
-/** Login records can be written just before the last check, or just after startup. */
+/** Power records can be written just before the last check, or just after startup. */
 const RECORD_SLACK_SECONDS = 120;
 
 const NOTHING: ClockTotals = { asleep: 0, offline: 0, online: 0, poweredOff: 0, powerLost: 0, resting: 0, stopped: 0 };
@@ -117,8 +118,8 @@ function add(totals: ClockTotals, key: keyof ClockTotals, seconds: number): void
 const recordsSince = (last: Clocks, records: PowerRecord[]): PowerRecord[] =>
   records.filter(({ at }) => at >= last.wall - Math.min(RECORD_SLACK_SECONDS, last.elapsed)).sort((a, b) => a.at - b.at);
 
-/** Walks the login records from the last check to this startup. Returns how the last time on ended. */
-function addMacTimeOff(totals: ClockTotals, last: Clocks, start: Start): TimeOff {
+/** Walks the power records from the last check to this startup. Returns how the last time on ended. */
+function addMacTimeOff(totals: ClockTotals, last: Ledger["last"], start: Start): TimeOff {
   const bootedAt = startedUpAt(start);
   const power = start.power ?? [];
   // The clocks already say when this startup was, so its own record is left out.
@@ -126,22 +127,25 @@ function addMacTimeOff(totals: ClockTotals, last: Clocks, start: Start): TimeOff
   const thisStartup = power
     .filter((record) => record.kind === "boot" && distance(record) <= RECORD_SLACK_SECONDS)
     .sort((a, b) => distance(a) - distance(b))[0];
+  // A startup dated later than the login record written after it was dated by a clock since put back.
+  const misdated = (record: PowerRecord, i: number) => record.kind === "boot"
+    && (power.slice(i + 1).find(({ kind }) => kind === "shutdown" || kind === "boot")?.at ?? Infinity) < record.at;
 
   let cursor = last.wall;
-  let ended: TimeOff = "powerLost"; // On until a shutdown says otherwise
-  for (const record of recordsSince(last, power.filter((other) => other !== thisStartup))) {
+  let state: "on" | "asleep" | "poweredOff" = last.resting ? "asleep" : "on";
+  // Anything from after this startup is from this time on, not the last.
+  const isEarlier = ({ kind, at }: PowerRecord, i: number) =>
+    (kind === "sleep" || kind === "wake" ? at <= bootedAt : !thisStartup || i < power.indexOf(thisStartup));
+  for (const record of recordsSince(last, power.filter((other, i) => isEarlier(other, i) && !misdated(other, i)))) {
+    if (record.kind === "wake" && state !== "asleep") continue;
     const at = Math.max(cursor, record.at);
-    if (record.kind === "boot") {
-      add(totals, ended, at - cursor);
-      ended = "powerLost";
-    } else {
-      add(totals, ended === "powerLost" ? "stopped" : "poweredOff", at - cursor);
-      ended = "poweredOff";
-    }
+    add(totals, state !== "on" ? state : record.kind === "boot" ? "powerLost" : "stopped", at - cursor);
+    if (record.kind === "sleep") state = state === "poweredOff" ? state : "asleep";
+    else state = record.kind === "shutdown" ? "poweredOff" : "on";
     cursor = at;
   }
-  add(totals, ended, bootedAt - cursor);
-  return ended;
+  add(totals, state === "on" ? "powerLost" : state, bootedAt - cursor);
+  return state === "on" ? "powerLost" : "poweredOff";
 }
 
 /** A Phone records only the shutdowns Nightloch saw, and can't tell a flat battery from switching off. */

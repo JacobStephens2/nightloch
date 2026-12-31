@@ -21,7 +21,7 @@ function inWords(seconds: number): string {
 
 const sleepSeconds = ({ spent }: Judged): number => spent.asleep + spent.resting + spent.poweredOff;
 
-function detailOf(kind: DeviceKind, verdict: Judged): string {
+function detailOf(kind: DeviceKind, verdict: Judged, sameLedger: boolean): string {
   const device = DEVICE_KIND_LABEL[kind];
   switch (verdict.cause) {
     case "stopped":
@@ -29,7 +29,9 @@ function detailOf(kind: DeviceKind, verdict: Judged): string {
     case "powerLost":
       return `The ${device} lost power or crashed, and Nightloch started again with it`;
     case "unaccounted":
-      return "Nightloch lost its record of when it was running";
+      return sameLedger && verdict.unaccounted > 0
+        ? `Nightloch's record leaves about ${inWords(verdict.unaccounted)} unaccounted for`
+        : "Nightloch lost its record of when it was running";
     case "unreachable":
       return `The ${device} ${SERVER_UNREACHABLE}`;
     default:
@@ -60,7 +62,7 @@ function recordOf(
   // Coverage already counts the slots a Phone's Heartbeats fall in.
   const silence: Interval = kind === "phone" ? [phoneHeartbeatSlot(gap[0])[1], phoneHeartbeatSlot(gap[1])[0]] : gap;
   const { cause, spent, unaccounted } = verdict;
-  const entry = (explained: boolean) => ({ detail: detailOf(kind, verdict), explained });
+  const entry = (explained: boolean) => ({ detail: detailOf(kind, verdict, previous.ledgerId === current.ledgerId), explained });
 
   if (gap[1] - gap[0] <= heartbeatGapThreshold(kind)) {
     if (cause !== "stopped" && cause !== "powerLost" && cause !== "unaccounted") return { entry: null, coverage: [] };

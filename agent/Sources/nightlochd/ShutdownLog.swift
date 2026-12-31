@@ -23,16 +23,18 @@ func readFirstLogin(since bootedAt: Date) -> Date? {
     return MacOSProbe.readSomeoneAtConsole() ? bootedAt : nil
 }
 
-/// Oldest first.
+/// In the order they were written, which isn't always by time: the clock can be put back.
 private func readLoginRecords(since cutoff: Date) -> [(type: Int32, at: Date)] {
     setutxent_wtmp(1)
     defer { endutxent_wtmp() }
     var records: [(type: Int32, at: Date)] = []
     while let entry = getutxent_wtmp() {
         let at = Date(timeIntervalSince1970: TimeInterval(entry.pointee.ut_tv.tv_sec))
-        if at >= cutoff { records.append((Int32(entry.pointee.ut_type), at)) }
+        records.append((Int32(entry.pointee.ut_type), at))
     }
-    return records.sorted { $0.at < $1.at }
+    // In case a macOS version hands them over newest first.
+    if let first = records.first, let last = records.last, first.at > last.at { records.reverse() }
+    return records.filter { $0.at >= cutoff }
 }
 
 func readBootTime() -> Date? {

@@ -78,6 +78,7 @@ function setup(kind: "mac" | "phone" = "mac", overrides: Partial<Env> = {}) {
     for (const [key, seconds] of Object.entries(spent)) {
       totals[key as keyof ClockTotals] += seconds;
       now += seconds;
+      clocks.elapsedSeconds += seconds;
     }
     clocks = { ...clocks, totals };
   };
@@ -332,6 +333,17 @@ describe("shutting down or stopping (#31)", () => {
     await s.beat();
     expect(await episodes()).toMatchObject([{ detail: "Nightloch lost its record of when it was running", explained: 0 }]);
     expect(await coverage()).toEqual({ sleep: 0, offline: 0, gap: minutes });
+  });
+
+  it("records time that the same ledger doesn't account for", async () => {
+    const s = setup();
+    await s.beat();
+    s.spend({ online: 60 });
+    s.setNow(t0 + 60 * MIN);
+    await s.beat();
+    expect(await episodes()).toMatchObject([
+      { detail: "Nightloch's record leaves about 59 minutes unaccounted for", explained: 0 },
+    ]);
   });
 
   it("records no gap for the time after a reported uninstall", async () => {

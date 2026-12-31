@@ -60,11 +60,12 @@ const sum = (totals: ClockTotals): number => CLOCK_TOTALS.reduce((all, key) => a
 /** What the Device was doing between two readings, and what that says about a silence between them. */
 export function judgeClocks(kind: DeviceKind, previous: StoredClockReading, current: StoredClockReading): ClockVerdict {
   const sameLedger = current.ledgerId === previous.ledgerId;
-  const signedLater = current.signedAt > previous.signedAt;
   const added = sum(current.totals) - (sameLedger ? sum(previous.totals) : 0);
   const wentBack = sameLedger && added < 0;
-  const repeated = sameLedger && !signedLater && added === 0;
-  if (repeated || (!signedLater && (wentBack || !sameLedger))) return { kind: "stale" };
+  // Order comes from the clocks nobody can set where it can: the date can go back between two messages.
+  const newer = current.bootId === previous.bootId ? current.elapsedSeconds > previous.elapsedSeconds
+    : sameLedger ? added > 0 : current.signedAt > previous.signedAt;
+  if (!newer) return { kind: "stale" };
 
   // A new ledger accounts for all its time since it began. One that went back accounts for nothing.
   // After a power loss the last few saves can be missing, so one total can shrink while the ledger grows.
@@ -81,7 +82,8 @@ export function judgeClocks(kind: DeviceKind, previous: StoredClockReading, curr
 
   const judged = (cause: ClockCause): ClockVerdict => ({ kind: "judged", cause, spent, unaccounted });
   if (spent.stopped > LONGEST_UNREPORTED_STOP_SECONDS) return judged("stopped");
-  if (unaccounted > (unbroken ? CLOCK_DISAGREEMENT_SECONDS : LONGEST_UNREPORTED_STOP_SECONDS)) return judged("unaccounted");
+  // The ledger is the only proof that Nightloch ran, so losing it is always reported.
+  if (!unbroken || unaccounted > CLOCK_DISAGREEMENT_SECONDS) return judged("unaccounted");
   if (spent.powerLost > LONGEST_UNREPORTED_STOP_SECONDS) return judged("powerLost");
 
   const allowance = heartbeatGapThreshold(kind);

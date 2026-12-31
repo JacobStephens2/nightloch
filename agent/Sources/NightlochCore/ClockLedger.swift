@@ -28,7 +28,7 @@ public struct ClockTotals<Seconds: Numeric & Sendable & Codable>: Sendable, Equa
     public var online: Seconds = 0
     /// From a recorded shutdown until startup, plus the startup itself and any wait for a login.
     public var poweredOff: Seconds = 0
-    /// From the last check until startup, with no shutdown recorded.
+    /// From the last check until startup, with no shutdown or sleep recorded.
     public var powerLost: Seconds = 0
     /// Half awake with the lid closed: checking, but sending sleep notices instead of Heartbeats.
     public var resting: Seconds = 0
@@ -64,11 +64,13 @@ public struct ClockLedger: Sendable, Equatable, Codable {
     private static let longestCheckBreak: TimeInterval = 60
     /// Nightloch starting this soon after the first login is ordinary startup.
     private static let ordinaryStartup: TimeInterval = 120
-    /// How far apart macOS's login records and the clocks can put the same moment.
+    /// How far apart macOS's records and the clocks can put the same moment.
     private static let recordSlack: TimeInterval = 120
 
     public let ledgerId: String
     public private(set) var last: ClockReading
+    /// Whether the last check found the Mac half awake with the lid closed.
+    private var wasResting = false
     public private(set) var totals = ClockTotals<TimeInterval>()
 
     public init(startingAt reading: ClockReading, ledgerId: String = UUID().uuidString) {
@@ -90,11 +92,13 @@ public struct ClockLedger: Sendable, Equatable, Codable {
             totals.offline += spent.awake
         }
         last = now
+        wasResting = resting
     }
 
     /// Counts the time a new process finds missing since the last one's final check.
-    /// `powerEvents` are shutdowns and startups from macOS's login records, and `loggedInAt` is
-    /// the first login since the Mac started up, or nil if nobody has logged in yet.
+    /// `powerEvents` are shutdowns and startups from macOS's login records, in the order they
+    /// were written, and sleeps and full wakes from its power log. `loggedInAt` is the first
+    /// login since the Mac started up, or nil if nobody has logged in yet.
     public mutating func restart(_ now: ClockReading, powerEvents: [PowerEvent], loggedInAt: Date?) {
         if now.boot == last.boot {
             let spent = timeSinceLast(now)
@@ -104,6 +108,7 @@ public struct ClockLedger: Sendable, Equatable, Codable {
             countStartups(until: now, powerEvents: powerEvents, loggedInAt: loggedInAt)
         }
         last = now
+        wasResting = false
     }
 
     public var report: ClockReport {
@@ -142,36 +147,53 @@ public struct ClockLedger: Sendable, Equatable, Codable {
         let bootedAt = now.wall - now.elapsed
         // The shutdown can be recorded just before the last check, but not before the startup it ended.
         let earliest = last.wall - min(Self.recordSlack, last.elapsed)
-        var records = powerEvents
-            .filter { $0.kind == .shutdown || $0.kind == .boot }
-            .map { (kind: $0.kind, at: $0.timestamp.timeIntervalSince1970) }
+        let loginRecords = powerEvents.filter { $0.kind == .shutdown || $0.kind == .boot }
         // The clocks already say when this startup was, so its own record is left out.
-        let thisStartup = records.indices
-            .filter { records[$0].kind == .boot && abs(records[$0].at - bootedAt) <= Self.recordSlack }
-            .min { abs(records[$0].at - bootedAt) < abs(records[$1].at - bootedAt) }
-        if let thisStartup { records.remove(at: thisStartup) }
+        func distance(_ index: Int) -> TimeInterval {
+            abs(loginRecords[index].timestamp.timeIntervalSince1970 - bootedAt)
+        }
+        let thisStartup = loginRecords.indices
+            .filter { loginRecords[$0].kind == .boot && distance($0) <= Self.recordSlack }
+            .min { distance($0) < distance($1) }
+        let earlier = loginRecords.indices.filter { index in
+            // A startup dated later than the record after it was dated by a clock since put back.
+            let isMisdated = loginRecords[index].kind == .boot && index + 1 < loginRecords.count
+                && loginRecords[index + 1].timestamp < loginRecords[index].timestamp
+            // Anything written after this startup is from this time on, not the last.
+            return index < thisStartup ?? .max && !isMisdated
+        }.map { loginRecords[$0] }
 
+        // Shutdowns end a sleep too, so they needn't come after a wake.
+        enum State { case on, asleep, off }
+        var state = wasResting ? State.asleep : .on
         var cursor = last.wall
-        var isOn = true
-        for record in records.sorted(by: { $0.at < $1.at }) where record.at >= earliest {
-            let at = max(record.at, cursor)
-            switch (record.kind, isOn) {
-            case (.shutdown, true):
-                totals.stopped += at - cursor
-                isOn = false
-            case (.boot, true):
-                totals.powerLost += at - cursor
-            case (.boot, false):
-                totals.poweredOff += at - cursor
-                isOn = true
-            default:
-                continue // A second shutdown record: the Mac was already off
+        func total(ifOn: WritableKeyPath<ClockTotals<TimeInterval>, TimeInterval>) -> WritableKeyPath<ClockTotals<TimeInterval>, TimeInterval> {
+            switch state {
+            case .on: ifOn
+            case .asleep: \.asleep
+            case .off: \.poweredOff
+            }
+        }
+        let records = (earlier + powerEvents.filter {
+            ($0.kind == .sleep || $0.kind == .wake) && $0.timestamp.timeIntervalSince1970 <= bootedAt
+        })
+            .sorted { $0.timestamp < $1.timestamp }
+        for record in records {
+            let recordedAt = record.timestamp.timeIntervalSince1970
+            guard recordedAt >= earliest, record.kind != .wake || state == .asleep else { continue }
+            let at = max(recordedAt, cursor)
+            totals[keyPath: total(ifOn: record.kind == .boot ? \.powerLost : \.stopped)] += at - cursor
+            switch record.kind {
+            case .shutdown: state = .off
+            case .sleep: if state == .on { state = .asleep }
+            case .boot, .wake: state = .on
             }
             cursor = at
         }
 
-        let endedIn: WritableKeyPath<ClockTotals<TimeInterval>, TimeInterval> = isOn ? \.powerLost : \.poweredOff
-        totals[keyPath: endedIn] += max(0, bootedAt - cursor)
+        totals[keyPath: total(ifOn: \.powerLost)] += max(0, bootedAt - cursor)
+        // Losing power in its sleep takes nothing from the time the Mac was awake.
+        let endedIn: WritableKeyPath<ClockTotals<TimeInterval>, TimeInterval> = state == .on ? \.powerLost : \.poweredOff
         // With FileVault, Nightloch can't start until someone unlocks the Mac, and nobody can use
         // it before then. So a late start is measured from the first login, not from startup.
         let late = loggedInAt.map { min(now.awake, now.wall - $0.timeIntervalSince1970) } ?? 0

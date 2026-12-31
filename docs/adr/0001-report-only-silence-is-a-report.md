@@ -51,10 +51,10 @@ Explaining a silence took three messages (a power log, an offline report and a H
 
 Every Heartbeat and wake report now carries a **Clock Ledger**: running totals of the seconds the Device spent online, offline, resting, asleep, switched off, without power, and awake with Nightloch not running. They come from two of the Device's own clocks, one that pauses during sleep and one that doesn't. Totals only grow, so the server compares any two of them and doesn't need the messages in between.
 
-- **Nightloch not running for more than 60 seconds is always recorded**, however short the silence, even next to a sleep or a shutdown. So is a power loss or a crash, with its own label, because nobody can tell what happened just before it.
+- **Nightloch not running for more than 60 seconds is always recorded**, however short the silence, even next to a sleep or a shutdown. So is a power loss or a crash, with its own label, because nobody can tell what happened just before it. A battery that dies while the Mac is asleep counts as sleep, since nobody could use the Mac then either.
 - **Closed-lid wake-ups are their own kind of time.** The Mac wakes many times a night with the lid closed. Nightloch runs then but sends sleep notices instead of Heartbeats, so that time is explained like sleep.
 - **Waiting to be logged in to or unlocked isn't a stop.** Nightloch can't start until then, and nobody can use the Device either. Starting late counts from the first login on a Mac, and from the first unlock on a Phone.
-- **The totals are kept in a file**, unlike offline periods, which stay in memory. Saving them doesn't excuse a stop: the time between the last save and the next start is what counts as not running. If the file is lost, the time it covered is unexplained.
+- **The totals are kept in a file**, unlike offline periods, which stay in memory. Saving them doesn't excuse a stop: the time between the last save and the next start is what counts as not running. If the file is lost, that is always recorded, because nothing else shows that Nightloch ran.
 - **A forged ledger is possible**, as any forged report is (ADR 0002).
 - **Devices that don't send one are judged as before** (ADR 0007).
 

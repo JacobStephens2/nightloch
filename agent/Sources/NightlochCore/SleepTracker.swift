@@ -28,7 +28,7 @@ public final class SleepTracker: @unchecked Sendable {
     public var isHeld: Bool { lock.withLock { sleepHeld } }
 
     /// Whether the Mac is asleep or only half awake (a DarkWake), as far as Nightloch knows:
-    /// from when it says it will sleep until a step other than a sleep notice. A wake report
+    /// from when it says it will sleep until the power log shows a full Wake. A wake report
     /// still being retried on an awake Mac is held, but not resting.
     public var isResting: Bool { lock.withLock { resting } }
 
@@ -61,6 +61,15 @@ public final class SleepTracker: @unchecked Sendable {
             }
             return .sendWakeReport(log: log)
         }
+    }
+
+    /// Stops counting the Mac as resting once it's fully awake. For when something else holds up
+    /// the next step, which would have noticed.
+    public func noticeWake(bootedAt: Date? = nil, readLog: () -> String?) {
+        guard isResting else { return }
+        lock.withLock { sleptDuringReport = false }
+        guard PowerLogParser.isFullyAwake(readLog() ?? "", bootedAt: bootedAt) else { return }
+        lock.withLock { resting = sleptDuringReport }
     }
 
     public func wakeReported() {

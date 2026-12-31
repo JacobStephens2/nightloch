@@ -7,7 +7,7 @@ public final class ClockKeeper: @unchecked Sendable {
     /// Padding every save to one size means a single write replaces the whole file. Emptying it
     /// first would lose the ledger if the daemon were killed in between.
     private static let fileSize = 1024
-    /// Login records can put a shutdown slightly before the last check.
+    /// macOS's records can put a shutdown slightly before the last check.
     private static let recordSlack: TimeInterval = 120
 
     private let lock = NSLock()
@@ -19,8 +19,8 @@ public final class ClockKeeper: @unchecked Sendable {
     private var saveFailed = false
 
     /// Picks up the ledger saved at `path`, counting the time since its last check, or begins
-    /// a new one. Only if the Mac started up since, `powerEvents` is asked for the shutdowns and
-    /// startups since a time, and `firstLogin` for the first login since that startup.
+    /// a new one. Only if the Mac started up since, `powerEvents` is asked for what
+    /// macOS has recorded since a time, and `firstLogin` for the first login since that startup.
     public init(
         path: String,
         readClocks: @escaping @Sendable () -> ClockReading,

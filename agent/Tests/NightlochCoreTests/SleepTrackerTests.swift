@@ -58,6 +58,22 @@ final class SleepTrackerTests: XCTestCase {
         XCTAssertTrue(tracker.isResting)
     }
 
+    func testNoticesAFullWakeWhileTheNextStepIsHeldUp() {
+        let tracker = SleepTracker()
+        tracker.noticeWake(readLog: { XCTFail("not resting"); return nil })
+        tracker.willSleep()
+        tracker.noticeWake(readLog: { self.dark })
+        XCTAssertTrue(tracker.isResting)
+        tracker.noticeWake(readLog: {
+            tracker.willSleep() // lid closed while the log was read
+            return self.full
+        })
+        XCTAssertTrue(tracker.isResting)
+        tracker.noticeWake(readLog: { self.full })
+        XCTAssertFalse(tracker.isResting)
+        XCTAssertEqual(tracker.next(readLog: { self.full }), .sendWakeReport(log: full)) // still owed
+    }
+
     // If the battery dies during sleep, the log can still end at that sleep after startup.
     func testSleepFromBeforeTheLastStartupDoesNotHoldHeartbeats() {
         let tracker = SleepTracker(reportOwedAtStart: true)
