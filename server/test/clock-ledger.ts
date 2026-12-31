@@ -98,13 +98,12 @@ export function restart(ledger: Ledger, start: Start): Ledger {
   const elapsed = start.elapsed - (carriesOn ? last.elapsed : 0);
   const late = ledger.device === "phone" ? (start.startedAtUnlock ? 0 : awake)
     : start.loggedInAt === undefined ? 0 : Math.min(awake, start.wall - start.loggedInAt);
-  if (late <= ORDINARY_STARTUP_SECONDS) {
-    add(totals, ended, elapsed);
-  } else {
-    add(totals, "stopped", late);
-    add(totals, "asleep", elapsed - awake);
-    add(totals, ended, awake - late);
-  }
+  // A Phone's sleep before Nightloch starts is part of an ordinary startup.
+  const stopped = late > ORDINARY_STARTUP_SECONDS ? late : 0;
+  const asleep = ledger.device === "mac" || stopped > 0 ? elapsed - awake : 0;
+  add(totals, "stopped", stopped);
+  add(totals, "asleep", asleep);
+  add(totals, ended, elapsed - asleep - stopped);
   return { ...ledger, last: start, totals, old: fromBefore(start) };
 }
 

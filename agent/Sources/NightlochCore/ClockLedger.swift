@@ -238,12 +238,9 @@ public struct ClockLedger: Sendable, Equatable, Codable {
         // With FileVault, Nightloch can't start until someone unlocks the Mac, and nobody can use
         // it before then. So a late start is measured from the first login, not from startup.
         let late = loggedInAt.map { min(now.awake, now.wall - $0.timeIntervalSince1970) } ?? 0
-        if late <= Self.ordinaryStartup {
-            totals[keyPath: endedIn] += now.elapsed
-        } else {
-            totals.stopped += late
-            totals.asleep += max(0, now.elapsed - now.awake)
-            totals[keyPath: endedIn] += now.awake - late
-        }
+        let stopped = late > Self.ordinaryStartup ? late : 0
+        totals.stopped += stopped
+        totals.asleep += max(0, now.elapsed - now.awake)
+        totals[keyPath: endedIn] += now.awake - stopped
     }
 }
