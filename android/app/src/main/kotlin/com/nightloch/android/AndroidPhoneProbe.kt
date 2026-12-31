@@ -1,11 +1,15 @@
 package com.nightloch.android
 
+import android.annotation.SuppressLint
+import android.app.ActivityManager
 import android.app.admin.DevicePolicyManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInfo
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
@@ -13,6 +17,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import com.nightloch.core.AppFacts
 import com.nightloch.core.ExistingApp
+import com.nightloch.core.LastStop
 import com.nightloch.core.PackageChanges
 import com.nightloch.core.PhoneProbe
 import com.nightloch.core.PhoneSnapshot
@@ -23,7 +28,9 @@ import java.time.Instant
 @Suppress("DEPRECATION") // The int flag overloads also work on Android 11 and 12.
 internal class AndroidPhoneProbe(private val context: Context) : PhoneProbe {
     private val packages = context.packageManager
+    private val clockPreferences by lazy { context.getSharedPreferences("clocks", Context.MODE_PRIVATE) }
     @Volatile private var deactivationConfirmed = false
+    @Volatile private var bootCompleted = false
 
     override fun existingApps(): List<ExistingApp> =
         packages.getInstalledPackages(PackageManager.GET_SIGNING_CERTIFICATES).mapNotNull { info ->
@@ -107,6 +114,44 @@ internal class AndroidPhoneProbe(private val context: Context) : PhoneProbe {
 
     override fun elapsedRealtimeMillis(): Long = SystemClock.elapsedRealtime()
 
+    override fun uptimeMillis(): Long = SystemClock.uptimeMillis()
+
+    /**
+     * Looks at every connection the Phone has. The active network would be missing whenever
+     * Nightloch alone is blocked from using it, and that isn't the Phone being offline.
+     */
+    override fun hasNetwork(): Boolean {
+        val connectivity = context.getSystemService(ConnectivityManager::class.java)
+        // If Android won't say, don't excuse the time as offline.
+        return runCatching {
+            connectivity.allNetworks.mapNotNull(connectivity::getNetworkCapabilities).any { network ->
+                CONNECTED.all(network::hasCapability)
+            }
+        }.getOrDefault(true)
+    }
+
+    override fun lastStop(): LastStop {
+        val activities = context.getSystemService(ActivityManager::class.java)
+        // From Android 15, opening a force-stopped app also sends it BOOT_COMPLETED. The Phone wasn't
+        // waiting to be unlocked then.
+        val forceStopped = Build.VERSION.SDK_INT >= 35 &&
+            activities.getHistoricalProcessStartReasons(1).firstOrNull()?.wasForceStopped() == true
+        return LastStop(
+            shutdownAt = clockPreferences.getLong(SHUTDOWN_AT, 0).takeIf { it != 0L }?.let(Instant::ofEpochMilli),
+            exitsAt = activities.getHistoricalProcessExitReasons(null, 0, 0).map { Instant.ofEpochMilli(it.timestamp) },
+            startedAtUnlock = bootCompleted && !forceStopped,
+        )
+    }
+
+    fun onBootCompleted() {
+        bootCompleted = true
+    }
+
+    @SuppressLint("ApplySharedPref") // The Phone is about to go off, so don't leave the write for later.
+    fun onShutdown() {
+        clockPreferences.edit().putLong(SHUTDOWN_AT, now().toEpochMilli()).commit()
+    }
+
     override fun heartbeatSnapshot() = PhoneSnapshot(
         observedAt = now(),
         uptimeSeconds = elapsedRealtimeMillis() / 1_000,
@@ -125,4 +170,14 @@ internal class AndroidPhoneProbe(private val context: Context) : PhoneProbe {
 
     fun isBatteryExempt(): Boolean =
         context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName)
+
+    private companion object {
+        const val SHUTDOWN_AT = "shutdown-at"
+        // A VPN can stay up with no connection under it, and a mobile one can be suspended without signal.
+        val CONNECTED = listOf(
+            NetworkCapabilities.NET_CAPABILITY_INTERNET,
+            NetworkCapabilities.NET_CAPABILITY_NOT_VPN,
+            NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED,
+        )
+    }
 }

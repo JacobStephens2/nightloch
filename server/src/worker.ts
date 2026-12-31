@@ -1,6 +1,8 @@
 import { pruneSignups, sendSignupNotice } from "./signup";
 import { pruneAccessRequests } from "./accessRequests";
 import { pruneAppChanges, recordAppChange } from "./appChanges";
+import { prepareClockReading, settleFromClocks } from "./clockGaps";
+import { parseClockReading, StoredClockReading } from "./clocks";
 import { checkConfigChanges } from "./config";
 import { pruneAuth } from "./auth";
 import { ACCESS_REQUEST_EMAIL_HISTORY_SCOPE, pruneEmailHistory, RecordingMailSender } from "./emailHistory";
@@ -21,7 +23,7 @@ import {
   recordSighting,
   releaseHeldMonitorAlert,
 } from "./episodes";
-import { deliverClosedGapAlert, deliverHeartbeatGapAlerts, explainGap, explainPhoneGap, heartbeatGapThreshold, prepareGapRecord, prepareOpenHeartbeatGaps, recordClosedGap, recordGap, sendGapAlert, storeOfflinePeriods } from "./gaps";
+import { deliverClosedGapAlert, deliverHeartbeatGapAlerts, explainGap, explainPhoneGap, heartbeatGapThreshold, prepareGapRecord, prepareOpenHeartbeatGaps, recordClosedGap, recordGap, sendGapAlert, storeOfflinePeriods, uninstalledSince } from "./gaps";
 import { prepareHeartbeat } from "./heartbeats";
 import { Interval } from "./intervals";
 import { authenticateDevice, DEVICE_KIND_LABEL, Device } from "./macs";
@@ -46,6 +48,7 @@ import {
   UninstallingPayload,
   WATCHED_APP_INSTALL,
   WakePayload,
+  WriteGuard,
 } from "./types";
 import { deliverWatchedAppAlerts } from "./watchedApps";
 import { sendWeeklyReports } from "./weeklyReports";
@@ -83,28 +86,28 @@ function formatGapDuration(seconds: number): string {
   return rem === 0 ? `${hrs}h` : `${hrs}h ${rem}m`;
 }
 
+/** Null if the check-in has no Clock Ledger, undefined if it's malformed. */
+function clockReading(clocks: unknown, receivedAt: number, signedAt: number): StoredClockReading | null | undefined {
+  if (clocks === undefined) return null;
+  const reading = parseClockReading(clocks);
+  return reading ? { ...reading, receivedAt, signedAt } : undefined;
+}
+
 /** The Mac's latest power state since its last Heartbeat. The next Heartbeat clears it. */
 function preparePowerNotice(
   db: D1Database,
   mac: Device,
   kind: NoticePayload["noticeType"] | "wake",
-  nowSec: number
+  nowSec: number,
+  guard?: WriteGuard
 ): D1PreparedStatement {
   return db
     .prepare(
       `INSERT INTO mac_power_notices (mac_id, account_id, mac_name, kind, received_at)
-       SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM macs WHERE id = ?1)
+       SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM macs WHERE id = ?1)${guard?.sql ?? ""}
        ON CONFLICT(mac_id) DO UPDATE SET mac_name = excluded.mac_name, kind = excluded.kind, received_at = excluded.received_at`
     )
-    .bind(mac.mac_id, mac.account_id, mac.mac_name, kind, nowSec);
-}
-
-async function uninstalledSince(db: D1Database, macId: string, sinceSec: number): Promise<boolean> {
-  const row = await db
-    .prepare("SELECT 1 FROM mac_uninstall_state WHERE mac_id = ? AND uninstalled_at >= ?")
-    .bind(macId, sinceSec)
-    .first();
-  return row !== null;
+    .bind(mac.mac_id, mac.account_id, mac.mac_name, kind, nowSec, ...(guard?.values ?? []));
 }
 
 /**
@@ -230,6 +233,10 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         if (reportedGapHistory !== undefined && !gapHistory) {
           return jsonResponse({ error: "Invalid Phone gap history" }, 400);
         }
+        const reading = clockReading(payload.clocks, nowSec, auth.signedAtSec);
+        if (reading === undefined) {
+          return jsonResponse({ error: "Invalid clocks" }, 400);
+        }
 
         if (observedAt !== null && payload.deviceAdminEnabled === true && !gapHistory && (
           payload.deviceAdminObservationOnly === true
@@ -240,27 +247,35 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           return jsonResponse({ ok: true });
         }
 
+        const answer = async () =>
+          jsonResponse({ ok: true, relayList: await getRelayStateForAgent(env.DB, payload.relayListVersion ?? null) });
+        const prepareWrites = (guard?: WriteGuard) =>
+          prepareHeartbeat(env.DB, mac, payload, receivedAtMs, auth.signedAtSec, reading, guard);
+        const settlement = reading && await settleFromClocks(env, mac, reading, prepareWrites, gapHistory);
+        if (settlement?.kind === "stale") return answer();
+
         const openGap = env.DB.prepare(
           `SELECT g.alert_sent_at, g.gap_started_at, m.last_heartbeat_at, m.last_phone_heartbeat_sent_at
            FROM mac_gap_state g JOIN macs m ON m.id = g.mac_id
            WHERE g.mac_id = ? AND g.departure_ended_at IS NULL`
         ).bind(mac.mac_id);
-        let existingGap = await openGap.first<OpenGap>();
-        const unconfirmedSince = existingGap?.alert_sent_at
+        let existingGap = settlement ? null : await openGap.first<OpenGap>();
+        const unconfirmedSince = settlement || existingGap?.alert_sent_at
           ? null
           : await unconfirmedSilence(env.DB, mac, nowSec);
 
-        const writes = prepareHeartbeat(env.DB, mac, payload, receivedAtMs, auth.signedAtSec);
-        if (mac.kind === "phone" && !existingGap?.alert_sent_at) {
+        if (settlement) {
+          // The Clock Ledger settled the silence and wrote the Heartbeat together.
+        } else if (mac.kind === "phone" && !existingGap?.alert_sent_at) {
           // A Phone can resume between cron runs. Check the previous receipt and
           // write the new Heartbeat in one batch, so neither cron nor another
           // Heartbeat can hide the silence or open a second Gap for it.
           const [, { results }] = await env.DB.batch<OpenGap>([
-            prepareOpenHeartbeatGaps(env, nowSec, mac.mac_id), openGap, ...writes,
+            prepareOpenHeartbeatGaps(env, nowSec, mac.mac_id), openGap, ...prepareWrites(),
           ]);
           existingGap = results[0] ?? null;
         } else {
-          await env.DB.batch(writes);
+          await env.DB.batch(prepareWrites());
         }
 
         const monitors = payload.monitors ?? {};
@@ -283,7 +298,9 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           }
         }
 
-        if (existingGap?.alert_sent_at) {
+        if (settlement) {
+          if (settlement.alert) await sendGapAlert(env, mailSender, mac.mac_name, settlement.alert);
+        } else if (existingGap?.alert_sent_at) {
           const gapStart = existingGap.gap_started_at ?? existingGap.alert_sent_at;
           const durationSec = Math.max(0, nowSec - gapStart);
           const gap: Interval = [gapStart, nowSec];
@@ -381,8 +398,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
           }
         }
 
-        const relayList = await getRelayStateForAgent(env.DB, payload.relayListVersion ?? null);
-        return jsonResponse({ ok: true, relayList });
+        return answer();
       }
 
       if (url.pathname === "/v1/detection") {
@@ -434,6 +450,19 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         if (payload.kind !== "wake" || !Array.isArray(payload.powerEvents)) {
           return jsonResponse({ error: "Invalid wake payload" }, 400);
         }
+        const reading = clockReading(payload.clocks, nowSec, auth.signedAtSec);
+        if (reading === undefined) {
+          return jsonResponse({ error: "Invalid clocks" }, 400);
+        }
+        const settlement = reading && await settleFromClocks(env, mac, reading, (guard) => [
+          preparePowerNotice(env.DB, mac, "wake", nowSec, guard),
+          prepareClockReading(env.DB, mac.mac_id, reading, guard),
+        ]);
+        if (settlement) {
+          if (settlement.kind === "stale") return jsonResponse({ ok: true, covered: true });
+          if (settlement.alert) await sendGapAlert(env, mailSender, mac.mac_name, settlement.alert);
+          return jsonResponse({ ok: true, covered: settlement.covered });
+        }
 
         const lastHb = await env.DB.prepare(
           "SELECT MAX(received_at) AS last_received_at FROM heartbeats WHERE mac_id = ?"
@@ -449,6 +478,7 @@ export function createWorker(overrides: WorkerOverrides = {}) {
         const settled = [
           preparePowerNotice(env.DB, mac, "wake", nowSec),
           env.DB.prepare("DELETE FROM mac_gap_state WHERE mac_id = ? AND departure_ended_at IS NULL").bind(mac.mac_id),
+          prepareClockReading(env.DB, mac.mac_id, reading),
         ];
         let covered = true;
         if (

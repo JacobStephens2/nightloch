@@ -14,6 +14,7 @@ public final class SleepTracker: @unchecked Sendable {
     private let lock = NSLock()
     private let maxWakeReportAttempts: Int
     private var sleepHeld: Bool
+    private var resting = false
     private var sleptDuringReport = false
     private var attempts = 0
 
@@ -26,9 +27,15 @@ public final class SleepTracker: @unchecked Sendable {
 
     public var isHeld: Bool { lock.withLock { sleepHeld } }
 
+    /// Whether the Mac is asleep or only half awake (a DarkWake), as far as Nightloch knows:
+    /// from when it says it will sleep until the power log shows a full Wake. A wake report
+    /// still being retried on an awake Mac is held, but not resting.
+    public var isResting: Bool { lock.withLock { resting } }
+
     public func willSleep() {
         lock.withLock {
             sleepHeld = true
+            resting = true
             sleptDuringReport = true
             attempts = 0
         }
@@ -41,8 +48,12 @@ public final class SleepTracker: @unchecked Sendable {
         guard isHeld else { return .heartbeat }
         lock.withLock { sleptDuringReport = false }
         let log = readLog() ?? ""
-        guard PowerLogParser.isFullyAwake(log, bootedAt: bootedAt) else { return .sendSleepNotice }
+        guard PowerLogParser.isFullyAwake(log, bootedAt: bootedAt) else {
+            lock.withLock { resting = true }
+            return .sendSleepNotice
+        }
         return lock.withLock {
+            resting = sleptDuringReport // The Mac may have gone back to sleep while the log was read
             if connected { attempts += 1 }
             guard attempts <= maxWakeReportAttempts else {
                 sleepHeld = false
@@ -50,6 +61,15 @@ public final class SleepTracker: @unchecked Sendable {
             }
             return .sendWakeReport(log: log)
         }
+    }
+
+    /// Stops counting the Mac as resting once it's fully awake. For when something else holds up
+    /// the next step, which would have noticed.
+    public func noticeWake(bootedAt: Date? = nil, readLog: () -> String?) {
+        guard isResting else { return }
+        lock.withLock { sleptDuringReport = false }
+        guard PowerLogParser.isFullyAwake(readLog() ?? "", bootedAt: bootedAt) else { return }
+        lock.withLock { resting = sleptDuringReport }
     }
 
     public func wakeReported() {

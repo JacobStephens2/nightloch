@@ -36,6 +36,37 @@ final class AgentEngineContractTests: XCTestCase {
         try Data(contentsOf: contractsDir.appendingPathComponent(name))
     }
 
+    private var sampleClocks: ClockReport {
+        var totals = ClockTotals<Int>()
+        totals.asleep = 28800
+        totals.offline = 300
+        totals.online = 8000
+        totals.resting = 900
+        return ClockReport(
+            awakeSeconds: 9200,
+            bootId: "6A1F0D3C-2B7E-4C55-9A0B-1D2E3F405162",
+            elapsedSeconds: 38000,
+            ledgerId: "0B9C6E5A-7D14-4F0E-8C3A-5E6F70819203",
+            totals: totals
+        )
+    }
+
+    func testWakeReportWithClocksMatchesSharedContract() throws {
+        let sentAt = try isoDate("2026-12-11T06:00:10Z")
+        let request = try AgentEngine(secretKey: "k", startedAt: sentAt).buildWake(
+            macName: "MacBook-Pro",
+            serial: "C02NIGHTLOCH1",
+            powerEvents: [
+                PowerEvent(kind: .sleep, timestamp: try isoDate("2026-12-10T22:00:05Z")),
+                PowerEvent(kind: .wake, timestamp: try isoDate("2026-12-11T06:00:00Z")),
+            ],
+            clocks: sampleClocks,
+            timestamp: sentAt
+        )
+        XCTAssertEqual(String(data: request.body, encoding: .utf8),
+                       try String(data: loadContract("wake-clocks.json"), encoding: .utf8))
+    }
+
     private func isoDate(_ raw: String) throws -> Date {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime]
@@ -86,6 +117,10 @@ final class AgentEngineContractTests: XCTestCase {
         XCTAssertEqual(request.value(forHTTPHeaderField: "X-Nightloch-Mac-Id"), "legacy")
         XCTAssertEqual(request.value(forHTTPHeaderField: "X-Nightloch-Signature"),
                        "6e26d1d64fef2dcd5dfc703a4cc983393df31b4012272398a3e058d6b4dbc220")
+
+        let withClocks = try engine.buildHeartbeat(snapshot: snapshot, clocks: sampleClocks)
+        XCTAssertEqual(String(data: withClocks.body, encoding: .utf8),
+                       try String(data: loadContract("heartbeat-clocks.json"), encoding: .utf8))
 
         let macHeartbeat = try JSONDecoder().decode(HmacVector.self, from: loadContract("hmac-test-vector.json")).macHeartbeat
         let secondEngine = AgentEngine(

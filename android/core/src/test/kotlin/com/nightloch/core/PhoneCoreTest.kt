@@ -241,14 +241,21 @@ class PhoneCoreTest {
     private val phone = PhoneEnrollment("Pocket", "pocket-id", "synthetic-signing-key")
 }
 
-private class FakePhoneProbe : PhoneProbe {
+internal class FakePhoneProbe : PhoneProbe {
     var elapsedMillis = 3_600_000L
+    var awakeMillis = 3_600_000L
+    var boot = 1
+    var network = true
+    var stop = LastStop()
     var deviceAdminEnabled = true
     var observedAt: Instant = Instant.parse("2026-12-15T15:00:00Z")
 
     override fun elapsedRealtimeMillis() = elapsedMillis
     override fun now() = observedAt
-    override fun bootCount() = 1
+    override fun uptimeMillis() = awakeMillis
+    override fun hasNetwork() = network
+    override fun lastStop() = stop
+    override fun bootCount() = boot
     override fun changedPackages(since: Int): PackageChanges? = null
     override fun appFacts(packageName: String) = existingApps().firstOrNull { it.facts.packageName == packageName }?.facts
 

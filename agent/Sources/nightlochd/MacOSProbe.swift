@@ -84,6 +84,34 @@ public final class MacOSProbe: SystemProbe, @unchecked Sendable {
         )
     }
 
+    /// Per Apple's clock_gettime(3), CLOCK_UPTIME_RAW is mach_absolute_time, which pauses
+    /// during sleep. CLOCK_MONOTONIC_RAW is mach_continuous_time, which doesn't.
+    public func readClocks() -> ClockReading {
+        ClockReading(
+            boot: Self.bootID,
+            awake: TimeInterval(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1_000_000_000,
+            elapsed: TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1_000_000_000,
+            wall: Date().timeIntervalSince1970
+        )
+    }
+
+    /// The kernel picks a new one each time it starts. If it can't be read, two startups look like
+    /// one, so the time between them is missing from the ledger and the server says so.
+    private static let bootID: String = {
+        var buffer = [CChar](repeating: 0, count: 64)
+        var size = buffer.count
+        guard sysctlbyname("kern.bootsessionuuid", &buffer, &size, nil, 0) == 0 else { return "unknown" }
+        return decodeCString(buffer)
+    }()
+
+    /// Whether a person is logged in at the Mac's own screen. The login window and Setup
+    /// Assistant run as system accounts, which are numbered below 500.
+    static func readSomeoneAtConsole() -> Bool {
+        var uid: uid_t = 0
+        guard SCDynamicStoreCopyConsoleUser(nil, &uid, nil) != nil else { return false }
+        return uid >= 500
+    }
+
     public static func readHardwareSerial() -> String {
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
         guard service != 0 else { return "UNKNOWN" }

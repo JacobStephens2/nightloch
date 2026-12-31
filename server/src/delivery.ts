@@ -44,6 +44,11 @@ export function dashboardOnlySignals(env: Env): string[] {
     .sort();
 }
 
+/** Off unless set, because blocking one host looks the same (ADR 0001). Turning it on tells Partners. */
+export function explainsServerUnreachable(env: Env): boolean {
+  return env.EXPLAIN_SERVER_UNREACHABLE === "true";
+}
+
 export function deliveryFor(env: Env, signal: EpisodeSignal): Delivery {
   return PHONE_ONLY_DELIVERY.get(signal) ?? (dashboardOnlySignals(env).includes(signal) ? "dashboard" : "email");
 }

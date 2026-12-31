@@ -226,4 +226,6 @@ public struct SystemSnapshot: Sendable, Equatable {
 
 public protocol SystemProbe: Sendable {
     func captureSnapshot() -> SystemSnapshot
+    /// Cheap enough to call several times a poll, unlike a snapshot.
+    func readClocks() -> ClockReading
 }

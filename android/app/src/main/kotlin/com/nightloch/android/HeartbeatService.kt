@@ -6,17 +6,25 @@ import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.util.Log
+import com.nightloch.core.ClockLedger
 import com.nightloch.core.PhoneCore
 import com.nightloch.core.PhoneEnrollment
+import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit.SECONDS
 
 internal class HeartbeatService : Service() {
     private val app by lazy { application as NightlochApplication }
-    private val core by lazy { PhoneCore(app.probe) }
+    private val clocks by lazy { ClockLedger(app.probe, File(noBackupFilesDir, "clock-ledger.json")) }
+    private val core by lazy { PhoneCore(app.probe, clocks) }
     private val executor = Executors.newSingleThreadExecutor()
+    // Requests can hold up the other executor for longer than the Clock Ledger can go without a tick.
+    private val clockTicks = Executors.newSingleThreadScheduledExecutor()
     private val timer = Handler(Looper.getMainLooper())
     private val wakeLock by lazy {
         getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Nightloch:Heartbeat")
@@ -24,6 +32,12 @@ internal class HeartbeatService : Service() {
     }
     private var started = false
     private var appChanges: AppChangeReporter? = null
+    private val shutdownReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            app.probe.onShutdown()
+            clockTicks.execute(::tickClocks)
+        }
+    }
 
     override fun onBind(intent: Intent?) = null
 
@@ -37,6 +51,9 @@ internal class HeartbeatService : Service() {
 
         started = true
         app.setRunning(true)
+        // Android sends this only to receivers registered by a running app.
+        registerReceiver(shutdownReceiver, IntentFilter(Intent.ACTION_SHUTDOWN))
+        clockTicks.scheduleWithFixedDelay(::tickClocks, 0, TICK_SECONDS, SECONDS)
         executor.execute {
             val phone = runCatching { app.enrollment.read() }.getOrNull()
             mainExecutor.execute finishLoading@{
@@ -51,6 +68,11 @@ internal class HeartbeatService : Service() {
             }
         }
         return START_STICKY
+    }
+
+    private fun tickClocks() {
+        // An exception would cancel every later tick.
+        runCatching { clocks.tick() }.onFailure { Log.e(TAG, "Could not update the Clock Ledger", it) }
     }
 
     private fun checkIn(phone: PhoneEnrollment) {
@@ -84,7 +106,9 @@ internal class HeartbeatService : Service() {
     }
 
     override fun onDestroy() {
+        if (started) unregisterReceiver(shutdownReceiver)
         started = false
+        clockTicks.shutdownNow()
         appChanges?.stop()
         timer.removeCallbacksAndMessages(null)
         executor.shutdownNow()
@@ -94,15 +118,20 @@ internal class HeartbeatService : Service() {
     }
 
     private companion object {
+        const val TAG = "NightlochHeartbeat"
         const val NOTIFICATION_ID = 1
+        // The delay pauses while the CPU sleeps, as the Clock Ledger's 60 awake seconds do.
+        const val TICK_SECONDS = 25L
         const val WAKE_LOCK_TIMEOUT_MILLIS = 10 * 60 * 1_000L
     }
 }
 
 internal class RestartReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        val app = context.applicationContext as NightlochApplication
+        if (intent.action == Intent.ACTION_BOOT_COMPLETED) app.probe.onBootCompleted()
         if (intent.action == Intent.ACTION_BOOT_COMPLETED || intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
-            (context.applicationContext as NightlochApplication).startCheckIns()
+            app.startCheckIns()
         }
     }
 }

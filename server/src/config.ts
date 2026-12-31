@@ -1,6 +1,6 @@
 import { FIRST_ACCOUNT_ID, monitoredUserEmail, normalizeEmail } from "./accounts";
 import { sha256Hex } from "./crypto";
-import { dashboardOnlySignals } from "./delivery";
+import { dashboardOnlySignals, explainsServerUnreachable } from "./delivery";
 import { EMAIL_DELIVERY_LEASE_SECONDS, MailSenderForAccount } from "./email";
 import {
   BRIEF_STOP_HOLD_SECONDS,
@@ -30,6 +30,8 @@ interface ConfigSnapshot {
   watchedAppPackages?: string[];
   /** Absent in baselines from when every EverAccountable stop on a Mac was emailed. */
   briefStop?: { holdSeconds: number; repeatSeconds: number };
+  /** Present only while it's on, so Accounts that never had it see no change. */
+  explainServerUnreachable?: true;
   secrets: {
     RESEND_API_KEY: SecretSummary;
   };
@@ -99,6 +101,13 @@ function diffConfigs(
     );
   }
 
+  if (prev.explainServerUnreachable !== next.explainServerUnreachable) {
+    changes.push(
+      "When a Device was online but couldn't reach Nightloch's server, and Nightloch kept running, the silence " +
+      (next.explainServerUnreachable ? "is no longer listed as needing a conversation." : "is listed as needing a conversation again.")
+    );
+  }
+
   const oldResend = prev.secrets.RESEND_API_KEY;
   const newResend = next.secrets.RESEND_API_KEY;
   if (!oldResend.present && newResend.present) {
@@ -147,6 +156,7 @@ export async function checkConfigChanges(
       dashboardOnlySignals: dashboardOnly,
       watchedAppPackages: watchedPackages,
       briefStop: { holdSeconds: BRIEF_STOP_HOLD_SECONDS, repeatSeconds: BRIEF_STOP_REPEAT_SECONDS },
+      ...(explainsServerUnreachable(env) ? { explainServerUnreachable: true as const } : {}),
       secrets: { RESEND_API_KEY: resend },
     } satisfies ConfigSnapshot;
     const snapshotJson = JSON.stringify(snapshot);

@@ -1,6 +1,7 @@
 import { EVERACCOUNTABLE_KEYS } from "./episodes";
 import { Interval } from "./intervals";
 import { Device, DeviceKind } from "./macs";
+import { WriteGuard } from "./types";
 
 export type CoverageBucket =
   | "awake_minutes"
@@ -14,8 +15,7 @@ export function prepareCoverage(
   mac: Device,
   intervals: Interval[],
   bucket: CoverageBucket,
-  // Fixed predicate from the Gap recorder. It reuses ?1 (the Mac id) and is never caller input.
-  extraPredicate = ""
+  guard?: WriteGuard
 ): D1PreparedStatement[] {
   const secondsByHour = new Map<number, number>();
   for (const [start, end] of intervals) {
@@ -32,10 +32,10 @@ export function prepareCoverage(
   return [db.prepare(
     `INSERT INTO mac_coverage_rollups (mac_id, account_id, mac_name, hour_start, ${bucket}, device_kind)
      SELECT ?1, ?2, ?3, json_extract(value, '$[0]'), json_extract(value, '$[1]'), ?5 FROM json_each(?4)
-     WHERE EXISTS (SELECT 1 FROM macs WHERE id = ?1)${extraPredicate}
+     WHERE EXISTS (SELECT 1 FROM macs WHERE id = ?1)${guard?.sql ?? ""}
      ON CONFLICT(mac_id, hour_start) DO UPDATE SET
        ${bucket} = MIN(60, mac_coverage_rollups.${bucket} + excluded.${bucket})`
-  ).bind(mac.mac_id, mac.account_id, mac.mac_name, JSON.stringify(hours), mac.kind)];
+  ).bind(mac.mac_id, mac.account_id, mac.mac_name, JSON.stringify(hours), mac.kind, ...(guard?.values ?? []))];
 }
 
 export interface Coverage {

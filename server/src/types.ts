@@ -1,3 +1,5 @@
+import type { ClockReading } from "./clocks";
+
 export interface Env {
   DB: D1Database;
   /** Signing key for Account #1's existing Mac. */
@@ -12,6 +14,14 @@ export interface Env {
   DASHBOARD_ONLY_SIGNALS?: string;
   /** Comma-separated packages whose installs always send a Watched App Alert. */
   WATCHED_APP_PACKAGES?: string;
+  /** "true" lists silences when a Device was online but couldn't reach this server with Offline Gaps. */
+  EXPLAIN_SERVER_UNREACHABLE?: string;
+}
+
+/** An extra condition for a write: SQL starting with AND, using plain `?` for its values. */
+export interface WriteGuard {
+  sql: string;
+  values: unknown[];
 }
 
 export type SignalType =
@@ -68,6 +78,8 @@ export interface HeartbeatPayload {
   deviceAdminObservationOnly?: boolean;
   /** Sent by a Phone on its first Heartbeat after silence, using the request timestamp's clock. */
   gapHistory?: PhoneGapHistory;
+  /** The Device's Clock Ledger. Older agents don't send it. */
+  clocks?: ClockReading;
   uptimeSeconds: number;
   timestamp: string;
   monitors: HeartbeatMonitors;
@@ -115,6 +127,8 @@ export interface WakePayload {
   kind: "wake";
   macName: string;
   powerEvents: PowerEvent[];
+  /** The Device's Clock Ledger. Older agents don't send it. */
+  clocks?: ClockReading;
   serial: string;
   timestamp: string;
 }

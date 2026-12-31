@@ -470,5 +470,8 @@ private class AppChangeProbe : PhoneProbe {
     override fun changedPackages(since: Int) =
         if (since < history.size) PackageChanges(history.size, history.drop(since).toSet()) else null
     override fun elapsedRealtimeMillis() = error("No Heartbeat expected")
+    override fun uptimeMillis() = error("No Heartbeat expected")
+    override fun hasNetwork() = error("No Heartbeat expected")
+    override fun lastStop() = error("No Heartbeat expected")
     override fun heartbeatSnapshot() = error("No Heartbeat expected")
 }

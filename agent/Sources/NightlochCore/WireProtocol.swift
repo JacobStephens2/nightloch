@@ -30,13 +30,21 @@ public struct NoticePayload: Sendable, Equatable, Codable {
 }
 
 public struct WakePayload: Sendable, Equatable, Codable {
+    public let clocks: ClockReport?
     public let kind: String
     public let macName: String
     public let powerEvents: [PowerEvent]
     public let serial: String
     public let timestamp: Date
 
-    public init(macName: String, powerEvents: [PowerEvent], serial: String, timestamp: Date) {
+    public init(
+        clocks: ClockReport? = nil,
+        macName: String,
+        powerEvents: [PowerEvent],
+        serial: String,
+        timestamp: Date
+    ) {
+        self.clocks = clocks
         self.kind = "wake"
         self.macName = macName
         self.powerEvents = powerEvents
@@ -90,6 +98,7 @@ public struct ActiveDetectionSummary: Sendable, Equatable, Codable {
 public struct HeartbeatPayload: Sendable, Equatable, Codable {
     public let activeDetections: [ActiveDetectionSummary]
     public let agentVersion: String?
+    public let clocks: ClockReport?
     public let kind: String
     public let macName: String
     public let monitors: MonitorSnapshot
@@ -101,6 +110,7 @@ public struct HeartbeatPayload: Sendable, Equatable, Codable {
     public init(
         activeDetections: [ActiveDetectionSummary],
         agentVersion: String? = nil,
+        clocks: ClockReport? = nil,
         macName: String,
         monitors: MonitorSnapshot,
         relayListVersion: String?,
@@ -110,6 +120,7 @@ public struct HeartbeatPayload: Sendable, Equatable, Codable {
     ) {
         self.activeDetections = activeDetections
         self.agentVersion = agentVersion
+        self.clocks = clocks
         self.kind = "heartbeat"
         self.macName = macName
         self.monitors = monitors

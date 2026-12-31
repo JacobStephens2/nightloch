@@ -13,7 +13,13 @@ interface PhoneProbe {
     fun changedPackages(since: Int): PackageChanges?
     fun bootCount(): Int
     fun now(): Instant
+    /** Time since startup, including sleep. */
     fun elapsedRealtimeMillis(): Long
+    /** Time since startup, not counting sleep. */
+    fun uptimeMillis(): Long
+    /** Whether the Phone has any network connection, even one that Nightloch can't use. */
+    fun hasNetwork(): Boolean
+    fun lastStop(): LastStop
     fun heartbeatSnapshot(): PhoneSnapshot
 }
 
@@ -38,6 +44,16 @@ data class WebLinkHandler(
         get() = exported && !requiresPermission && !restrictsUri
 }
 
+/** What Android and Nightloch know about why checks stopped and started again. */
+data class LastStop(
+    /** When Nightloch last saw the Phone shutting down. It may be from an earlier startup. */
+    val shutdownAt: Instant? = null,
+    /** When Android says that Nightloch's earlier processes ended. */
+    val exitsAt: List<Instant> = emptyList(),
+    /** Android started Nightloch because the Phone was unlocked for the first time since startup. */
+    val startedAtUnlock: Boolean = false,
+)
+
 data class MonitorReading(val healthy: Boolean, val changedAt: Instant)
 
 data class PhoneSnapshot(
@@ -53,7 +69,7 @@ data class PhoneSnapshot(
 
 class PhoneEnrollment(val phoneName: String, val phoneId: String, val signingKey: String)
 
-class PhoneCore(private val probe: PhoneProbe) {
+class PhoneCore(private val probe: PhoneProbe, private val clocks: ClockLedger? = null) {
     private var heartbeatDueAt = 0L
 
     fun enroll(code: String, phoneName: String, existingApps: List<ExistingApp> = probe.existingApps()): WireRequest {
@@ -83,7 +99,10 @@ class PhoneCore(private val probe: PhoneProbe) {
         heartbeatDueAt = now + HEARTBEAT_INTERVAL_MILLIS
 
         val snapshot = probe.heartbeatSnapshot()
-        val body = snapshot.toHeartbeatBody().apply { addProperty("macName", phone.phoneName) }
+        val body = snapshot.toHeartbeatBody().apply {
+            addProperty("macName", phone.phoneName)
+            clocks?.let { add("clocks", it.reading()) }
+        }
         return WireRequest.signed(
             HEARTBEAT_PATH, body.toString(), snapshot.observedAt.epochSecond, phone.signingKey, phone.phoneId,
         )
