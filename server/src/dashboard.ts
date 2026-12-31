@@ -9,6 +9,7 @@ import { handleSignup } from "./signup";
 import { renderEmailHistory } from "./emailHistory";
 import { accountEnrollmentWatchedApps, createEnrollmentCode } from "./enrollment";
 import { endsOnRecovery, MONITOR_LABELS } from "./episodes";
+import { saysServerUnreachable } from "./clockGaps";
 import { LATEST_HEARTBEATS_CTE, MacVersionChange, macVersionChanges } from "./heartbeats";
 import { escapeHtml, htmlPage, redirect } from "./html";
 import { handleAcceptInvitation, handleInvite, invitationLanding, renderPartners } from "./invitations";
@@ -323,12 +324,17 @@ function episodeDetail(e: EpisodeRow): string {
   return e.app_removal_time_exact ? `Removed ${when}` : `Removal found ${when} · Exact time unknown`;
 }
 
+function episodeLabel(e: EpisodeRow): string {
+  if (!e.explained) return signalLabel(e.signal);
+  return saysServerUnreachable(e.detail) ? "Server Unreachable" : "Offline Gap";
+}
+
 function renderEpisodes(episodes: EpisodeRow[], macLabel: EpisodeDeviceLabel | undefined, nowSec: number, lastCell?: (e: EpisodeRow) => string): string {
   const rows = episodes
     .map(
       (e) => `<tr>
 <td>${formatWhen(e, nowSec)}</td>
-<td>${escapeHtml(e.explained ? "Offline Gap" : signalLabel(e.signal))}<br><span class="muted">${episodeDetail(e)}</span></td>
+<td>${escapeHtml(episodeLabel(e))}<br><span class="muted">${episodeDetail(e)}</span></td>
 <td>${escapeHtml(e.subject)}</td>${macLabel ? `\n<td>${escapeHtml(macLabel(e))}</td>` : ""}
 <td><span class="tag">${e.delivery === "dashboard" ? "Dashboard only" : "Emailed"}</span></td>${lastCell ? `\n<td>${lastCell(e)}</td>` : ""}
 </tr>`

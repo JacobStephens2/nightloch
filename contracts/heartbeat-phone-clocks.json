@@ -1,0 +1,37 @@
+{
+  "kind": "heartbeat",
+  "macName": "Pocket",
+  "agentVersion": "1.0.0",
+  "timestamp": "2026-12-15T15:00:00Z",
+  "uptimeSeconds": 3600,
+  "deviceAdminEnabled": true,
+  "monitors": {
+    "everAccountableInstalled": {
+      "healthy": true,
+      "changedAt": "2026-12-14T18:30:00Z"
+    },
+    "everAccountableAccessibilityEnabled": {
+      "healthy": true,
+      "changedAt": "2026-12-14T18:35:00Z"
+    },
+    "nightlochBatteryExempt": true,
+    "separateSpacePresent": false
+  },
+  "relayListVersion": null,
+  "activeDetections": [],
+  "clocks": {
+    "ledgerId": "0B9C6E5A-7D14-4F0E-8C3A-5E6F70819203",
+    "bootId": "42",
+    "awakeSeconds": 3000,
+    "elapsedSeconds": 3600,
+    "totals": {
+      "asleep": 600,
+      "offline": 300,
+      "online": 2700,
+      "poweredOff": 0,
+      "powerLost": 0,
+      "resting": 0,
+      "stopped": 0
+    }
+  }
+}

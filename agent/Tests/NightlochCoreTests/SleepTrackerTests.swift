@@ -39,6 +39,25 @@ final class SleepTrackerTests: XCTestCase {
         XCTAssertEqual(tracker.next(readLog: { self.full }), .heartbeat)
     }
 
+    func testRestsFromSleepUntilTheLogShowsAFullWake() {
+        let tracker = SleepTracker(reportOwedAtStart: true)
+        XCTAssertFalse(tracker.isResting) // nothing has said so yet
+        _ = tracker.next(readLog: { self.dark }) // started during a DarkWake
+        XCTAssertTrue(tracker.isResting)
+        _ = tracker.next(readLog: { self.full })
+        XCTAssertFalse(tracker.isResting) // still owes the report, but the Mac is awake
+        tracker.wakeReported()
+        XCTAssertFalse(tracker.isResting)
+
+        tracker.willSleep()
+        XCTAssertTrue(tracker.isResting)
+        _ = tracker.next(readLog: {
+            tracker.willSleep() // lid closed while the log was read
+            return self.full
+        })
+        XCTAssertTrue(tracker.isResting)
+    }
+
     // If the battery dies during sleep, the log can still end at that sleep after startup.
     func testSleepFromBeforeTheLastStartupDoesNotHoldHeartbeats() {
         let tracker = SleepTracker(reportOwedAtStart: true)

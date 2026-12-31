@@ -4,6 +4,7 @@ set -euo pipefail
 BIN_DIR="/usr/local/libexec"
 SECRET_DIR="/etc/nightloch"
 SECRET_FILE="${SECRET_DIR}/hmac.key"
+LEDGER_DIR="/var/db/nightloch"
 DAEMON_PLIST="/Library/LaunchDaemons/com.nightloch.daemon.plist"
 
 TARGET_USER="${SUDO_USER:-$USER}"
@@ -34,9 +35,9 @@ echo "==> Unloading launchd jobs..."
 launchctl bootout "gui/${TARGET_UID}/com.nightloch.agent" 2>/dev/null || true
 launchctl bootout system/com.nightloch.daemon 2>/dev/null || true
 
-echo "==> Removing plists, binaries, and key..."
+echo "==> Removing plists, binaries, key, and Clock Ledger..."
 rm -f "$AGENT_PLIST" "$DAEMON_PLIST"
 rm -f "${BIN_DIR}/nightloch-agent" "${BIN_DIR}/nightlochd"
-rm -rf "$SECRET_DIR"
+rm -rf "$SECRET_DIR" "$LEDGER_DIR"
 
 echo "Nightloch uninstalled."

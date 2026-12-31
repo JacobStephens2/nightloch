@@ -2,6 +2,7 @@
 export function meterD1(database: D1Database, maxCalls = Infinity) {
   let calls = 0;
   let rows = 0;
+  let rowsWritten = 0;
   const statements = new WeakMap<D1PreparedStatement, D1PreparedStatement>();
 
   function countCall() {
@@ -13,6 +14,7 @@ export function meterD1(database: D1Database, maxCalls = Infinity) {
       countCall();
       const result = await execute();
       rows += result.meta.rows_read;
+      rowsWritten += result.meta.rows_written;
       return result;
     }
 
@@ -43,7 +45,10 @@ export function meterD1(database: D1Database, maxCalls = Infinity) {
     async batch<T>(batch: D1PreparedStatement[]) {
       countCall();
       const results = await database.batch<T>(batch.map((statement) => statements.get(statement) ?? statement));
-      for (const result of results) rows += result.meta.rows_read;
+      for (const { meta } of results) {
+        rows += meta.rows_read;
+        rowsWritten += meta.rows_written;
+      }
       return results;
     },
     async exec(sql: string) {
@@ -58,5 +63,6 @@ export function meterD1(database: D1Database, maxCalls = Infinity) {
     db,
     get calls() { return calls; },
     get rows() { return rows; },
+    get rowsWritten() { return rowsWritten; },
   };
 }

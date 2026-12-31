@@ -44,3 +44,20 @@ Losing power or a system crash leaves no shutdown record, so it stays an unexpla
 ## Amendment, 2026-12-22: device admin on a Phone
 
 Nightloch on a Phone will be a device admin app, so that Partners are emailed when someone starts to remove it. As a side effect Android won't uninstall it until device admin is turned off, which the Monitored User can do at any time. ADR 0010 explains why that exception is worth it.
+
+## Amendment, 2026-12-31: a Clock Ledger settles a silence
+
+Explaining a silence took three messages (a power log, an offline report and a Heartbeat) that had to arrive in the right order. When one was late, an ordinary silence looked like Nightloch had been stopped (#128).
+
+Every Heartbeat and wake report now carries a **Clock Ledger**: running totals of the seconds the Device spent online, offline, resting, asleep, switched off, without power, and awake with Nightloch not running. They come from two of the Device's own clocks, one that pauses during sleep and one that doesn't. Totals only grow, so the server compares any two of them and doesn't need the messages in between.
+
+- **Nightloch not running for more than 60 seconds is always recorded**, however short the silence, even next to a sleep or a shutdown. So is a power loss or a crash, with its own label, because nobody can tell what happened just before it.
+- **Closed-lid wake-ups are their own kind of time.** The Mac wakes many times a night with the lid closed. Nightloch runs then but sends sleep notices instead of Heartbeats, so that time is explained like sleep.
+- **Waiting to be logged in to or unlocked isn't a stop.** Nightloch can't start until then, and nobody can use the Device either. Starting late counts from the first login on a Mac, and from the first unlock on a Phone.
+- **The totals are kept in a file**, unlike offline periods, which stay in memory. Saving them doesn't excuse a stop: the time between the last save and the next start is what counts as not running. If the file is lost, the time it covered is unexplained.
+- **A forged ledger is possible**, as any forged report is (ADR 0002).
+- **Devices that don't send one are judged as before** (ADR 0007).
+
+A ledger explains a silence only once the Device is back. While it's quiet, the server still can't tell a stopped Nightloch from lost Wi-Fi.
+
+**Still unexplained: online, but the server couldn't be reached.** The ledger now shows that Nightloch kept running through it, and the entry says so. It needs a conversation as before, because blocking one host looks the same. Setting `EXPLAIN_SERVER_UNREACHABLE` would list it with Offline Gaps instead, and turning that on tells Partners, as any policy change does.

@@ -78,13 +78,14 @@ public final class AgentEngine: @unchecked Sendable {
         try sign(detection, path: "/v1/detection", sentAt: sentAt)
     }
 
-    public func buildHeartbeat(snapshot: SystemSnapshot) throws -> SignedRequest {
+    public func buildHeartbeat(snapshot: SystemSnapshot, clocks: ClockReport? = nil) throws -> SignedRequest {
         let summaries = allDetections(for: snapshot).map {
             ActiveDetectionSummary(signal: $0.signal, subject: $0.subject)
         }
         let payload = HeartbeatPayload(
             activeDetections: summaries,
             agentVersion: agentVersion,
+            clocks: clocks,
             macName: snapshot.macName,
             monitors: snapshot.monitors,
             relayListVersion: relayList.version,
@@ -114,9 +115,11 @@ public final class AgentEngine: @unchecked Sendable {
         macName: String,
         serial: String,
         powerEvents: [PowerEvent],
+        clocks: ClockReport? = nil,
         timestamp: Date
     ) throws -> SignedRequest {
         let payload = WakePayload(
+            clocks: clocks,
             macName: macName,
             powerEvents: powerEvents,
             serial: serial,

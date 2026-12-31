@@ -72,6 +72,10 @@ _Avoid_: outage, offline
 A Heartbeat Gap the **Device** explained after reconnecting: it had no network connection, and Nightloch ran throughout. It is still an Episode, but not one that needs a conversation. See ADR 0001.
 _Avoid_: false alarm (the silence was real), outage
 
+**Clock Ledger**:
+A **Device**'s running totals of how it has spent its time: online, offline, resting, asleep, switched off, without power, or awake with Nightloch not running. Every Heartbeat carries it, and the server compares two of them to explain a silence. See ADR 0001.
+_Avoid_: uptime, log
+
 **Alert**:
 An immediate message to Partners about one high-confidence event, carrying only the facts of the event and never any screen content.
 _Avoid_: notification, warning, alarm

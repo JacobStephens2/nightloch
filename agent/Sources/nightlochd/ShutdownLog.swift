@@ -6,22 +6,33 @@ import NightlochCore
 /// `pmset -g log` covers only about a week and hasn't been seen to record them.
 /// Losing power leaves a startup with no shutdown, so that silence stays unexplained.
 func readShutdownEvents(since cutoff: Date) -> [PowerEvent] {
-    setutxent_wtmp(1)
-    defer { endutxent_wtmp() }
-    var events: [PowerEvent] = []
-    while let entry = getutxent_wtmp() {
-        let kind: PowerEventKind
-        switch Int32(entry.pointee.ut_type) {
-        case SHUTDOWN_TIME: kind = .shutdown
-        case BOOT_TIME: kind = .boot
-        default: continue
-        }
-        let timestamp = Date(timeIntervalSince1970: TimeInterval(entry.pointee.ut_tv.tv_sec))
-        if timestamp >= cutoff {
-            events.append(PowerEvent(kind: kind, timestamp: timestamp))
+    readLoginRecords(since: cutoff).compactMap { record in
+        switch record.type {
+        case SHUTDOWN_TIME: PowerEvent(kind: .shutdown, timestamp: record.at)
+        case BOOT_TIME: PowerEvent(kind: .boot, timestamp: record.at)
+        default: nil
         }
     }
-    return events.sorted { $0.timestamp < $1.timestamp }
+}
+
+/// When someone first logged in after the Mac started up at `bootedAt`, or nil if nobody has yet.
+/// Used only to time Nightloch's own start, and never sent.
+func readFirstLogin(since bootedAt: Date) -> Date? {
+    if let login = readLoginRecords(since: bootedAt).first(where: { $0.type == USER_PROCESS }) { return login.at }
+    // Someone is logged in with no record of when, so allow no time for a wait at the login screen.
+    return MacOSProbe.readSomeoneAtConsole() ? bootedAt : nil
+}
+
+/// Oldest first.
+private func readLoginRecords(since cutoff: Date) -> [(type: Int32, at: Date)] {
+    setutxent_wtmp(1)
+    defer { endutxent_wtmp() }
+    var records: [(type: Int32, at: Date)] = []
+    while let entry = getutxent_wtmp() {
+        let at = Date(timeIntervalSince1970: TimeInterval(entry.pointee.ut_tv.tv_sec))
+        if at >= cutoff { records.append((Int32(entry.pointee.ut_type), at)) }
+    }
+    return records.sorted { $0.at < $1.at }
 }
 
 func readBootTime() -> Date? {

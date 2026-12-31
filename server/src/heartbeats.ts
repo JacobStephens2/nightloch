@@ -1,6 +1,7 @@
 import { valid } from "semver";
+import { StoredClockReading } from "./clocks";
 import { Device } from "./macs";
-import { HeartbeatPayload } from "./types";
+import { HeartbeatPayload, WriteGuard } from "./types";
 
 /**
  * Each registered Mac's newest Heartbeat. The correlated lookup uses the Mac's
@@ -36,7 +37,9 @@ export function prepareHeartbeat(
   mac: Device,
   payload: HeartbeatPayload,
   receivedAtMs: number,
-  signedAtSec: number
+  signedAtSec: number,
+  reading: StoredClockReading | null,
+  guard?: WriteGuard
 ): D1PreparedStatement[] {
   const nowSec = Math.floor(receivedAtMs / 1000);
   const version = typeof payload.agentVersion === "string" && valid(payload.agentVersion) ? payload.agentVersion : null;
@@ -47,7 +50,7 @@ export function prepareHeartbeat(
       `INSERT INTO heartbeats
        (mac_id, account_id, mac_name, serial, uptime_seconds, received_at, received_at_ms, monitors_json, relay_list_version,
         active_detections_json, agent_version, device_kind, phone_monitors_pending, phone_monitors_observed_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE TRUE${guard?.sql ?? ""}`
     ).bind(
       mac.mac_id,
       mac.account_id,
@@ -63,6 +66,7 @@ export function prepareHeartbeat(
       mac.kind,
       mac.kind === "phone" ? 1 : 0,
       mac.kind === "phone" ? observedAt : null,
+      ...(guard?.values ?? []),
     ),
     db.prepare(
       `WITH incoming AS (
@@ -76,8 +80,10 @@ export function prepareHeartbeat(
          last_heartbeat_at_ms = CASE WHEN incoming.is_latest THEN ?5 ELSE last_heartbeat_at_ms END,
          last_phone_heartbeat_sent_at = CASE WHEN incoming.is_latest THEN ?6 ELSE last_phone_heartbeat_sent_at END,
          last_heartbeat_mac_name = CASE WHEN incoming.is_latest THEN ?2 ELSE last_heartbeat_mac_name END,
-         agent_version = CASE WHEN incoming.is_latest THEN ?3 ELSE agent_version END
-       FROM incoming WHERE macs.id = incoming.id`
-    ).bind(nowSec, mac.mac_name, version, mac.mac_id, receivedAtMs, mac.kind === "phone" ? signedAtSec : null),
+         agent_version = CASE WHEN incoming.is_latest THEN ?3 ELSE agent_version END,
+         last_clock_reading = ?7
+       FROM incoming WHERE macs.id = incoming.id${guard?.sql ?? ""}`
+    ).bind(nowSec, mac.mac_name, version, mac.mac_id, receivedAtMs, mac.kind === "phone" ? signedAtSec : null,
+      reading && JSON.stringify(reading), ...(guard?.values ?? [])),
   ];
 }

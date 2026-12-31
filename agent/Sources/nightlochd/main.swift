@@ -58,6 +58,8 @@ func sendSignedRequest(_ signed: SignedRequest, baseURL: URL) async -> Data? {
 }
 
 func postSignedRequest(_ signed: SignedRequest, baseURL: URL) async -> (outcome: SendOutcome, data: Data?) {
+    // Several slow sends in one poll can add up to more than the ledger's longest break between checks.
+    defer { checkClocks() }
     guard let req = signed.urlRequest(baseURL: baseURL) else { return (.failed, nil) }
     do {
         let (data, response) = try await URLSession.shared.data(for: req)
@@ -93,6 +95,7 @@ func sendSignedRequestSync(_ signed: SignedRequest, baseURL: URL) -> Bool {
 let env = ProcessInfo.processInfo.environment
 let baseURLString = env["NIGHTLOCH_SERVER_URL"] ?? "https://app.nightloch.com"
 let secretPath = env["NIGHTLOCH_SECRET_PATH"] ?? "/etc/nightloch/hmac.key"
+let ledgerPath = env["NIGHTLOCH_LEDGER_PATH"] ?? "/var/db/nightloch/clock-ledger.json"
 let socketPath = env["NIGHTLOCH_SOCKET_PATH"] ?? NightlochIPC.defaultSocketPath
 let watchdogURL: URL? = env["NIGHTLOCH_WATCHDOG_URL"].flatMap { $0.isEmpty ? nil : URL(string: $0) }
 
@@ -142,12 +145,29 @@ startSocketListener(socketPath: socketPath) { report in
     probe.updateUserReport(report)
 }
 
+// Created before anything that can call checkClocks from another queue.
+let sleepTracker = SleepTracker(reportOwedAtStart: true)
+let clockKeeper = ClockKeeper(
+    path: ledgerPath,
+    readClocks: { probe.readClocks() },
+    powerEvents: { readShutdownEvents(since: $0) },
+    firstLogin: { readFirstLogin(since: $0) },
+    log: { fputs("nightlochd: \($0)\n", stderr) }
+)
+
+/// Only the poll says whether there's a network. Asking macOS while it shuts down could hang.
+@discardableResult
+@Sendable func checkClocks(connected: Bool? = nil) -> ClockReport {
+    clockKeeper.check(connected: connected, resting: sleepTracker.isResting)
+}
+
 // Send a shutdown notice on SIGTERM before exiting. Stopping the daemon by hand
 // sends it too, so the server trusts it only once the wake report at the next start
 // confirms it. @Sendable because this runs off the main actor, and Swift traps otherwise.
 Darwin.signal(SIGTERM, SIG_IGN)
 let sigTermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
 sigTermSource.setEventHandler { @Sendable in
+    checkClocks()
     if let notice = try? engine.buildNotice(
         type: .shutdown,
         macName: macName,
@@ -166,8 +186,8 @@ sigTermSource.resume()
 @Sendable func sleepNotice() -> SignedRequest? {
     try? engine.buildNotice(type: .sleep, macName: macName, serial: hardwareSerial, timestamp: Date())
 }
-let sleepTracker = SleepTracker(reportOwedAtStart: true)
 let powerWatcher = PowerWatcher(onWillSleep: {
+    checkClocks() // Count the time so far before the Mac is taken to be resting
     sleepTracker.willSleep()
     if let notice = sleepNotice() {
         _ = sendSignedRequestSync(notice, baseURL: baseURL)
@@ -188,6 +208,7 @@ func reportWake(log: String) async -> Bool {
         serial: hardwareSerial,
         powerEvents: PowerLogParser.parse(log, since: now.addingTimeInterval(-wakeReportHistorySeconds))
             + readShutdownEvents(since: now.addingTimeInterval(-shutdownHistorySeconds)),
+        clocks: checkClocks(),
         timestamp: now
     ) else { return false }
     return await sendSignedRequest(req, baseURL: baseURL) != nil
@@ -219,6 +240,7 @@ var outboxFailed = false
 
 while true {
     let snapshot = probe.captureSnapshot()
+    checkClocks(connected: snapshot.networkConnected)
     if offlineTracker.poll(connected: snapshot.networkConnected, at: snapshot.timestamp) {
         ticksSinceHeartbeat = 12 // Back online: check in now, not up to a minute later
     }
@@ -255,12 +277,13 @@ while true {
                 ticksSinceHeartbeat = 12 // Heartbeat, or retry, at the next poll
             }
         case .heartbeat:
-            if let hbReq = try? engine.buildHeartbeat(snapshot: snapshot),
+            if let hbReq = try? engine.buildHeartbeat(snapshot: snapshot, clocks: checkClocks()),
                let respData = await sendSignedRequest(hbReq, baseURL: baseURL),
                let decoded = try? CanonicalJSON.decode(HeartbeatResponse.self, from: respData) {
                 engine.applyHeartbeatResponse(decoded)
             }
             await watchdog.pingBestEffort(url: watchdogURL)
+            checkClocks()
         }
     }
 
