@@ -44,6 +44,23 @@ export function isNightlochHealth(key: keyof MonitorSnapshot): boolean {
   return NIGHTLOCH_HEALTH_KEYS.includes(key);
 }
 
+export const EVERACCOUNTABLE_KEYS: (keyof MonitorSnapshot)[] = [
+  "everAccountableRunning",
+  "everAccountableScreenRecordingGranted",
+];
+
+export function isEverAccountableCheck(key: keyof MonitorSnapshot): boolean {
+  return EVERACCOUNTABLE_KEYS.includes(key);
+}
+
+/**
+ * Whether a Mac has ever shown a sign of EverAccountable, given the checks on record for it.
+ * Until one has, neither check is recorded: a Mac that never had it can't have stopped it (ADR 0004).
+ */
+export function hasSeenEverAccountable(recorded: { has(key: string): boolean } | undefined): boolean {
+  return EVERACCOUNTABLE_KEYS.some((key) => recorded?.has(key));
+}
+
 const SECONDS_PER_MINUTE = 60;
 
 export async function recordSighting(
@@ -247,13 +264,18 @@ export async function processMonitorTransitions(
 ): Promise<MonitorTransition[]> {
   const keys = Object.keys(MONITOR_LABELS) as (keyof MonitorSnapshot)[];
   const transitions: MonitorTransition[] = [];
+  const { results } = await db
+    .prepare("SELECT monitor_key, is_healthy FROM mac_monitor_states WHERE mac_id = ?")
+    .bind(mac.mac_id)
+    .all<{ monitor_key: string; is_healthy: number }>();
+  const recorded = new Map(results.map((state) => [state.monitor_key, state]));
+  // Either check passing now is a sign too, so permission without a running process still counts as stopped.
+  const seenEverAccountable = hasSeenEverAccountable(recorded) || EVERACCOUNTABLE_KEYS.some((key) => monitors[key]);
 
   for (const key of keys) {
+    if (isEverAccountableCheck(key) && !seenEverAccountable) continue;
     const reported = monitors[key] !== undefined && monitors[key] !== null;
-    const existing = await db
-      .prepare("SELECT is_healthy FROM mac_monitor_states WHERE mac_id = ? AND monitor_key = ?")
-      .bind(mac.mac_id, key)
-      .first<{ is_healthy: number }>();
+    const existing = recorded.get(key);
     // Never checked yet (e.g. no Full Disk Access): nothing to say. A check that used to
     // report and now can't counts as failing, so it can't be silenced by blinding it.
     if (!reported && !existing) {

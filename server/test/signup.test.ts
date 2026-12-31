@@ -186,12 +186,24 @@ it("lets the Monitored User enroll only after the invited Partner accepts", asyn
   const dashboard = session.headers.get("Location")!;
   const cookie = session.headers.get("Set-Cookie")!.split(";")[0];
   const code = () => fetch(dashboard + "/enrollment-code", {}, cookie);
+  const view = async () => (await fetch(dashboard, undefined, cookie)).text();
+  const buttons = (page: string) => [...page.matchAll(/<button type="submit">([^<]+)</g)].map((match) => match[1]);
   expect((await code()).status).toBe(400);
-  expect(await (await fetch(dashboard, undefined, cookie)).text()).toContain("5 invitation attempts");
+  const before = await view();
+  expect(before).toContain("5 invitation attempts");
+  expect(before).toContain("Invite a Partner first.");
+  expect(buttons(before).slice(0, 2)).toEqual(["Sign out", "Invite as a Partner"]);
+  expect(buttons(before)).not.toContain("Generate Enrollment Code");
   await fetch(dashboard + "/invite", { name: "Sam", email: "sam@example.org" }, cookie);
   const invitation = sent.at(-1)!.text.match(/\/invite\?token=([a-f0-9]{64})/)!;
   expect((await code()).status).toBe(400);
+  const waiting = await view();
+  expect(waiting).toContain("Waiting for a Partner to accept your Invitation.");
+  expect(buttons(waiting)).not.toContain("Generate Enrollment Code");
   expect((await fetch("/invite", { token: invitation[1] })).status).toBe(303);
+  const accepted = await view();
+  expect(accepted).not.toContain("Waiting for a Partner");
+  expect(buttons(accepted)).toContain("Generate Enrollment Code");
   expect(await (await code()).text()).toMatch(/<pre>[a-f0-9]{64}<\/pre>/);
 });
 

@@ -8,10 +8,10 @@ import { activeAccountDeparture, cancelAccountDeparture, cancelMacDeparture, del
 import { handleSignup } from "./signup";
 import { renderEmailHistory } from "./emailHistory";
 import { accountEnrollmentWatchedApps, createEnrollmentCode } from "./enrollment";
-import { endsOnRecovery, MONITOR_LABELS } from "./episodes";
+import { endsOnRecovery, EVERACCOUNTABLE_KEYS, hasSeenEverAccountable, isEverAccountableCheck, MONITOR_LABELS } from "./episodes";
 import { LATEST_HEARTBEATS_CTE, MacVersionChange, macVersionChanges } from "./heartbeats";
 import { escapeHtml, htmlPage, redirect } from "./html";
-import { handleAcceptInvitation, handleInvite, invitationLanding, renderPartners } from "./invitations";
+import { handleAcceptInvitation, handleInvite, invitationLanding, PartnerRoster, partnerRoster, renderPartners } from "./invitations";
 import { DEVICE_KIND_LABEL, DeviceKind, DeviceSupportDetails, deviceSupportDetails } from "./macs";
 import { PHONE_CHECKS, PHONE_DASHBOARD_ONLY_CHECKS, phoneReading } from "./phoneMonitors";
 import { latestReleaseVersions, ReleaseVersions } from "./releases";
@@ -225,7 +225,7 @@ interface DashboardCheckState {
   pending_since: number | null;
 }
 
-type CheckStatus = "healthy" | "failing" | "lost" | "unchecked" | "pending";
+type CheckStatus = "healthy" | "failing" | "lost" | "unchecked" | "pending" | "unseen";
 
 interface DashboardCheck {
   label: string;
@@ -248,11 +248,13 @@ function dashboardChecks(device: MacRow, states: Map<string, DashboardCheckState
       return { label: check.label, status, separateSpace: check.kind === "separateSpace" };
     });
   }
-  return CHECKS.map((key) => {
+  const unseen = monitors.everAccountableRunning === false && !hasSeenEverAccountable(states);
+  const checks = CHECKS.filter((key) => !(unseen && isEverAccountableCheck(key))).map((key): DashboardCheck => {
     const reading = monitors[key];
     const status = reading == null ? (states?.has(key) ? "lost" : "unchecked") : reading ? "healthy" : "failing";
     return { label: MONITOR_LABELS[key], status };
   });
+  return unseen ? [{ label: "EverAccountable", status: "unseen" }, ...checks] : checks;
 }
 
 function renderChecks(checks: DashboardCheck[]): string {
@@ -262,6 +264,7 @@ function renderChecks(checks: DashboardCheck[]): string {
       case "lost": return `<span class="bad">✗ ${name}: can no longer be checked</span>`;
       case "unchecked": return `<span class="muted">? ${name}: not checked</span>`;
       case "pending": return `<span class="muted">? ${name}: checking</span>`;
+      case "unseen": return `<span class="muted">? ${name}: not seen on this Mac</span>`;
       case "healthy": return `<span class="ok">✓ ${separateSpace ? "No separate space detected" : name}</span>`;
       case "failing": return `<span class="bad">✗ ${name}</span>`;
     }
@@ -460,7 +463,7 @@ ${departureForm(accountId, "start", { mac })}${back}`);
 
 function renderDevices(
   viewer: DashboardViewer, macs: DeviceSupportDetails[], enrollmentApps: ReadonlyMap<string, string[]>,
-  nowSec: number, code?: string,
+  roster: PartnerRoster, nowSec: number, code?: string,
 ): string {
   const { accountId } = viewer;
   const byAddedDate = [...macs].sort((left, right) =>
@@ -485,9 +488,12 @@ function renderDevices(
     }
     return `<tr><td>${escapeHtml(mac.mac_label)}${status}${watched}</td><td>${DEVICE_KIND_LABEL[mac.kind]}</td><td>${added}</td><td>${escapeHtml(mac.agent_version ?? "Unknown")}</td>${viewer.isMonitoredUser ? `<td>${action}</td>` : ""}</tr>`;
   }).join("");
-  const form = viewer.isMonitoredUser
-    ? `<form method="post" action="${accountPath(accountId, "/dashboard/enrollment-code")}"><button type="submit">Generate Enrollment Code</button></form>`
-    : "";
+  let form = "";
+  if (viewer.isMonitoredUser) {
+    form = roster.partners.length > 0
+      ? `<form method="post" action="${accountPath(accountId, "/dashboard/enrollment-code")}"><button type="submit">Generate Enrollment Code</button></form>`
+      : `<p>${roster.invited.length > 0 ? "Waiting for a Partner to accept your Invitation." : "Invite a Partner first."} You can add a Device here once a Partner accepts.</p>`;
+  }
   return `<section aria-labelledby="macs-heading">
 <h2 id="macs-heading">Devices</h2>
 <table class="device-table"><tr><th>Device</th><th>Kind</th><th>Added</th><th>Nightloch version</th>${viewer.isMonitoredUser ? "<th>Actions</th>" : ""}</tr>${rows || `<tr><td colspan="${viewer.isMonitoredUser ? 5 : 4}" class="muted">No Devices yet.</td></tr>`}</table>
@@ -529,11 +535,13 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
     "SELECT mac_name, uninstalled_at FROM mac_uninstall_state WHERE account_id = ?"
   ).bind(accountId).all<{ mac_name: string; uninstalled_at: number }>();
 
-  // Phone EverAccountable checks can be pending until their grace period expires.
+  // Phone EverAccountable checks can be pending until their grace period expires. On a Mac,
+  // any EverAccountable row shows it has been seen there.
   const { results: checkRows } = await env.DB.prepare(
     `SELECT mac_id, monitor_key, is_healthy, pending_since FROM mac_monitor_states
-     WHERE account_id = ? AND (is_healthy = 0 OR pending_since IS NOT NULL OR monitor_key = 'separateSpacePresent')`
-  ).bind(accountId).all<DashboardCheckState>();
+     WHERE account_id = ? AND (is_healthy = 0 OR pending_since IS NOT NULL OR monitor_key IN
+       ('separateSpacePresent', ${EVERACCOUNTABLE_KEYS.map(() => "?").join(", ")}))`
+  ).bind(accountId, ...EVERACCOUNTABLE_KEYS).all<DashboardCheckState>();
   const checkStates = new Map<string, Map<string, DashboardCheckState>>();
   for (const state of checkRows) {
     let deviceStates = checkStates.get(state.mac_id);
@@ -614,6 +622,15 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
         ? pastCoverage.length > 0 ? "<strong>No Devices are currently reporting.</strong>" : "<strong>No Heartbeats yet.</strong>"
         : `<strong class="ok">No problems detected right now.</strong>${pastNote}`;
 
+  const unseen = macs.filter((m) => checksByDevice.get(m.mac_id)!.some(({ status }) => status === "unseen"));
+  const unseenNote = unseen.length > 0
+    ? `<p>EverAccountable hasn't been seen on ${escapeHtml(unseen.map(macLabel).join(", "))}. Once it runs there, Nightloch will tell Partners if it stops.</p>` : "";
+
+  // Nothing can be added until a Partner accepts, so inviting one comes first.
+  const roster = await partnerRoster(env.DB, accountId, nowSec);
+  const partners = await renderPartners(env, viewer, roster, nowSec);
+  const needsPartner = roster.partners.length === 0;
+
   const currentRows = macs
     .map((m) => {
       const sleep = sleeps.find((s) => s.mac_id === m.mac_id && s.received_at >= m.received_at);
@@ -636,7 +653,8 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
     `<h1>Nightloch</h1>
 <p>Monitored User: ${escapeHtml(viewer.monitoredUserEmail || "Address unavailable")}</p>
 <form method="post" action="${accountPath(accountId, "/logout")}" class="muted">Signed in as ${escapeHtml(viewer.email)} · <a href="${accountPath(accountId, "/dashboard/emails")}">Emails sent</a> · <a href="${SIGN_IN_FORM_PATH}">Request another sign-in link</a> · <button type="submit">Sign out</button></form>
-<div class="note">${headline}</div>
+<div class="note">${headline}${unseenNote}</div>
+${needsPartner ? partners : ""}
 ${renderUpdateNotices(registeredDevices, await latestReleaseVersions(env.DB))}
 <h2>Needs a conversation (last ${EPISODE_WINDOW_DAYS} days)</h2>
 ${conversation.length > 0 ? renderEpisodes(conversation, episodeMacLabel, nowSec, lastCell) : `<p class="muted">${talked.length > 0 ? "Nothing waiting." : "Nothing recorded."}</p>`}
@@ -645,9 +663,9 @@ ${await renderAppChanges(env.DB, accountId, nowSec, registeredDevices)}
 ${other.length > 0 ? `<h2>Other detections</h2>\n${renderEpisodes(other, episodeMacLabel, nowSec)}` : ""}
 <h2>Coverage</h2>
 <table class="device-table"><tr><th>Device</th><th>Kind</th><th>Last Heartbeat</th><th>Last ${COVERAGE_WINDOW_DAYS} days</th><th>Checks</th></tr>${macRows || `<tr><td colspan="5" class="muted">No Heartbeats yet.</td></tr>`}</table>
-${renderDevices(viewer, registeredDevices, await accountEnrollmentWatchedApps(env.DB, accountId), nowSec, enrollmentCode)}
+${renderDevices(viewer, registeredDevices, await accountEnrollmentWatchedApps(env.DB, accountId), roster, nowSec, enrollmentCode)}
 ${renderVersionChanges(await macVersionChanges(env.DB, accountId), macLabels)}
-${await renderPartners(env, viewer, nowSec)}
+${needsPartner ? "" : partners}
 ${await renderAccountDeparture(env.DB, viewer, nowSec)}
 ${renderFalseAlarms(falseAlarms, episodeMacLabel, nowSec)}
 ${deliveryNote(env, registeredDevices.some((device) => device.kind === "mac"), registeredDevices.some((device) => device.kind === "phone"))}

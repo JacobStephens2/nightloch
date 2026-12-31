@@ -18,7 +18,7 @@ Up to 10 people can sign up in any rolling seven days. If all spots are taken, [
 
 - Tor running, or connections to Tor relays
 - Content hidden from screen capture: windows that opt out of capture, and copy-protected video
-- EverAccountable stopping or losing its Screen Recording permission, and System Integrity Protection being turned off. A stop that's over within about a minute only shows on the Dashboard, unless it's the second in 24 hours
+- EverAccountable stopping or losing its Screen Recording permission, and System Integrity Protection being turned off. A stop that's over within about a minute only shows on the Dashboard, unless it's the second in 24 hours. If a Mac has never had EverAccountable, the Dashboard and weekly Report say so and nothing is emailed about it
 - Nightloch itself going quiet, with sleep, shutdown and lost Wi-Fi told apart from being stopped
 - Nightloch being uninstalled, or its server settings changing
 
