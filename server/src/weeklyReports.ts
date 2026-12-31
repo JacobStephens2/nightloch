@@ -1,6 +1,7 @@
 import { accountPath } from "./accounts";
 import { DASHBOARD_URL, Delivery, SIGNAL_LABELS } from "./delivery";
 import { AccountMailSender, MailSenderForAccount } from "./email";
+import { hasSeenEverAccountable } from "./episodes";
 import { DEVICE_KIND_LABEL, Device, deviceSupportDetails } from "./macs";
 import { PHONE_CHECKS, PHONE_DASHBOARD_ONLY_CHECKS } from "./phoneMonitors";
 import { coverageBetween, formatDurationMinutes, rollupAndPrune } from "./report";
@@ -272,6 +273,12 @@ function formatReport({
   const monitorLines = monitors
     .filter((monitor) => registered.get(monitor.mac_id)?.kind !== "phone")
     .map((monitor) => `  - [${label(monitor)}] ${monitor.monitor_key}: ${monitor.is_healthy === 1 ? "healthy" : "UNHEALTHY"}`);
+  for (const mac of devices.filter((device) => device.kind === "mac")) {
+    const recorded = new Set(monitors.filter((monitor) => monitor.mac_id === mac.mac_id).map((monitor) => monitor.monitor_key));
+    if (recorded.size > 0 && !hasSeenEverAccountable(recorded)) {
+      monitorLines.push(`  - [${label({ mac_id: mac.mac_id, mac_name: mac.mac_label })}] EverAccountable: not seen on this Mac`);
+    }
+  }
   const emailedPhoneChecks = PHONE_CHECKS.filter((check) => !PHONE_DASHBOARD_ONLY_CHECKS.includes(check));
   for (const phone of phones) {
     const phoneLabel = label({ mac_id: phone.mac_id, mac_name: phone.mac_label });

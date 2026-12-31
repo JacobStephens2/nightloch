@@ -234,18 +234,29 @@ export async function handleAcceptInvitation(request: Request, env: Env, deps: A
   return NOT_TOLD(accountId);
 }
 
-/** The Partners section of the dashboard: who's a Partner, who's invited, and the invite form for the Monitored User. */
-export async function renderPartners(env: Env, viewer: DashboardViewer, nowSec: number): Promise<string> {
-  const { accountId } = viewer;
-  const { results: partners } = await env.DB.prepare(
+export interface PartnerRoster {
+  partners: { name: string; email: string }[];
+  invited: { name: string; email: string; invited_at: number; expires_at: number }[];
+}
+
+/** An Account's active Partners, and the Invitations that can still be accepted. */
+export async function partnerRoster(db: D1Database, accountId: number, nowSec: number): Promise<PartnerRoster> {
+  const { results: partners } = await db.prepare(
     "SELECT name, email FROM partners WHERE account_id = ? AND active = 1 ORDER BY is_primary DESC, id ASC"
-  ).bind(accountId).all<{ name: string; email: string }>();
-  const { results: invited } = await env.DB.prepare(
+  ).bind(accountId).all<PartnerRoster["partners"][number]>();
+  const { results: invited } = await db.prepare(
     "SELECT name, email, invited_at, expires_at FROM invitations WHERE account_id = ? AND accepted_at IS NULL AND expires_at > ? ORDER BY invited_at"
   )
     .bind(accountId, nowSec)
-    .all<{ name: string; email: string; invited_at: number; expires_at: number }>();
+    .all<PartnerRoster["invited"][number]>();
+  return { partners, invited };
+}
 
+/** The Partners section of the dashboard: who's a Partner, who's invited, and the invite form for the Monitored User. */
+export async function renderPartners(
+  env: Env, viewer: DashboardViewer, { partners, invited }: PartnerRoster, nowSec: number,
+): Promise<string> {
+  const { accountId } = viewer;
   const rows = [
     ...partners.map((p) => `<tr><td>${escapeHtml(p.name)}</td><td>${escapeHtml(p.email)}</td><td>Partner</td></tr>`),
     ...invited.map(

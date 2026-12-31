@@ -76,3 +76,15 @@ Otherwise the Episode stays on the Dashboard under "Needs a conversation" and in
 The cost: someone can stop EverAccountable for under a minute, once a day, and Partners see it only on the Dashboard. We accepted that because the check only samples once a minute, so it never caught every stop that short. Ten minutes, as on Phones, was rejected: a Mac's check-ins are more frequent, and ten unwatched minutes is too long.
 
 Partners of every Account get a config-change Alert describing the rule when it takes effect, and again if its limits change.
+
+## Amendment, 2026-12-30: a Mac that never had EverAccountable isn't reported for it
+
+A new Mac without EverAccountable emailed its Partners at the first check-in to say it had "stopped", and again once Full Disk Access showed it had no Screen Recording permission. The Dashboard then showed both as failing for good. Someone who uses another Monitor started with two false Alerts.
+
+The server now ignores both EverAccountable checks on a Mac until it sees a sign of EverAccountable there: the process running, or its Screen Recording permission. After that, every rule above applies. A Mac that has the permission but not the process still emails at once, because EverAccountable was there and is off. Phones already waited for a first healthy reading.
+
+**The absence is stated, not hidden.** The Dashboard's summary and the weekly Report's Monitor States say EverAccountable hasn't been seen on that Mac.
+
+The cost: someone who removes EverAccountable and its permission before adding the Mac isn't the subject of an Alert. Partners learn it from the Dashboard and the Report.
+
+Macs already enrolled keep their recorded checks, so nothing changes for them and no config-change Alert is sent. One that already raised this false Alert still shows as failing until EverAccountable runs there.

@@ -799,6 +799,32 @@ describe("Dashboard priorities and Coverage", () => {
     expect(results).toEqual([{ signal: "monitor_down", subject: "EverAccountable process", secs: 3600, delivery: "email" }]);
   });
 
+  it("says EverAccountable hasn't been seen on a Mac, in the summary and the Report, instead of failing", async () => {
+    const sunday = at("2026-12-21T01:00:00Z");
+    const { beat, clock, mail, view, worker } = setup(sunday - 60);
+    const absent = { everAccountableRunning: false, everAccountableScreenRecordingGranted: false };
+    await beat(sunday - 60, absent);
+    const page = await view();
+    expect(page).toContain("No problems detected right now.");
+    expect(page).toContain(`EverAccountable hasn't been seen on ${mac}.`);
+    expect(page).toContain("? EverAccountable: not seen on this Mac");
+    expect(page).not.toContain("EverAccountable process");
+    expect(page).not.toContain("EverAccountable Screen Recording permission");
+
+    mail.sent.length = 0;
+    clock.advanceSeconds(60);
+    await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+    const report = mail.sent.find((m) => m.text.includes("Nightloch Weekly Report"))!.text;
+    expect(report).toContain("EverAccountable: not seen on this Mac");
+    expect(report).not.toContain("everAccountable");
+    expect(report).toContain("sipEnabled: healthy");
+
+    await beat(sunday);
+    const seen = await view();
+    expect(seen).not.toContain("hasn't been seen");
+    expect(seen).toContain("✓ EverAccountable process");
+  });
+
   it("shows a check that used to report and no longer can as failing, not as not checked", async () => {
     const { beat, clock, view } = setup();
     await beat(t0, { everAccountableScreenRecordingGranted: true });

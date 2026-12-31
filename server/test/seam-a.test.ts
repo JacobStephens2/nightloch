@@ -741,6 +741,69 @@ describe("Seam A: Nightloch Worker + D1", () => {
     });
   });
 
+  describe("a Mac where EverAccountable hasn't been seen", () => {
+    const t0 = Math.floor(new Date(heartbeatContract.timestamp).getTime() / 1000);
+    const absent = { everAccountableRunning: false, everAccountableScreenRecordingGranted: false };
+
+    function setup() {
+      const clock = new FakeClock(t0);
+      const mail = new FakeMailSender();
+      const worker = createWorker({ clock, mailSender: mail, onionooFetcher: async () => '{"relays":[]}' });
+      let at = t0;
+      const beat = async (monitors: Record<string, boolean | null>) => {
+        at += 60;
+        clock.advanceSeconds(60);
+        const payload = { ...heartbeatContract, activeDetections: [], monitors: { ...heartbeatContract.monitors, ...monitors } };
+        expect((await signedPost(worker, "/v1/heartbeat", payload, at)).status).toBe(200);
+        await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+      };
+      return { beat, texts: () => mail.sent.map((m) => m.text) };
+    }
+
+    it("sends nothing about it, whether or not Full Disk Access lets the permission be read", async () => {
+      const { beat, texts } = setup();
+      await beat({ ...absent, everAccountableScreenRecordingGranted: null });
+      await beat({ ...absent, everAccountableScreenRecordingGranted: null });
+      await beat(absent);
+      await beat(absent);
+      expect(texts()).toEqual([]);
+      expect((await env.DB.prepare("SELECT 1 FROM episodes WHERE signal = 'monitor_down'").all()).results).toEqual([]);
+    });
+
+    it("still emails when SIP is off at the first check-in", async () => {
+      const { beat, texts } = setup();
+      await beat({ ...absent, sipEnabled: false });
+      expect(texts()).toEqual([expect.stringContaining("System Integrity Protection (SIP) stopped")]);
+    });
+
+    it("emails a stop once EverAccountable has run there", async () => {
+      const { beat, texts } = setup();
+      await beat(absent);
+      await beat({});
+      expect(texts()).toEqual([]);
+      await beat({ everAccountableRunning: false });
+      await beat({ everAccountableRunning: false });
+      expect(texts()).toEqual([expect.stringContaining("EverAccountable process stopped")]);
+    });
+
+    it.each([
+      ["has its permission but isn't running", { everAccountableRunning: false }, "EverAccountable process stopped"],
+      ["runs without its permission", { everAccountableScreenRecordingGranted: false }, "EverAccountable Screen Recording permission stopped"],
+    ])("emails at the first check-in when EverAccountable %s", async (_, monitors, text) => {
+      const { beat, texts } = setup();
+      await beat(monitors);
+      expect(texts()).toEqual([expect.stringContaining(text)]);
+    });
+
+    it("emails when Full Disk Access later shows EverAccountable had its permission", async () => {
+      const { beat, texts } = setup();
+      await beat({ ...absent, everAccountableScreenRecordingGranted: null });
+      expect(texts()).toEqual([]);
+      await beat({ everAccountableRunning: false });
+      expect(texts()).toEqual([expect.stringContaining("EverAccountable process stopped")]);
+    });
+  });
+
   it("treats a check that stops reporting as failing, but not one that never reported (#8)", async () => {
     const t0 = Math.floor(new Date(heartbeatContract.timestamp).getTime() / 1000);
     const clock = new FakeClock(t0);
