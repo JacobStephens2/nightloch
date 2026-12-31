@@ -8,7 +8,7 @@ import { activeAccountDeparture, cancelAccountDeparture, cancelMacDeparture, del
 import { handleSignup } from "./signup";
 import { renderEmailHistory } from "./emailHistory";
 import { accountEnrollmentWatchedApps, createEnrollmentCode } from "./enrollment";
-import { endsOnRecovery, hasSeenEverAccountable, isEverAccountableCheck, MONITOR_LABELS } from "./episodes";
+import { endsOnRecovery, EVERACCOUNTABLE_KEYS, hasSeenEverAccountable, isEverAccountableCheck, MONITOR_LABELS } from "./episodes";
 import { LATEST_HEARTBEATS_CTE, MacVersionChange, macVersionChanges } from "./heartbeats";
 import { escapeHtml, htmlPage, redirect } from "./html";
 import { handleAcceptInvitation, handleInvite, invitationLanding, PartnerRoster, partnerRoster, renderPartners } from "./invitations";
@@ -540,8 +540,8 @@ async function renderDashboard(env: Env, viewer: DashboardViewer, nowSec: number
   const { results: checkRows } = await env.DB.prepare(
     `SELECT mac_id, monitor_key, is_healthy, pending_since FROM mac_monitor_states
      WHERE account_id = ? AND (is_healthy = 0 OR pending_since IS NOT NULL OR monitor_key IN
-       ('separateSpacePresent', 'everAccountableRunning', 'everAccountableScreenRecordingGranted'))`
-  ).bind(accountId).all<DashboardCheckState>();
+       ('separateSpacePresent', ${EVERACCOUNTABLE_KEYS.map(() => "?").join(", ")}))`
+  ).bind(accountId, ...EVERACCOUNTABLE_KEYS).all<DashboardCheckState>();
   const checkStates = new Map<string, Map<string, DashboardCheckState>>();
   for (const state of checkRows) {
     let deviceStates = checkStates.get(state.mac_id);

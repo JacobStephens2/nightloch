@@ -81,7 +81,7 @@ Partners of every Account get a config-change Alert describing the rule when it 
 
 A new Mac without EverAccountable emailed its Partners at the first check-in to say it had "stopped", and again once Full Disk Access showed it had no Screen Recording permission. The Dashboard then showed both as failing for good. Someone who uses another Monitor started with two false Alerts.
 
-The server now ignores both EverAccountable checks on a Mac until it sees a sign of EverAccountable there: the process running, or its Screen Recording permission. After that, every rule above applies. A Mac that has the permission but not the process still emails at once, because EverAccountable was there and is off. Phones already waited for a first healthy reading.
+The server now ignores both EverAccountable checks on a Mac until it sees a sign of EverAccountable there: the process running, or its Screen Recording permission. After that, every rule above applies, and the server remembers it until the Mac leaves the Account. A Mac that has the permission but not the process still emails at once, because EverAccountable was there and is off. Phones already waited for a first healthy reading.
 
 **The absence is stated, not hidden.** The Dashboard's summary and the weekly Report's Monitor States say EverAccountable hasn't been seen on that Mac.
 

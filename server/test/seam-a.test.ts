@@ -757,7 +757,13 @@ describe("Seam A: Nightloch Worker + D1", () => {
         expect((await signedPost(worker, "/v1/heartbeat", payload, at)).status).toBe(200);
         await worker.scheduled({} as ScheduledController, makeWorkerEnv());
       };
-      return { beat, texts: () => mail.sent.map((m) => m.text) };
+      const quietYear = async () => {
+        const seconds = 366 * 86_400 - (at % 3600);
+        at += seconds;
+        clock.advanceSeconds(seconds);
+        await worker.scheduled({} as ScheduledController, makeWorkerEnv());
+      };
+      return { beat, quietYear, texts: () => mail.sent.map((m) => m.text) };
     }
 
     it("sends nothing about it, whether or not Full Disk Access lets the permission be read", async () => {
@@ -784,6 +790,18 @@ describe("Seam A: Nightloch Worker + D1", () => {
       await beat({ everAccountableRunning: false });
       await beat({ everAccountableRunning: false });
       expect(texts()).toEqual([expect.stringContaining("EverAccountable process stopped")]);
+    });
+
+    it("remembers EverAccountable after a year without a change", async () => {
+      const { beat, quietYear, texts } = setup();
+      await beat({});
+      await quietYear();
+      await beat(absent);
+      await beat(absent);
+      expect(texts()).toEqual(expect.arrayContaining([
+        expect.stringContaining("EverAccountable process stopped"),
+        expect.stringContaining("EverAccountable Screen Recording permission stopped"),
+      ]));
     });
 
     it.each([

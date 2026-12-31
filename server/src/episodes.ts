@@ -44,7 +44,7 @@ export function isNightlochHealth(key: keyof MonitorSnapshot): boolean {
   return NIGHTLOCH_HEALTH_KEYS.includes(key);
 }
 
-const EVERACCOUNTABLE_KEYS: (keyof MonitorSnapshot)[] = [
+export const EVERACCOUNTABLE_KEYS: (keyof MonitorSnapshot)[] = [
   "everAccountableRunning",
   "everAccountableScreenRecordingGranted",
 ];

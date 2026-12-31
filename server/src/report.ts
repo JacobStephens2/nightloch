@@ -1,3 +1,4 @@
+import { EVERACCOUNTABLE_KEYS } from "./episodes";
 import { Interval } from "./intervals";
 import { Device, DeviceKind } from "./macs";
 
@@ -133,9 +134,11 @@ export async function rollupAndPrune(db: D1Database, nowSec: number): Promise<vo
     db.prepare("DELETE FROM mac_offline_periods WHERE ended_at < ?").bind(heartbeatCutoff),
     db.prepare("DELETE FROM mac_coverage_rollups WHERE hour_start < ?").bind(historyCutoff),
     db.prepare("DELETE FROM episodes WHERE ended_at IS NOT NULL AND ended_at < ?").bind(historyCutoff),
-    // A current Phone check remembers whether it was ever healthy until Departure.
+    // Until Departure, a Phone's checks remember whether they were ever healthy, and a Mac's
+    // EverAccountable checks remember that it was seen there.
     db.prepare(`DELETE FROM mac_monitor_states WHERE changed_at < ?
-      AND mac_id NOT IN (SELECT id FROM macs WHERE kind = 'phone')`).bind(historyCutoff),
+      AND monitor_key NOT IN (${EVERACCOUNTABLE_KEYS.map(() => "?").join(", ")})
+      AND mac_id NOT IN (SELECT id FROM macs WHERE kind = 'phone')`).bind(historyCutoff, ...EVERACCOUNTABLE_KEYS),
   ]);
 }
 
