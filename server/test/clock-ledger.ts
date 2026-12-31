@@ -19,6 +19,8 @@ export interface Clocks {
 export interface Check extends Clocks {
   network: boolean;
   resting: boolean;
+  /** Only read if the date has gone back since the last check. */
+  power?: PowerRecord[];
 }
 export interface PowerRecord {
   kind: "shutdown" | "boot" | "sleep" | "wake";
@@ -40,6 +42,8 @@ export interface Ledger {
   /** `resting` if that's how the last check found it. */
   readonly last: Clocks & { resting?: boolean };
   readonly totals: Readonly<ClockTotals>;
+  /** Records already written but dated later than the last check, because the date went back. */
+  readonly old?: PowerRecord[];
 }
 
 const LONGEST_CHECK_BREAK_SECONDS = 60;
@@ -49,7 +53,8 @@ const RECORD_SLACK_SECONDS = 120;
 
 const NOTHING: ClockTotals = { asleep: 0, offline: 0, online: 0, poweredOff: 0, powerLost: 0, resting: 0, stopped: 0 };
 
-export const beginLedger = (device: DeviceKind, now: Clocks): Ledger => ({ device, last: now, totals: NOTHING });
+export const beginLedger = (device: DeviceKind, now: Clocks & { power?: PowerRecord[] }): Ledger =>
+  ({ device, last: now, totals: NOTHING, old: fromBefore(now) });
 
 /** Whole seconds, as sent to the server. */
 export function wholeSeconds({ totals }: Ledger): ClockTotals {
@@ -71,7 +76,7 @@ export function tick(ledger: Ledger, check: Check): Ledger {
   add(totals, awake > LONGEST_CHECK_BREAK_SECONDS ? "stopped"
     : check.resting ? "resting"
     : check.network ? "online" : "offline", awake);
-  return { ...ledger, last: check, totals };
+  return { ...ledger, last: check, totals, old: wentBack(ledger.last, check) ? datedLater(check) : ledger.old };
 }
 
 /** A new process carries on from the saved ledger. */
@@ -82,13 +87,13 @@ export function restart(ledger: Ledger, start: Start): Ledger {
     const awake = start.awake - last.awake;
     add(totals, "stopped", awake);
     add(totals, "asleep", start.elapsed - last.elapsed - awake);
-    return { ...ledger, last: start, totals };
+    return { ...ledger, last: start, totals, old: wentBack(last, start) ? datedLater(start) : ledger.old };
   }
 
   // Android can restart without the Phone. The boot count goes up, but the clocks carry on.
   const carriesOn = ledger.device === "phone" && clocksCarryOn(last, start);
   const ended = carriesOn ? "poweredOff"
-    : ledger.device === "phone" ? addPhoneTimeOff(totals, last, start) : addMacTimeOff(totals, last, start);
+    : ledger.device === "phone" ? addPhoneTimeOff(totals, last, start) : addMacTimeOff(totals, last, start, ledger.old);
   const awake = start.awake - (carriesOn ? last.awake : 0);
   const elapsed = start.elapsed - (carriesOn ? last.elapsed : 0);
   const late = ledger.device === "phone" ? (start.startedAtUnlock ? 0 : awake)
@@ -100,9 +105,25 @@ export function restart(ledger: Ledger, start: Start): Ledger {
     add(totals, "asleep", elapsed - awake);
     add(totals, ended, awake - late);
   }
-  return { ...ledger, last: start, totals };
+  return { ...ledger, last: start, totals, old: fromBefore(start) };
 }
 
+const wentBack = (last: Clocks, now: Clocks): boolean => startedUpAt(now) < startedUpAt(last) - 1;
+const datedLater = (now: Clocks & { power?: PowerRecord[] }): PowerRecord[] =>
+  (now.power ?? []).filter(({ at }) => at >= now.wall - RECORD_SLACK_SECONDS);
+/** Those that are not from this startup. A shutdown can already be under way when Nightloch starts. */
+const fromBefore = (now: Clocks & { power?: PowerRecord[] }): PowerRecord[] => {
+  const startup = now.power?.indexOf(recordOfStartup(now, now.power)!) ?? -1;
+  return datedLater(now).filter((record) => (record.kind === "sleep" || record.kind === "wake"
+    ? record.at <= startedUpAt(now) || record.at > now.wall
+    : startup < 0 || now.power!.indexOf(record) <= startup));
+};
+const recordOfStartup = (now: Clocks, power: PowerRecord[]): PowerRecord | undefined => {
+  const distance = ({ at }: PowerRecord) => Math.abs(at - startedUpAt(now));
+  return power
+    .filter((record) => record.kind === "boot" && distance(record) <= RECORD_SLACK_SECONDS)
+    .sort((a, b) => distance(a) - distance(b))[0];
+};
 const startedUpAt = ({ wall, elapsed }: Clocks): number => wall - elapsed;
 const clocksCarryOn = (last: Clocks, start: Start): boolean =>
   start.awake >= last.awake && start.elapsed >= last.elapsed && startedUpAt(start) < last.wall
@@ -119,14 +140,11 @@ const recordsSince = (last: Clocks, records: PowerRecord[]): PowerRecord[] =>
   records.filter(({ at }) => at >= last.wall - Math.min(RECORD_SLACK_SECONDS, last.elapsed)).sort((a, b) => a.at - b.at);
 
 /** Walks the power records from the last check to this startup. Returns how the last time on ended. */
-function addMacTimeOff(totals: ClockTotals, last: Ledger["last"], start: Start): TimeOff {
+function addMacTimeOff(totals: ClockTotals, last: Ledger["last"], start: Start, old: PowerRecord[] = []): TimeOff {
   const bootedAt = startedUpAt(start);
-  const power = start.power ?? [];
+  const power = (start.power ?? []).filter((record) => !old.some(({ kind, at }) => kind === record.kind && at === record.at));
   // The clocks already say when this startup was, so its own record is left out.
-  const distance = ({ at }: PowerRecord) => Math.abs(at - bootedAt);
-  const thisStartup = power
-    .filter((record) => record.kind === "boot" && distance(record) <= RECORD_SLACK_SECONDS)
-    .sort((a, b) => distance(a) - distance(b))[0];
+  const thisStartup = recordOfStartup(start, power);
   // A startup dated later than the login record written after it was dated by a clock since put back.
   const misdated = (record: PowerRecord, i: number) => record.kind === "boot"
     && (power.slice(i + 1).find(({ kind }) => kind === "shutdown" || kind === "boot")?.at ?? Infinity) < record.at;

@@ -26,7 +26,8 @@ private final class FakeClocks: @unchecked Sendable {
 private final class Log: @unchecked Sendable {
     private let lock = NSLock()
     private var lines: [String] = []
-    var count: Int { lock.withLock { lines.count } }
+    var count: Int { all.count }
+    var all: [String] { lock.withLock { lines } }
     func add(_ line: String) { lock.withLock { lines.append(line) } }
 }
 
@@ -48,6 +49,11 @@ final class ClockLedgerTests: XCTestCase {
             let loggedInAt: TimeInterval?
 
             var reading: ClockReading { ClockReading(boot: boot, awake: awake, elapsed: elapsed, wall: wall) }
+
+            func powerRecords(since cutoff: Date) -> [PowerEvent] {
+                (power ?? []).map { PowerEvent(kind: $0.kind, timestamp: Date(timeIntervalSince1970: $0.at)) }
+                    .filter { $0.timestamp >= cutoff }
+            }
         }
 
         struct Step: Decodable {
@@ -75,7 +81,7 @@ final class ClockLedgerTests: XCTestCase {
     }
 
     private func keeper(_ clocks: FakeClocks, log: Log = Log()) -> ClockKeeper {
-        ClockKeeper(path: path, readClocks: { clocks.reading }, powerEvents: { _ in [] }, firstLogin: { _ in nil }, log: { log.add($0) })
+        ClockKeeper(path: path, readClocks: { clocks.reading }, powerRecords: { _ in [] }, firstLogin: { _ in nil }, log: { log.add($0) })
     }
 
     func testMatchesTheSharedCases() throws {
@@ -85,15 +91,20 @@ final class ClockLedgerTests: XCTestCase {
         let cases = try JSONDecoder().decode([SharedCase].self, from: Data(contentsOf: file)).filter { $0.device != "phone" }
         XCTAssertFalse(cases.isEmpty)
         for item in cases {
-            var ledger = ClockLedger(startingAt: item.start.reading)
+            var ledger = ClockLedger(startingAt: item.start.reading, powerRecords: item.start.powerRecords)
             for step in item.steps {
                 if let tick = step.tick {
-                    ledger.tick(tick.reading, connected: try XCTUnwrap(tick.network), resting: try XCTUnwrap(tick.resting))
+                    ledger.tick(
+                        tick.reading,
+                        connected: try XCTUnwrap(tick.network),
+                        resting: try XCTUnwrap(tick.resting),
+                        powerRecords: tick.powerRecords
+                    )
                 } else {
                     let restart = try XCTUnwrap(step.restart, item.name)
-                    ledger.restart(restart.reading, powerEvents: (restart.power ?? []).map {
-                        PowerEvent(kind: $0.kind, timestamp: Date(timeIntervalSince1970: $0.at))
-                    }, loggedInAt: restart.loggedInAt.map { Date(timeIntervalSince1970: $0) })
+                    ledger.restart(restart.reading, powerRecords: restart.powerRecords, firstLogin: { _ in
+                        restart.loggedInAt.map { Date(timeIntervalSince1970: $0) }
+                    })
                 }
             }
             XCTAssertEqual(ledger.report.totals, item.totals, item.name)
@@ -101,10 +112,10 @@ final class ClockLedgerTests: XCTestCase {
     }
 
     func testPartsOfASecondAddUp() {
-        var ledger = ClockLedger(startingAt: ClockReading(boot: "A", awake: 0, elapsed: 0, wall: 0))
+        var ledger = ClockLedger(startingAt: ClockReading(boot: "A", awake: 0, elapsed: 0, wall: 0), powerRecords: { _ in [] })
         for step in 1...8 {
             let at = Double(step) * 0.25
-            ledger.tick(ClockReading(boot: "A", awake: at, elapsed: at, wall: at), connected: true, resting: false)
+            ledger.tick(ClockReading(boot: "A", awake: at, elapsed: at, wall: at), connected: true, resting: false, powerRecords: { _ in [] })
         }
         XCTAssertEqual(ledger.report.totals.online, 2)
     }
@@ -130,7 +141,7 @@ final class ClockLedgerTests: XCTestCase {
         let clocks = FakeClocks()
         _ = keeper(clocks)
         clocks.pass(awake: 10)
-        _ = ClockKeeper(path: path, readClocks: { clocks.reading }, powerEvents: { _ in
+        _ = ClockKeeper(path: path, readClocks: { clocks.reading }, powerRecords: { _ in
             XCTFail("same startup")
             return []
         }, firstLogin: { _ in
@@ -139,20 +150,39 @@ final class ClockLedgerTests: XCTestCase {
         }, log: { _ in })
 
         clocks.reading = ClockReading(boot: "B", awake: 400, elapsed: 400, wall: 1_700_004_010)
-        var askedSince: Date?
+        let asked = Log()
         var startedUp: Date?
-        let restarted = ClockKeeper(path: path, readClocks: { clocks.reading }, powerEvents: { since in
-            askedSince = since
+        let restarted = ClockKeeper(path: path, readClocks: { clocks.reading }, powerRecords: { since in
+            asked.add("\(Int(since.timeIntervalSince1970))")
             return [PowerEvent(kind: .shutdown, timestamp: Date(timeIntervalSince1970: 1_700_000_013))]
         }, firstLogin: { since in
             startedUp = since
             return Date(timeIntervalSince1970: 1_700_003_810)
         }, log: { _ in })
-        XCTAssertEqual(askedSince, Date(timeIntervalSince1970: 1_700_000_010 - 120))
+        XCTAssertEqual(asked.all, ["\(1_700_000_010 - 120)"])
         XCTAssertEqual(startedUp, Date(timeIntervalSince1970: 1_700_003_610))
         let totals = restarted.check(resting: false).totals
         XCTAssertEqual(totals.stopped, 10 + 3 + 200) // the restart, then up to the shutdown, then after the login
         XCTAssertEqual(totals.poweredOff, 3597 + 200) // until startup, and until the login
+    }
+
+    // The records to ignore after the clock is put back can make the file much longer than usual.
+    func testTheFileStaysReadableAsItGrowsAndShrinks() {
+        let clocks = FakeClocks()
+        let first = keeper(clocks).check(resting: false)
+        let wall = clocks.reading.wall
+        let records: @Sendable (Date) -> [PowerEvent] = { since in
+            (0..<500).map { PowerEvent(kind: .sleep, timestamp: Date(timeIntervalSince1970: wall - 500 + Double($0))) }
+                .filter { $0.timestamp >= since }
+        }
+        for startup in ["A", "B", "C", "D"] {
+            // Only the first of these puts the clock back, so later ones have nothing to ignore.
+            clocks.reading = ClockReading(boot: startup, awake: 5000, elapsed: 5000, wall: startup == "A" ? wall - 1000 : wall + 20000)
+            for _ in 0..<2 {
+                let next = ClockKeeper(path: path, readClocks: { clocks.reading }, powerRecords: records, firstLogin: { _ in nil }, log: { XCTFail($0) })
+                XCTAssertEqual(next.check(resting: false).ledgerId, first.ledgerId)
+            }
+        }
     }
 
     // Beginning again leaves the earlier time unaccounted for, which the server reports.

@@ -150,7 +150,7 @@ let sleepTracker = SleepTracker(reportOwedAtStart: true)
 let clockKeeper = ClockKeeper(
     path: ledgerPath,
     readClocks: { probe.readClocks() },
-    powerEvents: { cutoff in
+    powerRecords: { cutoff in
         // The login records have every shutdown and startup, so only sleep comes from the power log.
         let sleep = PowerLogParser.parse(readPowerLog() ?? "", since: cutoff).filter { $0.kind == .sleep || $0.kind == .wake }
         return readShutdownEvents(since: cutoff) + sleep
