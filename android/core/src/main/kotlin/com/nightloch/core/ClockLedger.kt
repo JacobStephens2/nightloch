@@ -59,20 +59,40 @@ class ClockLedger(
 
     private fun sinceLastCheck(last: Moment, now: Moment): Map<Spent, Long> {
         val awake = now.awake - last.awake
-        val spentAwake = when {
-            awake > LONGEST_CHECK_GAP_MILLIS -> Spent.STOPPED
-            probe.hasNetwork() -> Spent.ONLINE
-            else -> Spent.OFFLINE
-        }
+        val spentAwake = if (awake > LONGEST_CHECK_GAP_MILLIS) Spent.STOPPED else whileRunning()
         return mapOf(spentAwake to awake, Spent.ASLEEP to now.elapsed - last.elapsed - awake)
     }
+
+    private fun whileRunning() = if (probe.hasNetwork()) Spent.ONLINE else Spent.OFFLINE
+
+    /**
+     * How long Nightloch wasn't running, out of the `awake` time since the last check. It can come
+     * out too long but never too short, so any doubt about when Nightloch ended counts all of it.
+     *
+     * Rounding up keeps a stop just over 60 seconds from being sent as 60.
+     */
+    private fun stoppedFor(awake: Long, last: Moment, now: Moment, exits: List<Long>): Long {
+        val all = roundUpToSecond(awake)
+        // Exits are dated by the wall clock, so they say nothing if the date changed.
+        if (abs(now.bootedAt - last.bootedAt) > CLOCK_JITTER_MILLIS) return all
+        val exit = exits.filter { it in last.wall..now.wall }.singleOrNull() ?: return all
+        // If the Phone slept too, nobody knows on which side of the exit. Before it makes the stop longest.
+        val sinceExit = minOf(all, roundUpToSecond(now.wall - exit))
+        // Nightloch would have checked again by then, so it stopped checking before it ended.
+        return if (awake - sinceExit > LONGEST_UNSAVED_RUN_MILLIS) all else sinceExit
+    }
+
+    private fun roundUpToSecond(millis: Long) = (millis + 999) / 1_000 * 1_000
 
     private fun whileNotRunning(last: Moment, now: Moment): Map<Spent, Long> {
         val awake = now.awake - last.awake
         val elapsed = now.elapsed - last.elapsed
-        if (now.boot == last.boot) return mapOf(Spent.STOPPED to awake, Spent.ASLEEP to elapsed - awake)
-
         val stop = probe.lastStop()
+        if (now.boot == last.boot) {
+            val stopped = stoppedFor(awake, last, now, stop.exitsAt.map { it.toEpochMilli() })
+            return mapOf(whileRunning() to awake - stopped, Spent.STOPPED to stopped, Spent.ASLEEP to elapsed - awake)
+        }
+
         // Android restarting without the Phone also raises the boot count, but the clocks carry on.
         // Only the part of them since the last check is new.
         if (now.clocksCarryOnFrom(last)) return startup(awake, elapsed, stop.startedAtUnlock)
@@ -156,5 +176,8 @@ class ClockLedger(
     private companion object {
         const val LONGEST_CHECK_GAP_MILLIS = 60_000L
         const val ORDINARY_STARTUP_MILLIS = 120_000L
+        /** Checks are 25 awake seconds apart. */
+        const val LONGEST_UNSAVED_RUN_MILLIS = 30_000L
+        const val CLOCK_JITTER_MILLIS = 1_000L
     }
 }

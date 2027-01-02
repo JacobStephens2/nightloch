@@ -180,6 +180,34 @@ class ClockLedgerTest {
         assertEquals(0, clocks.total("asleep"))
     }
 
+    @Test
+    fun aStopOnAPhoneIsTimedFromWhenAndroidSaysNightlochEnded() {
+        for (stoppedMillis in listOf(45_000L, 59_001L, 60_000L, 60_001L, 60_999L, 61_000L)) {
+            assertEquals((stoppedMillis + 999) / 1_000, stoppedAfter(stoppedMillis))
+        }
+    }
+
+    @Test
+    fun moreThanOneExitSinceTheLastCheckLeavesTheWholeGapStopped() {
+        assertEquals(69, stoppedAfter(45_000, otherExitMillisAgo = 10_000))
+        // One from before the last check is an earlier process.
+        assertEquals(45, stoppedAfter(45_000, otherExitMillisAgo = 70_000))
+    }
+
+    /** Nightloch runs for 24 seconds after its last check and is then stopped. */
+    private fun stoppedAfter(stoppedMillis: Long, otherExitMillisAgo: Long? = null): Long {
+        file.delete()
+        startAt(boot = 42)
+        ledger("ledger").tick()
+        pass(awake = 24)
+        val exit = probe.observedAt
+        probe.awakeMillis += stoppedMillis
+        probe.elapsedMillis += stoppedMillis
+        probe.observedAt = exit.plusMillis(stoppedMillis)
+        probe.stop = LastStop(exitsAt = listOfNotNull(otherExitMillisAgo?.let(probe.observedAt::minusMillis), exit))
+        return ledger("unused").reading().total("stopped")
+    }
+
     private fun ledger(newId: String) = ClockLedger(probe, file) { newId }
 
     private fun startAt(boot: Int, wall: Instant = probe.observedAt) {

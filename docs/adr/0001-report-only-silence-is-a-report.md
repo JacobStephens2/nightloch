@@ -54,10 +54,22 @@ Every Heartbeat and wake report now carries a **Clock Ledger**: running totals o
 - **Nightloch not running for more than 60 seconds is always recorded**, however short the silence, even next to a sleep or a shutdown. So is a power loss or a crash, with its own label, because nobody can tell what happened just before it. A battery that dies while the Mac is asleep counts as sleep, since nobody could use the Mac then either.
 - **Closed-lid wake-ups are their own kind of time.** The Mac wakes many times a night with the lid closed. Nightloch runs then but sends sleep notices instead of Heartbeats, so that time is explained like sleep.
 - **Waiting to be logged in to or unlocked isn't a stop.** Nightloch can't start until then, and nobody can use the Device either. Starting late counts from the first login on a Mac, and from the first unlock on a Phone.
-- **The totals are kept in a file**, unlike offline periods, which stay in memory. Saving them doesn't excuse a stop: the time between the last save and the next start is what counts as not running. If the file is lost, that is always recorded, because nothing else shows that Nightloch ran.
+- **The totals are kept in a file**, unlike offline periods, which stay in memory. Saving them doesn't excuse a stop: the time between the last save and the next start is what counts as not running (a Phone can narrow that down, see 2027-01-02). If the file is lost, that is always recorded, because nothing else shows that Nightloch ran.
 - **A forged ledger is possible**, as any forged report is (ADR 0002).
 - **Devices that don't send one are judged as before** (ADR 0007).
 
 A ledger explains a silence only once the Device is back. While it's quiet, the server still can't tell a stopped Nightloch from lost Wi-Fi.
 
 **Still unexplained: online, but the server couldn't be reached.** The ledger now shows that Nightloch kept running through it, and the entry says so. It needs a conversation as before, because blocking one host looks the same. Setting `EXPLAIN_SERVER_UNREACHABLE` would list it with Offline Gaps instead, and turning that on tells Partners, as any policy change does.
+
+## Amendment, 2027-01-02: a Phone uses Android's record of when Nightloch ended
+
+A Phone saves its Clock Ledger every 25 seconds. Counting everything since the last save as not running turned a 45-second stop into one of over a minute, which needs a conversation (#147).
+
+When Nightloch starts again without the Phone having restarted, it now asks Android when its earlier process ended, and counts the stop from then. The seconds before that count as running.
+
+**Any doubt still counts the whole time since the last save**, so a stop can come out too long but never too short. That covers Android having no record of it or more than one, the Phone's date having changed, and Nightloch having ended over 30 awake seconds after its last save, when it should have saved again. Some false entries can remain for those reasons.
+
+- **The limit is still 60 seconds between two check-ins**, not for each stop. Two stops of 35 seconds with no check-in between them are recorded.
+- **Parts of a second are rounded up on a Phone**, because 60.5 seconds sent as 60 would go unrecorded.
+- **A Mac still counts from its last save.** It saves every 5 seconds.
