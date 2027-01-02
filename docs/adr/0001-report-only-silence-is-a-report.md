@@ -70,6 +70,8 @@ When Nightloch starts again without the Phone having restarted, it now asks Andr
 
 **Any doubt still counts the whole time since the last save**, so a stop can come out too long but never too short. That covers Android having no record of it or more than one, the Phone's date having changed, and Nightloch having ended over 30 awake seconds after its last save, when it should have saved again. Some false entries can remain for those reasons.
 
+**A process that is frozen and then carries on is still timed from its last save.** It never ended, so there is no record of when it froze. A freeze of about 40 seconds can still be recorded as over a minute.
+
 - **The limit is still 60 seconds between two check-ins**, not for each stop. Two stops of 35 seconds with no check-in between them are recorded.
 - **Parts of a second are rounded up on a Phone**, because 60.5 seconds sent as 60 would go unrecorded.
 - **A Mac still counts from its last save.** It saves every 5 seconds.
