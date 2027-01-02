@@ -57,6 +57,7 @@ interface Message {
 
 const CHECK_SECONDS = 45; // The real 5 s gives the same totals, only slower.
 const SINCE_LAST_CHECK_SECONDS = 3.375;
+const PHONE_CHECK_SECONDS = 25;
 const ORDINARY_STARTUP_SECONDS = 120;
 
 class SimulatedDevice {
@@ -82,7 +83,7 @@ class SimulatedDevice {
   private messages = 0;
   private truth: Truth = { online: 0, offline: 0, powerLost: 0, unwatched: 0, ledgersLost: 0 };
 
-  constructor(readonly kind: DeviceKind) {
+  constructor(readonly kind: DeviceKind, private readonly sinceLastCheck = SINCE_LAST_CHECK_SECONDS) {
     this.ledger = this.saved = beginLedger(kind, this.clocks());
     this.save();
   }
@@ -164,6 +165,11 @@ class SimulatedDevice {
     this.exitAt = undefined;
     this.nightloch = "running";
     this.lostPower = false;
+    return this;
+  }
+
+  forgetExit(): this {
+    this.exitAt = undefined;
     return this;
   }
 
@@ -277,7 +283,7 @@ class SimulatedDevice {
 
   /** Nothing happens exactly at a check. */
   private betweenChecks(): void {
-    if (this.nightloch === "running") this.advance(SINCE_LAST_CHECK_SECONDS);
+    if (this.nightloch === "running") this.advance(this.sinceLastCheck);
   }
 
   private off(seconds: number, lostPower: boolean): this {
@@ -534,13 +540,39 @@ describe("whatever order things happen in, and whatever becomes of the messages"
   }, 60_000);
 });
 
-const verdictAfter = (kind: DeviceKind, happen: Happening) => {
-  const device = new SimulatedDevice(kind);
+const verdictAfter = (kind: DeviceKind, happen: Happening, sinceLastCheck?: number) => {
+  const device = new SimulatedDevice(kind, sinceLastCheck);
   const server = firstContact(device);
   const message = happen(device).message();
   const verdict = verdictOn(kind, server, message, Math.floor(message.sentAt));
   return { truly: truly(kind, server.stored.truth, message.truth), said: verdict.kind === "stale" ? "stale" : verdict.cause };
 };
+
+describe("a Phone stopped for about a minute", () => {
+  const offsets = Array.from({ length: PHONE_CHECK_SECONDS * 8 + 1 }, (_, i) => i / 8);
+  const lengths = [1, 35, 45, 59, 59.5, 60, 60.001, 60.125, 60.5, 61, 75, 90];
+  const wrong = (happen: (device: SimulatedDevice, seconds: number) => SimulatedDevice, isWrong: (truly: string, said: string) => boolean) =>
+    offsets.flatMap((offset) => lengths.flatMap((seconds) => {
+      const { truly, said } = verdictAfter("phone", (device) => happen(device, seconds), offset);
+      return isWrong(truly, said) ? [`${seconds} s, ${offset} s after a check: ${truly}, but the server says ${said}`] : [];
+    }));
+
+  it("is reported only if it was over 60 seconds, wherever it falls between two checks", () => {
+    expect(wrong((device, seconds) => device.stop(seconds).start().wait(40), (truly, said) => truly !== said)).toEqual([]);
+  });
+
+  // These can make a stop look longer than it was. They must never make it look shorter.
+  const doubtful: [string, (device: SimulatedDevice, seconds: number) => SimulatedDevice][] = [
+    ["Android has no record of it", (device, seconds) => device.stop(seconds).forgetExit().start()],
+    ["the Phone sleeps while Nightloch is stopped", (device, seconds) => device.stop(seconds / 2).sleep(HOUR).wait(seconds / 2).start()],
+    ["the Phone sleeps briefly while Nightloch is stopped", (device, seconds) => device.stop(seconds / 2).sleep(7).wait(seconds / 2).start()],
+    ["the date goes forward", (device, seconds) => device.stop(seconds).changeDate(40).start()],
+    ["the date goes back", (device, seconds) => device.stop(seconds).changeDate(-40).start()],
+  ];
+  it.each(doubtful)("is never missed when %s", (_, happen) => {
+    expect(wrong((device, seconds) => happen(device, seconds).wait(40), (truly, said) => truly === "stopped" && said !== "stopped")).toEqual([]);
+  });
+});
 
 describe("a long stop with the date set back", () => {
   it("is reported when the date is right again before Nightloch starts", () => {

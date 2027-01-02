@@ -33,6 +33,8 @@ export interface Start extends Clocks {
   loggedInAt?: number;
   /** When Android says the previous process died. */
   exitAt?: number;
+  /** Only a Phone asks when it starts. */
+  network?: boolean;
   /** Android started it at the first unlock after a startup. */
   startedAtUnlock?: boolean;
 }
@@ -48,6 +50,8 @@ export interface Ledger {
 
 const LONGEST_CHECK_BREAK_SECONDS = 60;
 const ORDINARY_STARTUP_SECONDS = 120;
+/** A Phone checks every 25 awake seconds. */
+const LONGEST_UNSAVED_RUN_SECONDS = 30;
 /** Power records can be written just before the last check, or just after startup. */
 const RECORD_SLACK_SECONDS = 120;
 
@@ -85,7 +89,9 @@ export function restart(ledger: Ledger, start: Start): Ledger {
   const totals = { ...ledger.totals };
   if (start.boot === last.boot) {
     const awake = start.awake - last.awake;
-    add(totals, "stopped", awake);
+    const stopped = ledger.device === "phone" ? phoneStoppedFor(awake, last, start) : awake;
+    add(totals, start.network === false ? "offline" : "online", awake - stopped);
+    add(totals, "stopped", stopped);
     add(totals, "asleep", start.elapsed - last.elapsed - awake);
     return { ...ledger, last: start, totals, old: wentBack(last, start) ? datedLater(start) : ledger.old };
   }
@@ -105,6 +111,21 @@ export function restart(ledger: Ledger, start: Start): Ledger {
   add(totals, "asleep", asleep);
   add(totals, ended, elapsed - asleep - stopped);
   return { ...ledger, last: start, totals, old: fromBefore(start) };
+}
+
+/**
+ * How long Nightloch wasn't running on a Phone, out of the `awake` seconds since the last check.
+ * Any doubt about when it ended counts all of them, so a stop is never made too short. Rounding
+ * up keeps one just over 60 seconds from being sent as 60.
+ */
+function phoneStoppedFor(awake: number, last: Clocks, start: Start): number {
+  const { exitAt } = start;
+  const all = Math.ceil(awake);
+  const dateChanged = Math.abs(startedUpAt(start) - startedUpAt(last)) > 1;
+  if (dateChanged || exitAt === undefined || exitAt < last.wall || exitAt > start.wall) return all;
+  // Any sleep is taken to be before the exit, which makes the stop longest.
+  const sinceExit = Math.min(all, Math.ceil(start.wall - exitAt));
+  return awake - sinceExit > LONGEST_UNSAVED_RUN_SECONDS ? all : sinceExit;
 }
 
 const wentBack = (last: Clocks, now: Clocks): boolean => startedUpAt(now) < startedUpAt(last) - 1;
